@@ -1,0 +1,389 @@
+# ==============================================================================
+# ThinkSmart View 语音交互元数据（Single Source of Truth / 唯一事实源）
+# ==============================================================================
+# 工程同步约定（强制）：
+#   1. 任何新增/修改/删除的产品需求、UI 页面操作或系统设置项，必须同步更新本文件。
+#   2. VoiceAgent 运行时直接读取本文件自动生成：
+#      - OpenAI Function Calling 的 tools schema
+#      - System Prompt 能力说明与示例
+#      - 本地高频零延迟 fast_path 正则路由
+#      - 前端「设置 → 语音与大模型」展示的实时语音能力清单
+#   3. 修改本文件后，后端自动热加载（无需手工同步多处代码）。
+# ==============================================================================
+
+version: "1.0"
+assistant_name: "小刘"
+reply_style: "回复必须简短、自然、口语化，适合直接语音播报，禁止 Markdown 或列表符号，尽量控制在 40 字以内。"
+
+capabilities:
+  # ----------------------------------------------------------------------------
+  # 1. 待机桌面 & 天气 & 时间
+  # ----------------------------------------------------------------------------
+  - id: weather_get
+    module: weather
+    title: "查询实时与明日天气"
+    ui_sync: "待机页天气卡片 / 设置 → 天气"
+    enabled_when: always
+    description: "查询当前及明天的实时天气（温度、天气状况、最高/最低温、湿度）。未指定城市时默认查本机配置城市。"
+    examples:
+      - "今天天气怎么样"
+      - "北京明天会下雨吗"
+      - "杭州现在多少度"
+    parameters:
+      type: object
+      properties:
+        city:
+          type: string
+          description: "可选城市名称，如 上海、北京、深圳；留空则查默认城市"
+    fast_path:
+      patterns:
+        - "^(查天气|查一下天气|今天天气|今天天气怎么样|现在天气|天气怎么样|天气)$"
+      args: {}
+
+  - id: weather_set_city
+    module: weather
+    title: "切换天气默认城市"
+    ui_sync: "设置 → 天气 → 城市与经纬度"
+    enabled_when: always
+    description: "将待机桌面显示的默认天气城市切换为指定城市，并立即刷新天气。"
+    examples:
+      - "把天气城市改成北京"
+      - "切换默认城市到杭州"
+    parameters:
+      type: object
+      properties:
+        city:
+          type: string
+          description: "目标城市名称，如 北京、深圳、杭州"
+      required: ["city"]
+
+  - id: system_get_time
+    module: standby
+    title: "查询当前时间与日期"
+    ui_sync: "待机页大号数字时钟与日期"
+    enabled_when: always
+    description: "获取当前的日期、星期几与精确时间。"
+    examples:
+      - "现在几点了"
+      - "今天星期几"
+    parameters:
+      type: object
+      properties: {}
+
+  # ----------------------------------------------------------------------------
+  # 2. 界面导航 & 外观与显示
+  # ----------------------------------------------------------------------------
+  - id: ui_navigate
+    module: ui
+    title: "切换界面与黑胶唱盘页"
+    ui_sync: "左侧导航栏（待机 / 音乐 / 设置）及底部播放条黑胶开关"
+    enabled_when: always
+    description: "切换当前屏幕显示的页面（待机桌面、音乐发现页、系统设置某分栏），或打开/收起全屏黑胶唱盘歌词页。"
+    examples:
+      - "回到待机页面"
+      - "打开音乐界面"
+      - "打开黑胶唱盘"
+      - "打开蓝牙设置"
+    parameters:
+      type: object
+      properties:
+        tab:
+          type: string
+          enum: ["standby", "music", "settings"]
+          description: "目标主页面"
+        settings_section:
+          type: string
+          enum: ["appearance", "network", "audio", "netease", "weather", "home_assistant", "voice", "system"]
+          description: "当 tab 为 settings 时可选指定设置子栏"
+        vinyl_open:
+          type: boolean
+          description: "是否打开(true)或关闭(false)全屏黑胶歌词页"
+    fast_path:
+      patterns:
+        - "^(打开黑胶|打开黑胶唱盘|展开黑胶|看歌词)$"
+      args:
+        vinyl_open: true
+
+  - id: ui_set_theme_mode
+    module: appearance
+    title: "切换视觉风格（氛围光 / 日夜自动）"
+    ui_sync: "设置 → 外观与显示 → 视觉风格 / 左侧栏主题快切按钮"
+    enabled_when: always
+    description: "切换桌面视觉风格：'ambient' 为专辑封面氛围光，'auto_day_night' 为日夜自动切换。"
+    examples:
+      - "切换到日夜自动模式"
+      - "换成专辑封面氛围光"
+    parameters:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: ["ambient", "auto_day_night"]
+      required: ["mode"]
+
+  - id: display_set_brightness
+    module: appearance
+    title: "调节屏幕亮度"
+    ui_sync: "设置 → 外观与显示 → 屏幕亮度滑块"
+    enabled_when: always
+    description: "设置屏幕亮度百分比 (0-100)，或通过 delta 相对调亮/调暗。"
+    examples:
+      - "亮度调到 50"
+      - "屏幕亮一点"
+      - "暗一点"
+    parameters:
+      type: object
+      properties:
+        percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        delta:
+          type: integer
+          description: "相对增减值，如 +20 或 -20"
+    fast_path_rules:
+      - pattern: "(亮一点|调亮|屏幕亮)"
+        args: { delta: 20 }
+      - pattern: "(暗一点|调暗|屏幕暗)"
+        args: { delta: -20 }
+
+  - id: display_sleep
+    module: appearance
+    title: "关闭屏幕（息屏）"
+    ui_sync: "左侧栏月亮息屏按钮 / SleepShield 防误触遮罩"
+    enabled_when: always
+    description: "关闭屏幕背光进入息屏待机状态。"
+    examples:
+      - "息屏"
+      - "关闭屏幕"
+    parameters:
+      type: object
+      properties: {}
+    fast_path:
+      patterns:
+        - "^(息屏|关闭屏幕|黑屏|睡吧)$"
+      args: {}
+
+  - id: display_wake
+    module: appearance
+    title: "点亮屏幕"
+    ui_sync: "VCNL4200 接近亮屏 / 轻触唤醒"
+    enabled_when: always
+    description: "恢复屏幕背光点亮显示。"
+    examples:
+      - "亮屏"
+      - "打开屏幕"
+    parameters:
+      type: object
+      properties: {}
+
+  # ----------------------------------------------------------------------------
+  # 3. 声音与蓝牙音箱
+  # ----------------------------------------------------------------------------
+  - id: audio_set_volume
+    module: audio
+    title: "调节扬声器音量"
+    ui_sync: "设置 → 声音与蓝牙 → 扬声器主音量滑块"
+    enabled_when: always
+    description: "设置音量百分比 (0-100)，或通过 delta 相对调大/调小音量。"
+    examples:
+      - "音量调到 40"
+      - "大声一点"
+      - "小声一点"
+    parameters:
+      type: object
+      properties:
+        percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        delta:
+          type: integer
+          description: "相对增减值，如 +15 或 -15"
+    fast_path_rules:
+      - pattern: "(大声|声音大|音量大|调大音量)"
+        args: { delta: 15 }
+      - pattern: "(小声|声音小|音量小|调小音量)"
+        args: { delta: -15 }
+
+  - id: audio_switch_output
+    module: audio
+    title: "切换蓝牙音箱 / 本机扬声器"
+    ui_sync: "设置 → 声音与蓝牙 → 音频输出设备 & 蓝牙音箱连接"
+    enabled_when: always
+    description: "连接并切换到已配对的蓝牙音箱播放（自动绕过 AEC），或切回本机内置扬声器（恢复 AEC 闭环）。"
+    examples:
+      - "切换到蓝牙音箱播放"
+      - "连上 Marshall 音箱"
+      - "切回本机扬声器"
+    parameters:
+      type: object
+      properties:
+        target:
+          type: string
+          description: "目标设备：'bluetooth' 表示蓝牙音箱，'builtin' 表示本机扬声器，或直接填蓝牙音箱名称关键词"
+      required: ["target"]
+    fast_path_rules:
+      - pattern: "(切回|切换到|用).*(本机|内置|自带).*(扬声器|喇叭|播放)"
+        args: { target: "builtin" }
+      - pattern: "(切到|切换|连接|连上|放到).*(蓝牙|音箱)"
+        args: { target: "bluetooth" }
+
+  - id: audio_list_devices
+    module: audio
+    title: "查看蓝牙音箱与音频输出列表"
+    ui_sync: "设置 → 声音与蓝牙"
+    enabled_when: always
+    description: "列出当前已知/已配对的蓝牙音箱以及可用音频输出设备。"
+    examples:
+      - "现在连着哪个音箱"
+      - "有哪些蓝牙音箱"
+    parameters:
+      type: object
+      properties: {}
+
+  # ----------------------------------------------------------------------------
+  # 4. 网易云音乐播放控制
+  # ----------------------------------------------------------------------------
+  - id: music_play
+    module: music
+    title: "搜索并播放网易云音乐"
+    ui_sync: "音乐发现页搜索 & 底部播放栏"
+    enabled_when: always
+    description: "在网易云音乐搜索指定歌曲或歌手并立即开始播放。"
+    examples:
+      - "放一首陈奕迅的单车"
+      - "我想听周杰伦的晴天"
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+          description: "歌名、歌手或关键词"
+      required: ["query"]
+
+  - id: music_toggle_pause
+    module: music
+    title: "暂停或继续播放音乐"
+    ui_sync: "音乐页底部播放栏 / 黑胶唱盘页 / 待机页迷你播放条"
+    enabled_when: always
+    description: "暂停当前正在播放的音乐，或恢复播放。"
+    examples:
+      - "暂停播放"
+      - "继续播放"
+    parameters:
+      type: object
+      properties: {}
+    fast_path:
+      patterns:
+        - "^(暂停|暂停播放|继续|继续播放|播放音乐)$"
+      args: {}
+
+  - id: music_next
+    module: music
+    title: "下一首"
+    ui_sync: "音乐页底部播放栏下一首按钮"
+    enabled_when: always
+    description: "切换到播放队列中的下一首歌曲。"
+    examples:
+      - "下一首"
+      - "切歌"
+    parameters:
+      type: object
+      properties: {}
+    fast_path:
+      patterns:
+        - "^(下一首|切歌|换一首)$"
+      args: {}
+
+  - id: music_prev
+    module: music
+    title: "上一首"
+    ui_sync: "音乐页底部播放栏上一首按钮"
+    enabled_when: always
+    description: "切换到播放队列中的上一首歌曲。"
+    examples:
+      - "上一首"
+    parameters:
+      type: object
+      properties: {}
+    fast_path:
+      patterns:
+        - "^(上一首)$"
+      args: {}
+
+  - id: music_stop
+    module: music
+    title: "停止音乐播放"
+    ui_sync: "音乐播放引擎 mpv"
+    enabled_when: always
+    description: "彻底停止当前音乐播放。"
+    examples:
+      - "停止播放"
+      - "别放歌了"
+    parameters:
+      type: object
+      properties: {}
+
+  # ----------------------------------------------------------------------------
+  # 5. 智能家居（Home Assistant，按需自动启用）
+  # ----------------------------------------------------------------------------
+  - id: ha_call_service
+    module: home_assistant
+    title: "控制 Home Assistant 智能家居设备"
+    ui_sync: "待机页右侧 HA 快捷卡片 / 设置 → Home Assistant"
+    enabled_when: ha_configured
+    description: "调用 Home Assistant 服务控制灯光、开关、风扇、空调等实体。"
+    examples:
+      - "打开客厅灯"
+      - "把书房台灯关了"
+    parameters:
+      type: object
+      properties:
+        domain:
+          type: string
+          description: "HA 域，如 light, switch, fan, climate"
+        service:
+          type: string
+          description: "服务名，如 turn_on, turn_off, toggle"
+        entity_id:
+          type: string
+          description: "完整实体 ID，如 light.living_room"
+      required: ["domain", "service", "entity_id"]
+
+  # ----------------------------------------------------------------------------
+  # 6. 系统状态与电源
+  # ----------------------------------------------------------------------------
+  - id: system_get_info
+    module: system
+    title: "查询设备 IP 与存储空间"
+    ui_sync: "设置 → 系统与电源"
+    enabled_when: always
+    description: "查询本机局域网 IP、剩余磁盘空间、当前亮度与音量等状态。"
+    examples:
+      - "查一下本机 IP"
+      - "还剩多少存储空间"
+    parameters:
+      type: object
+      properties: {}
+
+  - id: voice_set_ack_phrase
+    module: voice
+    title: "修改唤醒后或识别后固定应答词"
+    ui_sync: "设置 → 语音与大模型 → 唤醒后固定应答词 / 识别后固定应答词"
+    enabled_when: always
+    description: "修改唤醒后的固定应答词（如「我在哦」）或 ASR 识别成功后的固定应答词（如「我看看！」），并自动用当前百炼音色重新生成本地音频。"
+    examples:
+      - "把唤醒应答词改成在呢"
+      - "把识别后应答词改成好的我看看"
+    parameters:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: ["wake", "asr"]
+          description: "'wake' 表示唤醒后应答词，'asr' 表示识别后应答词"
+        text:
+          type: string
+          description: "新的简短应答词文本"
+      required: ["kind", "text"]

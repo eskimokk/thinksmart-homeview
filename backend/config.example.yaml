@@ -1,0 +1,55 @@
+server:
+  host: "0.0.0.0"
+  port: 8765
+  lan_pin: ""
+
+ui:
+  orientation: "landscape"
+  theme_mode: "ambient" # "ambient" | "auto_day_night"
+  day_start_hour: 7
+  night_start_hour: 19
+
+weather:
+  city: "Shanghai"
+  latitude: 31.2304
+  longitude: 121.4737
+
+screen:
+  brightness: 70
+  auto_sleep_seconds: 300
+  proximity_wake: true
+  proximity_threshold: 35
+  auto_brightness: false
+
+home_assistant:
+  enabled: false
+  url: ""
+  token: ""
+  entities: []
+
+music:
+  mpv_socket: "/tmp/thinksmart-mpv.sock"
+  duck_volume: 20
+  audio_device: "pipewire/thinksmart_aec_sink"
+
+voice:
+  enabled: true
+  kws_enabled: true
+  wake_word: "你好小刘"
+  wake_word_pinyin: "n ǐ h ǎo x iǎo l iú"
+  kws_threshold: 0.25
+  asr_provider: "openai_compat" # "openai_compat" (SiliconFlow free SenseVoiceSmall) | "dashscope_ws" (Aliyun Fun-ASR / Qwen3-ASR)
+  asr_base_url: "https://api.siliconflow.cn/v1"
+  asr_api_key: ""
+  asr_model: "FunAudioLLM/SenseVoiceSmall"
+  dashscope_api_key: ""
+  dashscope_model: "fun-asr-realtime" # "fun-asr-realtime" | "qwen3-asr-flash-realtime"
+  llm_base_url: "https://api.siliconflow.cn/v1"
+  llm_api_key: ""
+  llm_model: "Qwen/Qwen2.5-7B-Instruct"
+  tts_enabled: true
+  tts_model: "qwen3-tts-flash"
+  tts_voice: "Cherry" # Cherry | Serena | Chelsie | Ethan
+  wake_ack_text: "我在哦"
+  asr_ack_text: "我看看！"
+  kws_model_dir: ""

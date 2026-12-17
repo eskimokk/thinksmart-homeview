@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thinksmart-backend"
+version = "0.1.0"
+description = "Lightweight local daemon for ThinkSmart View desktop"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "python-multipart>=0.0.12",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+music = [
+    "pyncm @ git+https://github.com/zixing131/pyncm.git",
+    "segno>=1.6.1",
+]
+voice = ["sounddevice>=0.5.0", "numpy>=1.26.0", "sherpa-onnx>=1.10.0"]
+hardware = ["smbus2>=0.5.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]

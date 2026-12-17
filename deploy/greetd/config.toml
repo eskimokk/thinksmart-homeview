@@ -1,0 +1,9 @@
+# Place in /etc/greetd/config.toml
+# Automatically logs in user `ubuntu` on tty1 and launches cage + cog (WPE WebKit Kiosk).
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "env WLR_LIBINPUT_NO_DEVICES=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 cage -s -- cog --platform=wl --enable-mediasource=true http://127.0.0.1:8765"
+user = "ubuntu"
