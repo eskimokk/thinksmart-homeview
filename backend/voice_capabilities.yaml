@@ -325,6 +325,31 @@ capabilities:
       type: object
       properties: {}
 
+  - id: music_set_play_mode
+    module: music
+    title: "切换播放循环模式（列表循环 / 单曲循环 / 随机播放）"
+    ui_sync: "音乐页底部播放栏 / 黑胶唱盘页循环按钮"
+    enabled_when: always
+    description: "切换音乐播放循环模式：list（列表循环）、single（单曲循环）、shuffle（随机播放）；不指定则依次循环切换。"
+    examples:
+      - "单曲循环"
+      - "开启随机播放"
+      - "切回列表循环"
+    parameters:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: ["list", "single", "shuffle"]
+          description: "目标播放模式"
+    fast_path_rules:
+      - pattern: "^(单曲循环|开启单曲循环|循环这首歌)$"
+        args: { mode: "single" }
+      - pattern: "^(随机播放|开启随机播放|随便放)$"
+        args: { mode: "shuffle" }
+      - pattern: "^(列表循环|顺序播放|切回列表循环)$"
+        args: { mode: "list" }
+
   # ----------------------------------------------------------------------------
   # 5. 智能家居（Home Assistant，按需自动启用）
   # ----------------------------------------------------------------------------

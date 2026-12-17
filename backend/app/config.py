@@ -1,10 +1,12 @@
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.example.yaml"
+DEFAULT_DASHSCOPE_HOST = "dashscope.aliyuncs.com"
 
 
 class ServerConfig(BaseModel):
@@ -53,15 +55,12 @@ class VoiceConfig(BaseModel):
     wake_word: str = "你好小刘"
     wake_word_pinyin: str = "n ǐ h ǎo x iǎo l iú"
     kws_threshold: float = 0.25
-    asr_provider: Literal["openai_compat", "dashscope_ws"] = "openai_compat"
-    asr_base_url: str = "https://api.siliconflow.cn/v1"
-    asr_api_key: str = ""
-    asr_model: str = "FunAudioLLM/SenseVoiceSmall"
+    dashscope_host: str = ""
     dashscope_api_key: str = ""
     dashscope_model: str = "fun-asr-realtime"
-    llm_base_url: str = "https://api.siliconflow.cn/v1"
+    llm_base_url: str = "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
     llm_api_key: str = ""
-    llm_model: str = "Qwen/Qwen2.5-7B-Instruct"
+    llm_model: str = "qwen3.8-flash"
     tts_enabled: bool = True
     tts_model: str = "qwen3-tts-flash"
     tts_voice: str = "Cherry"
@@ -78,6 +77,29 @@ class AppConfig(BaseModel):
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
     music: MusicConfig = Field(default_factory=MusicConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+
+
+def _extract_host(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    if "://" in text:
+        return (urlparse(text).hostname or "").strip()
+    return text.split("/", 1)[0].strip()
+
+
+def resolve_dashscope_host(vc: VoiceConfig | None = None) -> str:
+    """Resolve Aliyun Bailian per-workspace host (*.maas.aliyuncs.com) or legacy dashscope host."""
+    cfg = vc or config_store.config.voice
+    explicit = _extract_host(cfg.dashscope_host)
+    if explicit and "{" not in explicit:
+        return explicit
+    llm_host = _extract_host(cfg.llm_base_url)
+    if llm_host and "{" not in llm_host and (
+        llm_host.endswith("maas.aliyuncs.com") or llm_host.endswith("dashscope.aliyuncs.com") or llm_host.endswith("dashscope-intl.aliyuncs.com")
+    ):
+        return llm_host
+    return DEFAULT_DASHSCOPE_HOST
 
 
 class ConfigStore:

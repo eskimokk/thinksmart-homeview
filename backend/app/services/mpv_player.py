@@ -2,10 +2,11 @@ import asyncio
 import json
 import logging
 import platform
+import random
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from app.config import config_store
 from app.services.netease import netease_service
@@ -13,6 +14,10 @@ from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.mpv")
 IS_LINUX = platform.system() == "Linux"
+HAS_MPV = shutil.which("mpv") is not None
+
+PlayMode = Literal["list", "single", "shuffle"]
+PLAY_MODES: tuple[PlayMode, ...] = ("list", "single", "shuffle")
 
 
 class MpvPlayer:
@@ -28,6 +33,8 @@ class MpvPlayer:
         self._ipc_lock = asyncio.Lock()
 
         self._saved_volume: float | None = None
+        self._duck_depth: int = 0
+        self.play_mode: PlayMode = "list"
         self.current_track: dict[str, Any] | None = None
         self.current_url: str = ""
         self.queue: list[dict[str, Any]] = []
@@ -41,25 +48,31 @@ class MpvPlayer:
         return config_store.config.music.mpv_socket
 
     def _ensure_mpv(self) -> bool:
-        if not shutil.which("mpv"):
+        if not HAS_MPV:
             return False
         if self._proc and self._proc.poll() is None and Path(self.socket_path).exists():
             return True
         Path(self.socket_path).unlink(missing_ok=True)
-        cmd = [
-            "mpv",
-            "--no-video",
-            "--idle=yes",
-            "--really-quiet",
-            f"--input-ipc-server={self.socket_path}",
-        ]
+        cmd = ["mpv", "--no-video", "--idle=yes", "--really-quiet", f"--input-ipc-server={self.socket_path}"]
         audio_dev = config_store.config.music.audio_device
         if IS_LINUX and audio_dev:
             cmd.append(f"--audio-device={audio_dev}")
         self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
 
-    async def _ensure_ipc(self) -> bool:
+    async def _write_cmd_unlocked(self, command: list[Any]) -> tuple[int, asyncio.Future[dict[str, Any]]]:
+        assert self._writer is not None
+        self._req_id += 1
+        req_id = self._req_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        payload = json.dumps({"command": command, "request_id": req_id}) + "\n"
+        self._writer.write(payload.encode("utf-8"))
+        await self._writer.drain()
+        return req_id, fut
+
+    async def _ensure_ipc_unlocked(self) -> bool:
+        """Must be called while holding self._ipc_lock; never re-acquires the lock."""
         if not self._ensure_mpv():
             return False
         if self._writer and not self._writer.is_closing():
@@ -74,9 +87,8 @@ class MpvPlayer:
 
         self._reader, self._writer = await asyncio.open_unix_connection(self.socket_path)
         self._listener_task = asyncio.create_task(self._ipc_read_loop())
-        await self._send_cmd(["observe_property", 1, "time-pos"])
-        await self._send_cmd(["observe_property", 2, "duration"])
-        await self._send_cmd(["observe_property", 3, "pause"])
+        for prop_id, prop_name in ((1, "time-pos"), (2, "duration"), (3, "pause")):
+            await self._write_cmd_unlocked(["observe_property", prop_id, prop_name])
         return True
 
     async def _ipc_read_loop(self) -> None:
@@ -100,8 +112,7 @@ class MpvPlayer:
 
                 event = msg.get("event")
                 if event == "property-change":
-                    name = msg.get("name")
-                    data = msg.get("data")
+                    name, data = msg.get("name"), msg.get("data")
                     if name == "time-pos" and isinstance(data, (int, float)):
                         self.position = float(data)
                         if abs(self.position - last_pos_broadcast) >= 1.0:
@@ -114,7 +125,7 @@ class MpvPlayer:
                         self.is_playing = not data
                         await ws_hub.broadcast("music", self.status())
                 elif event == "end-file" and msg.get("reason") == "eof":
-                    asyncio.create_task(self.next_track())
+                    asyncio.create_task(self.next_track(auto_advance=True))
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -145,16 +156,9 @@ class MpvPlayer:
 
     async def _send_cmd(self, command: list[Any]) -> dict[str, Any]:
         async with self._ipc_lock:
-            if not await self._ensure_ipc():
+            if not await self._ensure_ipc_unlocked():
                 return {"error": "mpv not installed"}
-            assert self._writer is not None
-            self._req_id += 1
-            req_id = self._req_id
-            fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-            self._pending[req_id] = fut
-            payload = json.dumps({"command": command, "request_id": req_id}) + "\n"
-            self._writer.write(payload.encode("utf-8"))
-            await self._writer.drain()
+            req_id, fut = await self._write_cmd_unlocked(command)
         try:
             return await asyncio.wait_for(fut, timeout=2.5)
         except asyncio.TimeoutError:
@@ -175,7 +179,7 @@ class MpvPlayer:
         self.position = 0.0
         self.duration = float(track_meta.get("duration") or 0.0)
         res = await self._send_cmd(["loadfile", url, "replace"])
-        if shutil.which("mpv"):
+        if HAS_MPV:
             await self._send_cmd(["set_property", "pause", False])
             self.is_playing = "error" not in res or res.get("error") == "success"
         else:
@@ -190,10 +194,28 @@ class MpvPlayer:
         await ws_hub.broadcast("music", self.status())
         return self.status()
 
-    async def next_track(self) -> dict[str, Any]:
+    async def set_play_mode(self, mode: str) -> dict[str, Any]:
+        if mode in PLAY_MODES:
+            self.play_mode = mode  # type: ignore[assignment]
+            await ws_hub.broadcast("music", self.status())
+        return self.status()
+
+    async def cycle_play_mode(self) -> dict[str, Any]:
+        idx = PLAY_MODES.index(self.play_mode)
+        self.play_mode = PLAY_MODES[(idx + 1) % len(PLAY_MODES)]
+        await ws_hub.broadcast("music", self.status())
+        return self.status()
+
+    async def next_track(self, auto_advance: bool = False) -> dict[str, Any]:
         if not self.queue:
             return self.status()
-        next_idx = (self.queue_index + 1) % len(self.queue)
+        if auto_advance and self.play_mode == "single" and 0 <= self.queue_index < len(self.queue):
+            next_idx = self.queue_index
+        elif self.play_mode == "shuffle" and len(self.queue) > 1:
+            choices = [i for i in range(len(self.queue)) if i != self.queue_index]
+            next_idx = random.choice(choices)
+        else:
+            next_idx = (self.queue_index + 1) % len(self.queue)
         return await self._play_queue_index(next_idx)
 
     async def prev_track(self) -> dict[str, Any]:
@@ -204,7 +226,7 @@ class MpvPlayer:
 
     async def _play_queue_index(self, idx: int) -> dict[str, Any]:
         track = self.queue[idx]
-        url = netease_service.get_track_url(int(track["id"]))
+        url = await asyncio.to_thread(netease_service.get_track_url, int(track["id"]))
         if not url:
             return {"ok": False, "error": "Unable to retrieve audio URL", **self.status()}
         self.queue_index = idx
@@ -231,20 +253,20 @@ class MpvPlayer:
         return self.status()
 
     async def duck(self) -> None:
-        """Read actual mpv volume and lower it during voice wake/listening."""
-        if not self.is_playing:
+        """Ref-counted ducking so nested voice calls never overwrite _saved_volume."""
+        self._duck_depth += 1
+        if self._duck_depth > 1 or not self.is_playing:
             return
         cur = await self._send_cmd(["get_property", "volume"])
-        if isinstance(cur.get("data"), (int, float)):
-            self._saved_volume = float(cur["data"])
-        else:
-            self._saved_volume = 100.0
+        self._saved_volume = float(cur["data"]) if isinstance(cur.get("data"), (int, float)) else 100.0
         target = min(self._saved_volume, float(config_store.config.music.duck_volume))
         await self._send_cmd(["set_property", "volume", target])
 
     async def unduck(self) -> None:
-        """Restore exact previous mpv volume after voice interaction completes."""
-        if self._saved_volume is not None:
+        """Restore exact previous mpv volume only when the outermost voice scope completes."""
+        if self._duck_depth > 0:
+            self._duck_depth -= 1
+        if self._duck_depth == 0 and self._saved_volume is not None:
             await self._send_cmd(["set_property", "volume", self._saved_volume])
             self._saved_volume = None
 
@@ -258,10 +280,11 @@ class MpvPlayer:
 
     def status(self) -> dict[str, Any]:
         return {
-            "mpv_available": shutil.which("mpv") is not None,
+            "mpv_available": HAS_MPV,
             "is_playing": self.is_playing,
+            "play_mode": self.play_mode,
             "track": self.current_track,
-            "stream_url": self.current_url if shutil.which("mpv") is None else "",
+            "stream_url": self.current_url if not HAS_MPV else "",
             "position": round(self.position, 1),
             "duration": round(self.duration, 1),
             "queue": self.queue,

@@ -11,6 +11,7 @@ import {
   SunMoon,
   Thermometer,
 } from "lucide-vue-next";
+import VinylDisc from "../components/VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -168,22 +169,11 @@ async function toggleMusic(event: Event) {
         @click="store.vinylPlayerOpen = true"
         class="glass-card-strong flex w-full max-w-xl cursor-pointer items-center gap-4 rounded-3xl px-4 py-3 transition-transform active:scale-[0.99]"
       >
-        <div
-          class="vinyl-disc vinyl-spinning flex h-12 w-12 shrink-0 items-center justify-center rounded-full p-2"
-          :class="{ 'vinyl-paused': !store.music.is_playing }"
-        >
-          <div
-            class="h-full w-full overflow-hidden rounded-full"
-            :style="store.music.track.cover ? {} : { background: store.currentTrackCoverGradient }"
-          >
-            <img
-              v-if="store.music.track.cover"
-              :src="store.music.track.cover"
-              alt="cover"
-              class="h-full w-full object-cover"
-            />
-          </div>
-        </div>
+        <VinylDisc
+          :cover="store.music.track.cover"
+          :gradient="store.currentTrackCoverGradient"
+          :playing="store.music.is_playing"
+        />
         <div class="min-w-0 flex-1">
           <p class="truncate text-sm font-semibold text-[var(--text-primary)]">{{ store.music.track.name }}</p>
           <p class="truncate text-xs text-[var(--text-secondary)]">

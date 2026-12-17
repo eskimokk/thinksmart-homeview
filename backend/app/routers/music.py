@@ -1,6 +1,8 @@
-from fastapi import APIRouter, Query
+import asyncio
+from fastapi import APIRouter, Body, Depends, Query
 from pydantic import BaseModel
 
+from app.routers.system import verify_lan_pin
 from app.services.mpv_player import mpv_player
 from app.services.netease import netease_service
 
@@ -16,10 +18,6 @@ class TrackPayload(BaseModel):
     duration: float = 0.0
 
 
-class SeekPayload(BaseModel):
-    seconds: float
-
-
 @router.get("/status")
 async def music_status():
     return {
@@ -31,82 +29,94 @@ async def music_status():
 
 @router.get("/qr/new")
 async def qr_new():
-    return netease_service.create_qr_login()
+    return await asyncio.to_thread(netease_service.create_qr_login)
 
 
 @router.get("/qr/check")
 async def qr_check(unikey: str = Query(...)):
-    return netease_service.check_qr_login(unikey)
+    return await asyncio.to_thread(netease_service.check_qr_login, unikey)
 
 
-@router.post("/logout")
+@router.post("/logout", dependencies=[Depends(verify_lan_pin)])
 async def music_logout():
-    return netease_service.logout()
+    return await asyncio.to_thread(netease_service.logout)
 
 
 @router.get("/search")
 async def music_search(q: str = Query(..., min_length=1)):
-    return {"songs": netease_service.search(q)}
+    return {"songs": await asyncio.to_thread(netease_service.search, q)}
 
 
 @router.get("/lyric")
 async def music_lyric(id: int = Query(...)):
-    return {"id": id, "lyric": netease_service.get_lyric(id)}
+    return {"id": id, "lyric": await asyncio.to_thread(netease_service.get_lyric, id)}
+
+
+@router.get("/similar")
+async def music_similar(id: int = Query(...)):
+    return {"id": id, "songs": await asyncio.to_thread(netease_service.get_similar_songs, id)}
 
 
 @router.get("/daily")
 async def music_daily():
-    return {"songs": netease_service.get_daily_songs()}
+    return {"songs": await asyncio.to_thread(netease_service.get_daily_songs)}
 
 
 @router.get("/playlists")
 async def music_user_playlists():
-    return {"playlists": netease_service.get_user_playlists()}
+    return {"playlists": await asyncio.to_thread(netease_service.get_user_playlists)}
 
 
 @router.get("/playlist/{playlist_id}")
 async def music_playlist_tracks(playlist_id: int):
-    return netease_service.get_playlist_tracks(playlist_id)
+    return await asyncio.to_thread(netease_service.get_playlist_tracks, playlist_id)
 
 
 @router.get("/recommend")
 async def music_recommend():
-    return {"playlists": netease_service.get_recommend_playlists()}
+    return {"playlists": await asyncio.to_thread(netease_service.get_recommend_playlists)}
 
 
-@router.post("/play")
+@router.post("/play", dependencies=[Depends(verify_lan_pin)])
 async def music_play(song: TrackPayload):
-    url = netease_service.get_track_url(song.id)
+    url = await asyncio.to_thread(netease_service.get_track_url, song.id)
     if not url:
         return {"ok": False, "error": "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"}
     return await mpv_player.play_url(url, song.model_dump())
 
 
-@router.post("/queue/add")
+@router.post("/queue/add", dependencies=[Depends(verify_lan_pin)])
 async def music_queue_add(song: TrackPayload):
     return await mpv_player.add_to_queue(song.model_dump())
 
 
-@router.post("/seek")
-async def music_seek(body: SeekPayload):
-    return await mpv_player.seek(body.seconds)
+@router.post("/seek", dependencies=[Depends(verify_lan_pin)])
+async def music_seek(seconds: float = Body(..., embed=True)):
+    return await mpv_player.seek(seconds)
 
 
-@router.post("/next")
+@router.post("/mode", dependencies=[Depends(verify_lan_pin)])
+async def music_mode(mode: str | None = Body(default=None, embed=True)):
+    if mode:
+        return await mpv_player.set_play_mode(mode)
+    return await mpv_player.cycle_play_mode()
+
+
+@router.post("/next", dependencies=[Depends(verify_lan_pin)])
 async def music_next():
     return await mpv_player.next_track()
 
 
-@router.post("/prev")
+@router.post("/prev", dependencies=[Depends(verify_lan_pin)])
 async def music_prev():
     return await mpv_player.prev_track()
 
 
-@router.post("/toggle")
+@router.post("/toggle", dependencies=[Depends(verify_lan_pin)])
 async def music_toggle():
     return await mpv_player.toggle_pause()
 
 
-@router.post("/stop")
+@router.post("/stop", dependencies=[Depends(verify_lan_pin)])
 async def music_stop():
     return await mpv_player.stop()

@@ -21,7 +21,7 @@ agent/
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 依赖声明（music / voice / hardware 可选组）
 │   ├── config.example.yaml                # 配置文件模板（运行时自动生成 config.yaml）
-│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，18 项能力）
+│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，20 项能力）
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
@@ -35,7 +35,7 @@ agent/
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
 │           ├── voice_agent.py             # 元数据驱动的两轮 Function Calling 语音 Agent
 │           ├── voice_listener.py          # sherpa-onnx KWS 常驻唤醒 + VAD 断句录音
-│           ├── asr_client.py              # 双 ASR 驱动（硅基流动 / 百炼 Fun-ASR & Qwen3-ASR）
+│           ├── asr_client.py              # 阿里云百炼业务空间双协议流式 ASR（Fun-ASR & Qwen3-ASR）
 │           ├── tts_service.py             # 阿里云百炼 qwen3-tts-flash SSE 内联流式 TTS
 │           ├── netease.py                 # 网易云音乐 pyncm 封装、SVG 二维码与会话持久化
 │           ├── mpv_player.py              # mpv 常驻 Unix Socket IPC 与精确 Audio Ducking
@@ -47,7 +47,7 @@ agent/
 │   └── src/
 │       ├── api/client.ts                  # 同源 REST / WebSocket 客户端（含可选 LAN PIN）
 │       ├── stores/app.ts                  # 全局状态、双主题引擎、封面氛围取色、浏览器音频回退
-│       ├── components/                    # NavRail / VinylPlayerModal / VoiceOverlay / SleepShield / TouchKeyboard
+│       ├── components/                    # NavRail / VinylDisc / VinylPlayerModal / VoiceOverlay / SleepShield / TouchKeyboard
 │       ├── views/                         # StandbyView / MusicView / SettingsView（8 独立分栏）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
 └── deploy/                                # ThinkSmart View 真机部署模板

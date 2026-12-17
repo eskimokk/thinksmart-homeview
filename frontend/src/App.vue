@@ -31,17 +31,17 @@ onUnmounted(() => {
     class="relative flex h-full w-full flex-col-reverse overflow-hidden md:flex-row"
     :class="themeBgClass"
   >
-    <!-- Apple Music–style organic cover wash when a real album cover is active in Ambient mode -->
+    <!-- Lightweight organic cover tint in Ambient mode (low blur radius for APQ8053 smooth compositing) -->
     <div
       v-if="store.resolvedTheme === 'ambient' && store.music.track?.cover"
-      class="pointer-events-none absolute inset-0 z-0 overflow-hidden opacity-35 transition-opacity duration-700"
+      class="pointer-events-none absolute inset-0 z-0 overflow-hidden opacity-22 transition-opacity duration-700"
     >
       <img
         :src="store.music.track.cover"
         alt=""
-        class="h-full w-full scale-125 object-cover blur-3xl saturate-150"
+        class="h-full w-full scale-110 object-cover blur-md"
       />
-      <div class="absolute inset-0 bg-[#141216]/55" />
+      <div class="absolute inset-0 bg-[#141216]/60" />
     </div>
 
     <NavRail />

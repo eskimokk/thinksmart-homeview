@@ -1,13 +1,13 @@
 import asyncio
 import logging
 import platform
-import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
-from app.config import config_store
-from app.services.asr_client import asr_client, pcm16_to_wav
+from app.config import config_store, resolve_dashscope_host
+from app.services.asr_client import asr_client
+from app.services.capability_registry import capability_registry
+from app.services.ha_client import ha_client
 from app.services.mpv_player import mpv_player
 from app.services.tts_service import tts_service
 from app.services.voice_agent import voice_agent
@@ -21,7 +21,6 @@ DEFAULT_KWS_MODEL_DIR = (
     / "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
 )
 KEYWORDS_FILE = Path(__file__).resolve().parent.parent.parent / "models" / "thinksmart_keywords.txt"
-WAKE_ACK_WAV = Path(__file__).resolve().parent.parent.parent / "assets" / "wake_ack.wav"
 
 try:
     import numpy as np  # type: ignore
@@ -44,21 +43,30 @@ BLOCK_SAMPLES = 1600  # 100 ms per chunk
 
 def _find_preferred_input_device() -> int | None:
     """Prefer PipeWire `thinksmart_aec_mic` on Linux when present; otherwise default host mic."""
-    if not HAS_SOUNDDEVICE:
+    if not HAS_SOUNDDEVICE or platform.system() != "Linux":
         return None
-    if platform.system() == "Linux":
-        try:
-            for idx, dev in enumerate(sd.query_devices()):
-                name = str(dev.get("name", ""))
-                if dev.get("max_input_channels", 0) > 0 and "thinksmart_aec_mic" in name:
-                    return idx
-        except Exception:
-            pass
+    try:
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0 and "thinksmart_aec_mic" in str(dev.get("name", "")):
+                return idx
+    except Exception:
+        pass
     return None
 
 
+def _decode_kws_chunk(spotter: Any, stream: Any, samples: Any) -> str:
+    stream.accept_waveform(SAMPLE_RATE, samples)
+    while spotter.is_ready(stream):
+        spotter.decode_stream(stream)
+    result = spotter.get_result(stream)
+    if result:
+        spotter.reset_stream(stream)
+        return str(result).strip()
+    return ""
+
+
 class VoiceListener:
-    """Handles always-on sherpa-onnx KWS wake word, local VAD mic recording, streaming ASR, and browser uploads."""
+    """Handles always-on sherpa-onnx KWS wake word, local VAD mic recording, streaming Bailian ASR, and browser uploads."""
 
     def __init__(self) -> None:
         self._listening: bool = False
@@ -75,12 +83,9 @@ class VoiceListener:
             p = Path(raw).expanduser()
             if p.exists():
                 return p
-        if DEFAULT_KWS_MODEL_DIR.exists():
-            return DEFAULT_KWS_MODEL_DIR
-        return None
+        return DEFAULT_KWS_MODEL_DIR if DEFAULT_KWS_MODEL_DIR.exists() else None
 
     def _find_model_file(self, model_dir: Path, prefix: str) -> str:
-        # Prefer int8 quantized ONNX for minimal RAM/CPU on APQ8053 and fast startup on macOS
         int8 = sorted(model_dir.glob(f"{prefix}*.int8.onnx"))
         if int8:
             return str(int8[0])
@@ -142,7 +147,7 @@ class VoiceListener:
         await self.start_kws_daemon()
 
     async def _kws_loop(self) -> None:
-        """Always-on low-CPU wake-word loop (sherpa-onnx KWS)."""
+        """Always-on low-CPU wake-word loop (sherpa-onnx KWS offloaded from event loop)."""
         try:
             spotter = await asyncio.to_thread(self._build_spotter)
         except Exception as exc:
@@ -182,13 +187,8 @@ class VoiceListener:
                             samples = await asyncio.wait_for(audio_q.get(), timeout=0.3)
                         except asyncio.TimeoutError:
                             continue
-                        stream.accept_waveform(SAMPLE_RATE, samples)
-                        while spotter.is_ready(stream):
-                            spotter.decode_stream(stream)
-                        result = spotter.get_result(stream)
-                        if result:
-                            detected_keyword = str(result).strip()
-                            spotter.reset_stream(stream)
+                        detected_keyword = await asyncio.to_thread(_decode_kws_chunk, spotter, stream, samples)
+                        if detected_keyword:
                             break
             except asyncio.CancelledError:
                 self._kws_running = False
@@ -216,11 +216,9 @@ class VoiceListener:
             "kws_running": self._kws_running,
             "kws_error": self._kws_error,
             "wake_word": vc.wake_word,
-            "asr_provider": vc.asr_provider,
-            "asr_configured": bool(
-                (vc.asr_provider == "dashscope_ws" and vc.dashscope_api_key.strip())
-                or (vc.asr_provider == "openai_compat" and (vc.asr_api_key.strip() or vc.llm_api_key.strip()))
-            ),
+            "dashscope_host": resolve_dashscope_host(vc),
+            "dashscope_model": vc.dashscope_model,
+            "asr_configured": bool(vc.dashscope_api_key.strip()),
             "tts_enabled": vc.tts_enabled,
         }
 
@@ -228,8 +226,31 @@ class VoiceListener:
         self._stop_event.set()
         return {"listening": False}
 
+    async def _dismiss_silently(self) -> dict[str, Any]:
+        await ws_hub.broadcast("voice", {"state": "idle", "text": "", "reply": "", "actions": []})
+        await tts_service.play_dismiss_chime()
+        return {"ok": False, "silent_dismiss": True, "text": "", "reply": "", "actions": []}
+
+    async def _run_transcript_pipeline(self, text: str) -> dict[str, Any]:
+        """Shared post-ASR execution pipeline: fast-path direct run or parallel asr_ack + LLM + TTS."""
+        if not text:
+            return await self._dismiss_silently()
+
+        # Only play post-ASR filler ("稍等！" / "我看看！") when the command misses local fast_path
+        # and will incur cloud LLM latency, so instant local commands feel crisp and immediate.
+        is_fast = capability_registry.match_fast_path(text, ha_configured=ha_client.is_configured()) is not None
+        asr_ack_task: asyncio.Task[None] | None = None
+        if not is_fast:
+            asr_ack_task = asyncio.create_task(tts_service.play_asr_ack())
+
+        result = await voice_agent.handle_text_command(text)
+        if asr_ack_task is not None:
+            await asr_ack_task
+        await tts_service.speak_text(str(result.get("reply", "")))
+        return {"ok": True, "text": text, **result}
+
     async def start_local_listen(self, wake_label: str = "") -> dict[str, Any]:
-        """Captures 16kHz mono audio from the host mic with energy VAD auto-stop, transcribes, and executes."""
+        """Captures 16kHz mono audio from the host mic with energy VAD auto-stop, streams to Bailian ASR, and executes."""
         if not HAS_SOUNDDEVICE:
             return {"ok": False, "error": "本机未安装 sounddevice / numpy，请使用浏览器麦克风按钮或安装 voice 依赖。"}
         if self._listening:
@@ -248,24 +269,18 @@ class VoiceListener:
 
         loop = asyncio.get_running_loop()
         pcm_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-        collected = bytearray()
-
-        vc = config_store.config.voice
-        use_streaming = vc.asr_provider == "dashscope_ws"
 
         async def _on_partial(partial_text: str) -> None:
             await ws_hub.broadcast("voice", {"state": "listening", "text": partial_text, "reply": "", "actions": []})
 
-        stream_task: asyncio.Task[str] | None = None
-        if use_streaming:
-            stream_task = asyncio.create_task(asr_client.stream_pcm_dashscope(pcm_queue, on_partial=_on_partial))
+        stream_task = asyncio.create_task(asr_client.stream_pcm_dashscope(pcm_queue, on_partial=_on_partial))
 
         speech_started = False
         silence_blocks = 0
         total_blocks = 0
-        max_blocks = 100  # 10 seconds hard cap
-        end_silence_blocks = 9  # 0.9 seconds silence after speech
-        start_timeout_blocks = 50  # 5 seconds waiting for user to start speaking
+        max_blocks = 100  # 10s hard cap
+        end_silence_blocks = 9  # 0.9s silence after speech
+        start_timeout_blocks = 50  # 5s waiting for speech
         rms_threshold = 0.015
 
         def _audio_callback(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
@@ -283,10 +298,7 @@ class VoiceListener:
             elif speech_started:
                 silence_blocks += 1
 
-            collected.extend(pcm_bytes)
-            if use_streaming:
-                loop.call_soon_threadsafe(pcm_queue.put_nowait, pcm_bytes)
-
+            loop.call_soon_threadsafe(pcm_queue.put_nowait, pcm_bytes)
             if (
                 total_blocks >= max_blocks
                 or (speech_started and silence_blocks >= end_silence_blocks)
@@ -306,34 +318,15 @@ class VoiceListener:
                 await self._stop_event.wait()
 
             if not speech_started:
-                if stream_task and not stream_task.done():
+                if not stream_task.done():
                     stream_task.cancel()
-                await ws_hub.broadcast("voice", {"state": "idle", "text": "", "reply": "", "actions": []})
-                await tts_service.play_dismiss_chime()
-                return {"ok": False, "silent_dismiss": True, "text": "", "reply": "", "actions": []}
+                return await self._dismiss_silently()
 
-            if use_streaming and stream_task is not None:
-                await pcm_queue.put(None)
-                text = await stream_task
-            else:
-                await ws_hub.broadcast("voice", {"state": "thinking", "text": "正在语音识别…", "reply": "", "actions": []})
-                wav_bytes = pcm16_to_wav(bytes(collected), sample_rate=SAMPLE_RATE, channels=1)
-                text = await asr_client.transcribe_wav(wav_bytes)
-
-            if not text:
-                await ws_hub.broadcast("voice", {"state": "idle", "text": "", "reply": "", "actions": []})
-                await tts_service.play_dismiss_chime()
-                return {"ok": False, "silent_dismiss": True, "text": "", "reply": "", "actions": []}
-
-            # Play fixed post-ASR ack ("我看看！") in parallel with LLM execution to mask thinking latency,
-            # then await it before speaking the final reply so the two never overlap.
-            asr_ack_task = asyncio.create_task(tts_service.play_asr_ack())
-            result = await voice_agent.handle_text_command(text)
-            await asr_ack_task
-            await tts_service.speak_text(str(result.get("reply", "")))
-            return {"ok": True, "text": text, **result}
+            await pcm_queue.put(None)
+            text = await stream_task
+            return await self._run_transcript_pipeline(text)
         except Exception as exc:
-            if stream_task and not stream_task.done():
+            if not stream_task.done():
                 stream_task.cancel()
             reply = f"语音识别失败：{exc}"
             await ws_hub.broadcast("voice", {"state": "done", "text": "", "reply": reply, "actions": []})
@@ -353,18 +346,7 @@ class VoiceListener:
 
         try:
             text = await asr_client.transcribe_wav(wav_bytes, on_partial=_on_partial)
-            if not text:
-                await ws_hub.broadcast("voice", {"state": "idle", "text": "", "reply": "", "actions": []})
-                await tts_service.play_dismiss_chime()
-                return {"ok": False, "silent_dismiss": True, "text": "", "reply": "", "actions": []}
-
-            # Play fixed post-ASR ack ("我看看！") in parallel with LLM execution to mask thinking latency,
-            # then await it before speaking the final reply so the two never overlap.
-            asr_ack_task = asyncio.create_task(tts_service.play_asr_ack())
-            result = await voice_agent.handle_text_command(text)
-            await asr_ack_task
-            await tts_service.speak_text(str(result.get("reply", "")))
-            return {"ok": True, "text": text, **result}
+            return await self._run_transcript_pipeline(text)
         except Exception as exc:
             reply = f"语音识别失败：{exc}"
             await ws_hub.broadcast("voice", {"state": "done", "text": "", "reply": reply, "actions": []})

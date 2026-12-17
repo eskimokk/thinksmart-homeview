@@ -7,12 +7,15 @@ import {
   Pause,
   Play,
   Repeat,
+  Repeat1,
+  Shuffle,
   SkipBack,
   SkipForward,
   Sparkles,
   Volume2,
 } from "lucide-vue-next";
-import { DEMO_TRACKS, findDemoTrack } from "../data/musicPreview";
+import { findDemoTrack } from "../data/musicPreview";
+import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -71,10 +74,9 @@ const currentTags = computed(() => {
   return demo?.tags ?? ["SQ"];
 });
 
-const similarTracks = computed(() => {
-  const curId = store.music.track?.id;
-  return DEMO_TRACKS.filter((t) => t.id !== curId);
-});
+const playModeLabel = computed(() =>
+  store.playMode === "single" ? "单曲循环" : store.playMode === "shuffle" ? "随机播放" : "列表循环",
+);
 
 function formatTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -169,34 +171,16 @@ function handleProgressClick(event: MouseEvent) {
           <div
             class="relative flex h-[328px] w-[328px] items-center justify-center rounded-full border border-white/10 bg-white/[0.06] p-4 shadow-2xl"
           >
-            <!-- Rotating Glossy Black Vinyl Disc -->
-            <div
-              class="vinyl-disc vinyl-spinning flex h-full w-full items-center justify-center rounded-full p-[52px]"
-              :class="{ 'vinyl-paused': !store.music.is_playing }"
-            >
-              <!-- Centered Circular Album Art -->
-              <div
-                class="relative flex h-full w-full items-center justify-center overflow-hidden rounded-full border-[3px] border-black/80 shadow-inner"
-                :style="store.music.track?.cover ? {} : { background: store.currentTrackCoverGradient }"
-              >
-                <img
-                  v-if="store.music.track?.cover"
-                  :src="store.music.track.cover"
-                  alt="cover"
-                  class="h-full w-full object-cover"
-                />
-                <div v-else class="flex flex-col items-center justify-center gap-7 px-4 text-center text-white">
-                  <span class="text-lg font-bold tracking-wide drop-shadow">
-                    {{ store.music.track?.name || "ThinkSmart" }}
-                  </span>
-                  <span class="text-xs font-medium text-white/85 drop-shadow">
-                    {{ store.music.track?.artists || "Music" }}
-                  </span>
-                </div>
-                <!-- Subtle center spindle dot -->
-                <div class="absolute h-3.5 w-3.5 rounded-full border-2 border-white/40 bg-black/75" />
-              </div>
-            </div>
+            <VinylDisc
+              :cover="store.music.track?.cover"
+              :gradient="store.currentTrackCoverGradient"
+              :playing="store.music.is_playing"
+              size-class="h-full w-full"
+              padding-class="p-[52px]"
+              :title="store.music.track?.name || 'ThinkSmart'"
+              :subtitle="store.music.track?.artists || 'Music'"
+              show-spindle
+            />
           </div>
         </div>
 
@@ -290,7 +274,7 @@ function handleProgressClick(event: MouseEvent) {
           <!-- Panel 3: Similar Recommendations -->
           <div v-else class="mt-4 h-[330px] space-y-2 overflow-y-auto pr-2">
             <button
-              v-for="song in similarTracks"
+              v-for="song in store.similarTracks"
               :key="song.id"
               type="button"
               @click="store.playTrack(song)"
@@ -298,12 +282,14 @@ function handleProgressClick(event: MouseEvent) {
             >
               <div class="flex min-w-0 items-center gap-3">
                 <div
-                  class="h-10 w-10 shrink-0 rounded-xl"
-                  :style="{ background: song.coverGradient }"
-                />
+                  class="h-10 w-10 shrink-0 overflow-hidden rounded-xl"
+                  :style="song.cover ? {} : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#fc3d49,#fb923c)' }"
+                >
+                  <img v-if="song.cover" :src="song.cover" alt="" class="h-full w-full object-cover" />
+                </div>
                 <div class="min-w-0">
                   <p class="truncate text-sm font-medium text-white">{{ song.name }}</p>
-                  <p class="truncate text-xs text-white/55">{{ song.artists }} · {{ song.album }}</p>
+                  <p class="truncate text-xs text-white/55">{{ song.artists }} · {{ song.album || "单曲" }}</p>
                 </div>
               </div>
               <Play :size="16" class="shrink-0 text-white/70" />
@@ -344,7 +330,7 @@ function handleProgressClick(event: MouseEvent) {
           <div class="flex items-center gap-4">
             <button
               type="button"
-              @click="store.toggleLike(store.music.track?.id)"
+              @click="store.toggleLike(store.music.track)"
               class="flex h-11 w-11 items-center justify-center rounded-full text-white/75 hover:bg-white/10"
             >
               <Heart
@@ -354,10 +340,14 @@ function handleProgressClick(event: MouseEvent) {
             </button>
             <button
               type="button"
-              class="flex h-11 w-11 items-center justify-center rounded-full text-white/60 hover:bg-white/10"
-              title="循环播放"
+              @click="store.cyclePlayMode()"
+              class="flex h-11 w-11 items-center justify-center rounded-full hover:bg-white/10 active:scale-95"
+              :class="store.playMode === 'list' ? 'text-white/60' : 'text-[#ff6b76]'"
+              :title="`播放模式：${playModeLabel}（点击切换）`"
             >
-              <Repeat :size="18" />
+              <Repeat1 v-if="store.playMode === 'single'" :size="18" />
+              <Shuffle v-else-if="store.playMode === 'shuffle'" :size="18" />
+              <Repeat v-else :size="18" />
             </button>
           </div>
 

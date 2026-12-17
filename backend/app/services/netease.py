@@ -1,10 +1,10 @@
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 logger = logging.getLogger("thinksmart.netease")
-
 SESSION_FILE = Path(__file__).resolve().parent.parent.parent / ".netease_session"
+T = TypeVar("T")
 
 try:
     import pyncm  # type: ignore
@@ -41,6 +41,14 @@ if HAS_PYNCM:
     def _daily_recommend_songs():
         return "/weapi/v3/discovery/recommend/songs", {}
 
+    @WeapiCryptoRequest
+    def _similar_songs(song_id: int):
+        return "/weapi/v1/discovery/simiSong", {"songid": str(song_id)}
+
+    @WeapiCryptoRequest
+    def _top_playlists(limit: int = 10):
+        return "/weapi/playlist/list", {"cat": "全部", "order": "hot", "limit": limit, "offset": 0, "total": True}
+
 
 def _format_song(s: dict[str, Any]) -> dict[str, Any]:
     artists = s.get("ar") or s.get("artists") or []
@@ -56,8 +64,18 @@ def _format_song(s: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _safe_call(label: str, default: T, fn: Callable[[], T]) -> T:
+    if not HAS_PYNCM:
+        return default
+    try:
+        return fn()
+    except Exception as exc:
+        logger.warning("NetEase %s failed: %s", label, exc)
+        return default
+
+
 class NetEaseService:
-    """Wrapper over pyncm with persistent QR login, daily songs, user playlists, search, lyrics, and stream URLs."""
+    """Wrapper over pyncm with persistent QR login, daily songs, user playlists, search, lyrics, similar tracks, and URLs."""
 
     def __init__(self) -> None:
         self._user: dict[str, Any] | None = None
@@ -85,16 +103,13 @@ class NetEaseService:
         if not HAS_PYNCM:
             return
         try:
-            dumped = pyncm.DumpCurrentSessionAsString()
-            SESSION_FILE.write_text(dumped, encoding="utf-8")
+            SESSION_FILE.write_text(pyncm.DumpCurrentSessionAsString(), encoding="utf-8")
             SESSION_FILE.chmod(0o600)
         except Exception as exc:
             logger.warning("Failed to persist NetEase session: %s", exc)
 
     def _refresh_user_profile(self) -> dict[str, Any] | None:
-        if not HAS_PYNCM:
-            return None
-        try:
+        def _query() -> dict[str, Any] | None:
             res = _account_status()
             profile = res.get("profile") or (res.get("data") or {}).get("profile")
             if profile and profile.get("userId"):
@@ -106,16 +121,12 @@ class NetEaseService:
                 }
             else:
                 self._user = None
-        except Exception as exc:
-            logger.warning("Failed to query NetEase login status: %s", exc)
-        return self._user
+            return self._user
+
+        return _safe_call("account_status", self._user, _query)
 
     def get_account_state(self) -> dict[str, Any]:
-        return {
-            "available": HAS_PYNCM,
-            "logged_in": self._user is not None,
-            "user": self._user,
-        }
+        return {"available": HAS_PYNCM, "logged_in": self._user is not None, "user": self._user}
 
     def logout(self) -> dict[str, Any]:
         self._user = None
@@ -134,16 +145,8 @@ class NetEaseService:
         if not key:
             return {"available": True, "error": f"获取二维码 key 失败: {res}"}
         url = f"https://music.163.com/login?codekey={key}"
-        qr_image = ""
-        if HAS_SEGNO:
-            qr = segno.make(url)
-            qr_image = qr.svg_data_uri(scale=6, border=2, dark="#111827", light="#ffffff")
-        return {
-            "available": True,
-            "unikey": key,
-            "qr_url": url,
-            "qr_image": qr_image,
-        }
+        qr_image = segno.make(url).svg_data_uri(scale=6, border=2, dark="#111827", light="#ffffff") if HAS_SEGNO else ""
+        return {"available": True, "unikey": key, "qr_url": url, "qr_image": qr_image}
 
     def check_qr_login(self, unikey: str) -> dict[str, Any]:
         if not HAS_PYNCM:
@@ -159,36 +162,22 @@ class NetEaseService:
         if code == 803:
             self._save_session()
             self._refresh_user_profile()
-            return {
-                "code": code,
-                "message": labels[803],
-                "logged_in": self._user is not None,
-                "user": self._user,
-            }
-        return {
-            "code": code,
-            "message": labels.get(code, res.get("message") or f"状态码 {code}"),
-            "logged_in": False,
-        }
+            return {"code": code, "message": labels[803], "logged_in": self._user is not None, "user": self._user}
+        return {"code": code, "message": labels.get(code, res.get("message") or f"状态码 {code}"), "logged_in": False}
 
     def search(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
-        if not HAS_PYNCM:
-            return []
-        try:
-            raw = apis.cloudsearch.GetSearchResult(query, type=1, limit=limit)
-            songs = raw.get("result", {}).get("songs", [])
-            return [_format_song(s) for s in songs]
-        except Exception as exc:
-            logger.warning("NetEase search failed: %s", exc)
-            return []
+        return _safe_call(
+            "search",
+            [],
+            lambda: [_format_song(s) for s in apis.cloudsearch.GetSearchResult(query, type=1, limit=limit).get("result", {}).get("songs", [])],
+        )
 
     def get_track_url(self, song_id: int) -> str | None:
         if not HAS_PYNCM:
             return None
-        for quality in ("exhigh", "higher", "standard"):
+        for quality in ("lossless", "higher", "standard"):
             try:
-                res = apis.track.GetTrackAudio([song_id], quality=quality)
-                data = res.get("data", [])
+                data = apis.track.GetTrackAudio([song_id], quality=quality).get("data", [])
                 if data and data[0].get("url"):
                     return str(data[0]["url"])
             except Exception as exc:
@@ -196,33 +185,34 @@ class NetEaseService:
         return None
 
     def get_lyric(self, song_id: int) -> str:
-        if not HAS_PYNCM:
-            return ""
-        try:
-            res = apis.track.GetTrackLyrics(song_id)
-            return str(res.get("lrc", {}).get("lyric", ""))
-        except Exception as exc:
-            logger.warning("NetEase get_lyric(%s) failed: %s", song_id, exc)
-            return ""
+        return _safe_call("get_lyric", "", lambda: str(apis.track.GetTrackLyrics(song_id).get("lrc", {}).get("lyric", "")))
+
+    def get_similar_songs(self, song_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        return _safe_call(
+            f"get_similar_songs({song_id})",
+            [],
+            lambda: [_format_song(s) for s in (_similar_songs(song_id).get("songs") or [])[:limit]],
+        )
 
     def get_daily_songs(self) -> list[dict[str, Any]]:
-        if not HAS_PYNCM or not self._user:
+        if not self._user:
             return []
-        try:
+
+        def _fetch() -> list[dict[str, Any]]:
             res = _daily_recommend_songs()
             songs = (res.get("data") or {}).get("dailySongs") or res.get("recommend") or []
             return [_format_song(s) for s in songs[:30]]
-        except Exception as exc:
-            logger.warning("NetEase get_daily_songs failed: %s", exc)
-            return []
+
+        return _safe_call("get_daily_songs", [], _fetch)
 
     def get_user_playlists(self, limit: int = 12) -> list[dict[str, Any]]:
-        if not HAS_PYNCM or not self._user:
+        if not self._user:
             return []
-        try:
-            res = apis.user.GetUserPlaylists(self._user["user_id"], limit=limit)
-            playlists = res.get("playlist", [])
-            return [
+        uid = self._user["user_id"]
+        return _safe_call(
+            "get_user_playlists",
+            [],
+            lambda: [
                 {
                     "id": int(p["id"]),
                     "name": str(p.get("name", "")),
@@ -230,19 +220,13 @@ class NetEaseService:
                     "track_count": int(p.get("trackCount", 0)),
                     "play_count": int(p.get("playCount", 0)),
                 }
-                for p in playlists
-            ]
-        except Exception as exc:
-            logger.warning("NetEase get_user_playlists failed: %s", exc)
-            return []
+                for p in apis.user.GetUserPlaylists(uid, limit=limit).get("playlist", [])
+            ],
+        )
 
     def get_playlist_tracks(self, playlist_id: int, limit: int = 40) -> dict[str, Any]:
-        if not HAS_PYNCM:
-            return {"playlist": None, "songs": []}
-        try:
-            res = apis.playlist.GetPlaylistInfo(playlist_id)
-            pl = res.get("playlist") or {}
-            tracks = pl.get("tracks") or []
+        def _fetch() -> dict[str, Any]:
+            pl = apis.playlist.GetPlaylistInfo(playlist_id).get("playlist") or {}
             return {
                 "playlist": {
                     "id": int(pl.get("id", playlist_id)),
@@ -250,30 +234,25 @@ class NetEaseService:
                     "cover": str(pl.get("coverImgUrl", "")),
                     "description": str(pl.get("description") or ""),
                 },
-                "songs": [_format_song(t) for t in tracks[:limit]],
+                "songs": [_format_song(t) for t in (pl.get("tracks") or [])[:limit]],
             }
-        except Exception as exc:
-            logger.warning("NetEase get_playlist_tracks(%s) failed: %s", playlist_id, exc)
-            return {"playlist": None, "songs": []}
+
+        return _safe_call(f"get_playlist_tracks({playlist_id})", {"playlist": None, "songs": []}, _fetch)
 
     def get_recommend_playlists(self, limit: int = 10) -> list[dict[str, Any]]:
-        if not HAS_PYNCM:
-            return []
-        try:
-            res = apis.playlist.GetTopPlaylists()
-            playlists = (res.get("playlists") or [])[:limit]
-            return [
+        return _safe_call(
+            "get_recommend_playlists",
+            [],
+            lambda: [
                 {
                     "id": int(p["id"]),
                     "name": str(p.get("name", "")),
                     "cover": str(p.get("coverImgUrl", "")),
                     "play_count": int(p.get("playCount", 0)),
                 }
-                for p in playlists
-            ]
-        except Exception as exc:
-            logger.warning("NetEase get_recommend_playlists failed: %s", exc)
-            return []
+                for p in (_top_playlists(limit=limit).get("playlists") or [])[:limit]
+            ],
+        )
 
 
 netease_service = NetEaseService()

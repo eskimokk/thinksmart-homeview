@@ -38,15 +38,12 @@ voice:
   wake_word: "你好小刘"
   wake_word_pinyin: "n ǐ h ǎo x iǎo l iú"
   kws_threshold: 0.25
-  asr_provider: "openai_compat" # "openai_compat" (SiliconFlow free SenseVoiceSmall) | "dashscope_ws" (Aliyun Fun-ASR / Qwen3-ASR)
-  asr_base_url: "https://api.siliconflow.cn/v1"
-  asr_api_key: ""
-  asr_model: "FunAudioLLM/SenseVoiceSmall"
+  dashscope_host: "" # 留空则自动从 llm_base_url 提取 {WorkspaceId}.{region}.maas.aliyuncs.com
   dashscope_api_key: ""
   dashscope_model: "fun-asr-realtime" # "fun-asr-realtime" | "qwen3-asr-flash-realtime"
-  llm_base_url: "https://api.siliconflow.cn/v1"
-  llm_api_key: ""
-  llm_model: "Qwen/Qwen2.5-7B-Instruct"
+  llm_base_url: "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+  llm_api_key: "" # 同为百炼业务空间时留空自动复用 dashscope_api_key
+  llm_model: "qwen3.8-flash"
   tts_enabled: true
   tts_model: "qwen3-tts-flash"
   tts_voice: "Cherry" # Cherry | Serena | Chelsie | Ethan

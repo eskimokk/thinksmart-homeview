@@ -18,12 +18,15 @@ import {
   QrCode,
   RefreshCw,
   Repeat,
+  Repeat1,
   Search,
+  Shuffle,
   SkipBack,
   SkipForward,
   Volume2,
 } from "lucide-vue-next";
 import { apiGet, apiPost, type NetEasePlaylist, type Track } from "../api/client";
+import VinylDisc from "../components/VinylDisc.vue";
 import {
   DEMO_TRACKS,
   FEATURE_CARDS,
@@ -77,13 +80,13 @@ const progressPct = computed(() => {
   return Math.min(100, Math.max(0, (store.music.position / store.music.duration) * 100));
 });
 
-const likedTracks = computed(() =>
-  DEMO_TRACKS.filter((t) => store.likedTrackIds.includes(t.id)),
+const playModeLabel = computed(() =>
+  store.playMode === "single" ? "单曲循环" : store.playMode === "shuffle" ? "随机播放" : "列表循环",
 );
 
 const displayTrackList = computed<Track[]>(() => {
   if (subView.value === "daily") return store.dailySongs.length ? store.dailySongs : DEMO_TRACKS;
-  if (subView.value === "liked") return likedTracks.value;
+  if (subView.value === "liked") return store.likedTracks;
   if (subView.value === "recent") return store.music.queue;
   if (subView.value === "playlist") return activePlaylistSongs.value;
   return searchResults.value;
@@ -678,7 +681,7 @@ async function handleLogout() {
                 <div class="flex shrink-0 items-center gap-3">
                   <button
                     type="button"
-                    @click.stop="store.toggleLike(song.id)"
+                    @click.stop="store.toggleLike(song)"
                     class="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10"
                   >
                     <Heart :size="16" :class="store.isLiked(song.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
@@ -729,22 +732,12 @@ async function handleLogout() {
       <!-- Left: Rotating Mini Vinyl Disc + Track Title + Heart -->
       <div class="flex min-w-0 flex-1 items-center gap-3.5">
         <div class="group flex min-w-0 items-center gap-3.5 text-left">
-          <div
-            class="vinyl-disc vinyl-spinning flex h-12 w-12 shrink-0 items-center justify-center rounded-full p-2 transition-transform group-hover:scale-105"
-            :class="{ 'vinyl-paused': !store.music.is_playing }"
-          >
-            <div
-              class="h-full w-full overflow-hidden rounded-full"
-              :style="store.music.track?.cover ? {} : { background: store.currentTrackCoverGradient }"
-            >
-              <img
-                v-if="store.music.track?.cover"
-                :src="store.music.track.cover"
-                alt=""
-                class="h-full w-full object-cover"
-              />
-            </div>
-          </div>
+          <VinylDisc
+            :cover="store.music.track?.cover"
+            :gradient="store.currentTrackCoverGradient"
+            :playing="store.music.is_playing"
+            class="transition-transform group-hover:scale-105"
+          />
 
           <div class="min-w-0">
             <div class="flex items-center gap-1.5">
@@ -765,7 +758,7 @@ async function handleLogout() {
 
         <button
           type="button"
-          @click.stop="store.toggleLike(store.music.track?.id)"
+          @click.stop="store.toggleLike(store.music.track)"
           class="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10 sm:flex"
         >
           <Heart :size="18" :class="store.isLiked(store.music.track?.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
@@ -776,10 +769,14 @@ async function handleLogout() {
       <div class="flex shrink-0 items-center gap-3.5" @click.stop>
         <button
           type="button"
-          class="hidden h-9 w-9 items-center justify-center rounded-full text-[var(--text-muted)] sm:flex"
-          title="列表循环"
+          @click="store.cyclePlayMode()"
+          class="hidden h-9 w-9 items-center justify-center rounded-full hover:bg-white/10 active:scale-95 sm:flex"
+          :class="store.playMode === 'list' ? 'text-[var(--text-muted)]' : 'text-[#fc3d49]'"
+          :title="`播放模式：${playModeLabel}（点击切换）`"
         >
-          <Repeat :size="16" />
+          <Repeat1 v-if="store.playMode === 'single'" :size="16" />
+          <Shuffle v-else-if="store.playMode === 'shuffle'" :size="16" />
+          <Repeat v-else :size="16" />
         </button>
 
         <button

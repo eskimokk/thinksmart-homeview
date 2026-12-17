@@ -20,8 +20,8 @@
               ▼                       ▼                       ▼                    ▼
        硬件与网络层             音乐与音频层            语音元数据引擎          外部轻服务
    VCNL4200 (IIO优先)        pyncm + mpv IPC       sherpa-onnx KWS (int8)   Open-Meteo 天气
-   背光 / wpctl / nmcli     PipeWire AEC / BT      硅基流动 & 百炼流式 ASR  Home Assistant (可选)
-   bluetoothctl / halt      (Mac 无mpv浏览器回退)   百炼 qwen3-tts-flash     OpenAI 兼容大模型
+   背光 / wpctl / nmcli     PipeWire AEC / BT      百炼双协议流式 ASR       Home Assistant (可选)
+   bluetoothctl / halt      (Mac 无mpv浏览器回退)   百炼 qwen3-tts-flash     百炼/OpenAI兼容大模型
 ```
 
 ### 1.1 技术栈定稿
@@ -70,7 +70,7 @@
 ## 3. 核心模块技术设计
 
 ### 3.1 硬件控制与权限（`backend/app/services/hardware.py`）
-* **VCNL4200 接近亮屏与环境光**：优先读取内核 IIO 节点（`/sys/bus/iio/devices/iio:device*/in_proximity_raw` 与 `in_illuminance_raw`），避免与内核 `vcnl4000` 驱动发生 I2C `EBUSY` 冲突；无 IIO 时才回退 `smbus2`。
+* **VCNL4200 接近亮屏与环境光自动调光**：优先读取内核 IIO 节点（`/sys/bus/iio/devices/iio:device*/in_proximity_raw` 与 `in_illuminance_raw`），避免与内核 `vcnl4000` 驱动发生 I2C `EBUSY` 冲突；无 IIO 时才回退 `smbus2`。环境光自动亮度采用对数映射（20%–100%）+ 8% 死区 + 5 秒冷却，且亮屏与自动调光不写入 `config.yaml`，减少 eMMC 擦写。
 * **蓝牙音箱与双模式音频输出**：
   * 通过 `bluetoothctl` 实现扫描、配对、信任、连接与断开；
   * 通过 `pactl` / `wpctl` 列出并切换 PipeWire 默认 Sink，同步调用 `mpv_player.set_audio_device()` 实时切流；
@@ -79,7 +79,7 @@
 
 ### 3.2 网易云音乐与播放引擎（`netease.py` + `mpv_player.py`）
 * **`pyncm` 适配与会话持久化**：因 PyPI 原包下架，`pyproject.toml` 已锁定公开镜像 `zixing131/pyncm`（`1.3.7`）；扫码登录通过 `WeapiCryptoRequest` 实现，使用 `segno` 后端生成离线 SVG 矢量二维码；登录成功后通过 `DumpCurrentSessionAsString()` 持久化至 `backend/.netease_session`（`0600` 权限），重启自动恢复账号、每日推荐与个人歌单。
-* **`mpv` 常驻长连接 IPC**：单条 Unix Socket 异步读循环监听 `time-pos`、`duration`、`pause` 与 `end-file`（自动播放队列下一首）；`duck()` 前实时查询当前 `mpv` 音量，语音结束后精确 `unduck()` 还原。
+* **`mpv` 常驻长连接 IPC**：单条 Unix Socket 异步读循环监听 `time-pos`、`duration`、`pause` 与 `end-file`（按 `list`/`single`/`shuffle` 播放模式自动切歌）；IPC 写入与初始化采用无重入锁设计避免死锁；`duck()` / `unduck()` 采用引用计数防嵌套覆盖，确保语音播报结束后精确还原音量。
 * **开发机回退机制**：未安装 `mpv` 时（如 macOS 开发机），`status()` 透出 `stream_url` 与 `mpv_available: false`，前端自动用浏览器 `<audio>` 播放并同步进度与歌词；Linux 真机安装 `mpv` 后自动切回纯 `mpv` 播放。
 
 ### 3.3 元数据驱动语音交互架构（SSOT）
@@ -98,13 +98,13 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 * **端到端语音闭环**：
   1. **常驻唤醒（`voice_listener.py`）**：`sherpa-onnx` int8 KWS 常驻监听「你好小刘」（`n ǐ h ǎo x iǎo l iú`），Linux 上自动优先采音 `thinksmart_aec_mic`；
   2. **零延迟固定应答**：唤醒命中 → `mpv.duck()` → 浮层弹出 → **先播完本地固定文件 `backend/assets/wake_ack.wav`（「我在哦」）再开麦收音**，杜绝自录回声；
-  3. **VAD 断句、沉默轻提示与识别后固定应答**：未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`（「叮」）；若 ASR 返回非空文本，立刻异步并行播放本地固定 `backend/assets/asr_ack.wav`（「我看看！」）以遮蔽大模型思考延迟，并在播报最终结果前等待其播完避免声音重叠；
-  4. **双国内流式 ASR（`asr_client.py`）**：
-     * `openai_compat`：默认硅基流动免费 `FunAudioLLM/SenseVoiceSmall`（自动剥离 `<|...|>` 标签）；
-     * `dashscope_ws`：阿里云百炼真流式 WebSocket，原生双协议支持 **`fun-asr-realtime`**（Inference WS，抗噪强）与 **`qwen3-asr-flash-realtime`**（Realtime WS，中英混说纠错强）；
-  5. **两轮 Function Calling + 高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
-     * 命中 `fast_path` 零延迟直出；复杂意图经大模型调用工具后，将真实执行结果回传大模型生成 ≤40 字纯口语中文；
-     * 通过阿里云百炼 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable` 单次内联返回 24 kHz PCM，自动剥离内层 44 字节流式 `RIFF` 头消除开头爆音）播报，支持在设置页一键用选定音色重生成 `wake_ack.wav` 保持音色完全一致。
+  3. **VAD 断句、沉默轻提示与识别后固定应答**：未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`（「叮」）；若未命中本地短路（需请求云端大模型），立刻异步并行播放本地固定 `backend/assets/asr_ack.wav`（「我看看！」）以遮蔽大模型思考延迟，并在播报最终结果前等待其播完避免声音重叠；
+  4. **阿里云百炼业务空间双协议流式 ASR（`asr_client.py`）**：
+     * 统一解析业务空间专属域名（`{WorkspaceId}.{region}.maas.aliyuncs.com`，留空自动从 `llm_base_url` 提取）；
+     * 原生维护两套独立 WebSocket 协议：**`fun-asr-realtime`**（`/api-ws/v1/inference`，抗噪强）与 **`qwen3-asr-flash-realtime`**（`/api-ws/v1/realtime`，中英混说纠错强）；
+  5. **元数据 Function Calling + 高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
+     * 命中 `fast_path` 零延迟直出；单工具已返回确定性 `spoken` 回复时直接播报（省去冗余二轮 LLM 延迟），查询/多工具意图经二轮大模型生成 ≤40 字纯口语中文；
+     * 通过阿里云百炼业务空间专属端点调用 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable` 单次内联返回 24 kHz PCM，自动剥离内层 44 字节流式 `RIFF` 头消除开头爆音）播报，支持在设置页一键用选定音色重生成 `wake_ack.wav` / `asr_ack.wav` 保持音色完全一致。
 
 ---
 
@@ -114,7 +114,7 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
   * **系统与硬件**：`GET/PUT /api/system/config`、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
   * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询）
   * **Home Assistant**：`GET /api/ha/status`、`POST /api/ha/call`
-  * **网易云音乐**：`GET /api/music/status`、`GET /api/music/qr/new`、`GET /api/music/qr/check`、`POST /api/music/logout`、`GET /api/music/search`、`GET /api/music/lyric`、`GET /api/music/daily`、`GET /api/music/playlists`、`GET /api/music/playlist/{id}`、`GET /api/music/recommend`、`POST /api/music/play`、`POST /api/music/queue/add`、`POST /api/music/seek`、`POST /api/music/next`、`POST /api/music/prev`、`POST /api/music/toggle`、`POST /api/music/stop`
+  * **网易云音乐**：`GET /api/music/status`、`GET /api/music/qr/new`、`GET /api/music/qr/check`、`POST /api/music/logout`、`GET /api/music/search`、`GET /api/music/lyric`、`GET /api/music/similar`、`GET /api/music/daily`、`GET /api/music/playlists`、`GET /api/music/playlist/{id}`、`GET /api/music/recommend`、`POST /api/music/play`、`POST /api/music/queue/add`、`POST /api/music/seek`、`POST /api/music/mode`、`POST /api/music/next`、`POST /api/music/prev`、`POST /api/music/toggle`、`POST /api/music/stop`
   * **语音与 TTS**：`GET /api/voice/status`、`GET /api/voice/tools`、`GET /api/voice/capabilities`、`POST /api/voice/command`、`POST /api/voice/listen/start`、`POST /api/voice/listen/stop`、`POST /api/voice/audio`、`POST /api/voice/wake-ack/regenerate`、`POST /api/voice/asr-ack/regenerate`
 * **WebSocket 广播事件（`/ws`）**：
   * `voice`：`{"state": "idle|listening|thinking|done", "text", "reply", "actions"}`
@@ -131,5 +131,5 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 | :--- | :---: | :--- |
 | **M1 — 底座与 Apple 风横屏 UI** | ✅ 已完成 | Vue 3 + FastAPI 同源托管、Apple 风格双主题、8 分栏独立设置页、Open-Meteo 天气与常用城市即时切换、WebSocket 同步。 |
 | **M2 — 网易云与智能家居闭环** | ✅ 已完成 | 网易云主界面 + 全屏黑胶唱盘与同步歌词、矢量二维码登录与会话持久化、蓝牙音箱/音频输出 API 与 UI、HA 桥接。 |
-| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、硅基流动 + 百炼双流式 ASR、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 18 项元数据驱动。 |
+| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 20 项元数据驱动。 |
 | **M4 — ThinkSmart View 真机上机与调优** | ⏳ 待执行 | 真机获取 SSH（清理旧系统或干净重刷 `rickx/ubuntu-thinksmart`）→ 卸载 KDE 释放 eMMC + 开 1 GB zram → 部署 `deploy/` 模板 → 跑 `m0-smoke-test.sh` 验证 `greetd+cage+cog`、IIO VCNL4200、PipeWire AEC 消回声、蓝牙音箱与 24 小时稳定性。 |

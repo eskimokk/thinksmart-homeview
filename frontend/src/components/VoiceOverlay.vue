@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from "vue";
 import { Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
-import { apiPost } from "../api/client";
+import { apiPost, buildAuthHeaders } from "../api/client";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -95,12 +95,17 @@ async function finishBrowserRecording(sendAudio: boolean) {
   try {
     const form = new FormData();
     form.append("file", wavBlob, "voice.wav");
-    const resp = await fetch("/api/voice/audio", { method: "POST", body: form });
+    const resp = await fetch("/api/voice/audio", { method: "POST", headers: buildAuthHeaders(), body: form });
     const data = (await resp.json()) as {
+      silent_dismiss?: boolean;
       text?: string;
       reply?: string;
       actions?: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
     };
+    if (data.silent_dismiss) {
+      store.closeVoiceOverlay();
+      return;
+    }
     store.voice = {
       visible: true,
       state: "done",
@@ -261,7 +266,7 @@ onUnmounted(() => {
               <span v-if="recordingMode === 'browser'">浏览器麦克风录音中（说完自动识别）</span>
               <span v-else-if="recordingMode === 'device'">本机麦克风聆听中（VAD 自动断句）</span>
               <span v-else-if="store.voice.state === 'thinking'">正在识别与执行…</span>
-              <span v-else>语音助手（{{ store.config.voice.asr_provider === "dashscope_ws" ? "百炼流式" : "硅基流动" }}）</span>
+              <span v-else>语音助手（阿里云百炼 · {{ store.config.voice.dashscope_model }}）</span>
             </p>
             <p v-if="store.voice.text" class="mt-0.5 text-base font-medium text-white">
               {{ store.voice.text }}

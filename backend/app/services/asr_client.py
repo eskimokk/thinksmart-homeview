@@ -3,25 +3,13 @@ import base64
 import io
 import json
 import logging
-import re
 import uuid
 import wave
-from typing import Any, Awaitable, Callable
+from typing import Awaitable, Callable
 
-import httpx
-
-from app.config import config_store
+from app.config import config_store, resolve_dashscope_host
 
 logger = logging.getLogger("thinksmart.asr")
-
-DASHSCOPE_INFERENCE_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
-DASHSCOPE_REALTIME_WS_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
-SENSEVOICE_TAG_RE = re.compile(r"<\|[^|]+\|>")
-
-
-def clean_asr_text(raw: str) -> str:
-    """Strip SenseVoice emotion/language markers like <|zh|><|NEUTRAL|><|Speech|>."""
-    return SENSEVOICE_TAG_RE.sub("", raw or "").strip()
 
 
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
@@ -40,132 +28,96 @@ def wav_to_pcm16(wav_bytes: bytes) -> bytes:
 
 
 class AsrClient:
-    """Multi-driver ASR client: SiliconFlow/OpenAI-compat + Aliyun DashScope (fun-asr-realtime & qwen3-asr-flash-realtime)."""
-
-    def __init__(self) -> None:
-        self._http: httpx.AsyncClient | None = None
-
-    def _client(self) -> httpx.AsyncClient:
-        if self._http is None or self._http.is_closed:
-            self._http = httpx.AsyncClient(timeout=25.0)
-        return self._http
+    """Aliyun Bailian dual-protocol streaming ASR client (fun-asr-realtime & qwen3-asr-flash-realtime)."""
 
     async def shutdown(self) -> None:
-        if self._http and not self._http.is_closed:
-            await self._http.aclose()
+        return None
 
     async def transcribe_wav(
         self,
         wav_bytes: bytes,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
-        vc = config_store.config.voice
-        if vc.asr_provider == "dashscope_ws":
-            pcm = wav_to_pcm16(wav_bytes)
-            q: asyncio.Queue[bytes | None] = asyncio.Queue()
-            chunk_size = 3200  # 100ms of 16kHz 16-bit mono PCM
-            for i in range(0, len(pcm), chunk_size):
-                q.put_nowait(pcm[i : i + chunk_size])
-            q.put_nowait(None)
-            return await self.stream_pcm_dashscope(q, on_partial=on_partial)
-
-        return await self._transcribe_openai_compat(wav_bytes)
-
-    async def _transcribe_openai_compat(self, wav_bytes: bytes) -> str:
-        vc = config_store.config.voice
-        api_key = vc.asr_api_key.strip() or vc.llm_api_key.strip()
-        if not api_key:
-            raise ValueError("请先在「设置 → 语音与大模型」填写硅基流动（或 OpenAI 兼容）ASR API Key。")
-        base = vc.asr_base_url.rstrip("/")
-        model = vc.asr_model.strip() or "FunAudioLLM/SenseVoiceSmall"
-
-        resp = await self._client().post(
-            f"{base}/audio/transcriptions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            data={"model": model},
-            files={"file": ("voice.wav", wav_bytes, "audio/wav")},
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"ASR 请求失败 ({resp.status_code}): {resp.text[:240]}")
-        payload: dict[str, Any] = resp.json()
-        return clean_asr_text(str(payload.get("text", "")))
+        pcm = wav_to_pcm16(wav_bytes)
+        q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        chunk_size = 3200  # 100ms of 16kHz 16-bit mono PCM
+        for i in range(0, len(pcm), chunk_size):
+            q.put_nowait(pcm[i : i + chunk_size])
+        q.put_nowait(None)
+        return await self.stream_pcm_dashscope(q, on_partial=on_partial)
 
     async def stream_pcm_dashscope(
         self,
         pcm_queue: asyncio.Queue[bytes | None],
         on_partial: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
-        """Dispatches DashScope streaming ASR to either qwen3-asr-flash-realtime or fun-asr-realtime."""
+        """Dispatches Bailian streaming ASR to qwen3-asr-flash-realtime or fun-asr-realtime."""
         vc = config_store.config.voice
         api_key = vc.dashscope_api_key.strip()
         if not api_key:
-            raise ValueError("请先在「设置 → 语音与大模型」填写阿里云百炼 DashScope API Key。")
+            raise ValueError("请先在「设置 → 语音与大模型」填写阿里云百炼 API Key。")
 
+        host = resolve_dashscope_host(vc)
         model = vc.dashscope_model.strip() or "fun-asr-realtime"
         if "qwen" in model.lower():
-            return await self._stream_qwen_realtime(api_key, model, pcm_queue, on_partial)
-        return await self._stream_fun_asr(api_key, model, pcm_queue, on_partial)
+            return await self._stream_qwen_realtime(host, api_key, model, pcm_queue, on_partial)
+        return await self._stream_fun_asr(host, api_key, model, pcm_queue, on_partial)
 
     async def _stream_fun_asr(
         self,
+        host: str,
         api_key: str,
         model: str,
         pcm_queue: asyncio.Queue[bytes | None],
         on_partial: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
-        """Aliyun DashScope Inference WebSocket protocol (fun-asr-realtime)."""
+        """Aliyun Bailian Inference WebSocket protocol (/api-ws/v1/inference, fun-asr-realtime)."""
         import websockets  # type: ignore
 
+        url = f"wss://{host}/api-ws/v1/inference"
         task_id = uuid.uuid4().hex
         headers = {"Authorization": f"bearer {api_key}"}
 
         final_sentences: list[str] = []
         latest_partial = ""
 
-        async with websockets.connect(DASHSCOPE_INFERENCE_WS_URL, additional_headers=headers, open_timeout=10) as ws:
-            run_task = {
-                "header": {
-                    "action": "run-task",
-                    "task_id": task_id,
-                    "streaming": "duplex",
-                },
-                "payload": {
-                    "task_group": "audio",
-                    "task": "asr",
-                    "function": "recognition",
-                    "model": model,
-                    "parameters": {
-                        "format": "pcm",
-                        "sample_rate": 16000,
-                        "language_hints": ["zh", "en"],
-                    },
-                    "input": {},
-                },
-            }
-            await ws.send(json.dumps(run_task))
+        async with websockets.connect(url, additional_headers=headers, open_timeout=10) as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
+                        "payload": {
+                            "task_group": "audio",
+                            "task": "asr",
+                            "function": "recognition",
+                            "model": model,
+                            "parameters": {
+                                "format": "pcm",
+                                "sample_rate": 16000,
+                                "language_hints": ["zh", "en"],
+                            },
+                            "input": {},
+                        },
+                    }
+                )
+            )
 
-            started_raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
-            started = json.loads(started_raw)
-            ev = (started.get("header") or {}).get("event")
-            if ev == "task-failed":
+            started = json.loads(await asyncio.wait_for(ws.recv(), timeout=8.0))
+            if (started.get("header") or {}).get("event") == "task-failed":
                 msg = (started.get("header") or {}).get("error_message") or str(started)
                 raise RuntimeError(f"Fun-ASR 启动失败：{msg}")
 
             async def _sender() -> None:
-                while True:
-                    chunk = await pcm_queue.get()
-                    if chunk is None:
-                        break
+                while (chunk := await pcm_queue.get()) is not None:
                     await ws.send(chunk)
-                finish_task = {
-                    "header": {
-                        "action": "finish-task",
-                        "task_id": task_id,
-                        "streaming": "duplex",
-                    },
-                    "payload": {"input": {}},
-                }
-                await ws.send(json.dumps(finish_task))
+                await ws.send(
+                    json.dumps(
+                        {
+                            "header": {"action": "finish-task", "task_id": task_id, "streaming": "duplex"},
+                            "payload": {"input": {}},
+                        }
+                    )
+                )
 
             async def _receiver() -> None:
                 nonlocal latest_partial
@@ -192,46 +144,44 @@ class AsrClient:
 
             await asyncio.gather(_sender(), _receiver())
 
-        return clean_asr_text("".join(final_sentences) + latest_partial)
+        return ("".join(final_sentences) + latest_partial).strip()
 
     async def _stream_qwen_realtime(
         self,
+        host: str,
         api_key: str,
         model: str,
         pcm_queue: asyncio.Queue[bytes | None],
         on_partial: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
-        """Aliyun DashScope OpenAI-style Realtime WebSocket protocol (qwen3-asr-flash-realtime)."""
+        """Aliyun Bailian Realtime WebSocket protocol (/api-ws/v1/realtime, qwen3-asr-flash-realtime)."""
         import websockets  # type: ignore
 
-        url = f"{DASHSCOPE_REALTIME_WS_URL}?model={model}"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "OpenAI-Beta": "realtime=v1",
-        }
+        url = f"wss://{host}/api-ws/v1/realtime?model={model}"
+        headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
 
         final_transcript = ""
         partial_buf = ""
 
         async with websockets.connect(url, additional_headers=headers, open_timeout=10) as ws:
-            update_event = {
-                "event_id": uuid.uuid4().hex,
-                "type": "session.update",
-                "session": {
-                    "modalities": ["text"],
-                    "input_audio_format": "pcm",
-                    "sample_rate": 16000,
-                    "input_audio_transcription": {"language": "zh"},
-                    "turn_detection": None,
-                },
-            }
-            await ws.send(json.dumps(update_event))
+            await ws.send(
+                json.dumps(
+                    {
+                        "event_id": uuid.uuid4().hex,
+                        "type": "session.update",
+                        "session": {
+                            "modalities": ["text"],
+                            "input_audio_format": "pcm",
+                            "sample_rate": 16000,
+                            "input_audio_transcription": {"language": "zh"},
+                            "turn_detection": None,
+                        },
+                    }
+                )
+            )
 
             async def _sender() -> None:
-                while True:
-                    chunk = await pcm_queue.get()
-                    if chunk is None:
-                        break
+                while (chunk := await pcm_queue.get()) is not None:
                     await ws.send(
                         json.dumps(
                             {
@@ -274,7 +224,7 @@ class AsrClient:
 
             await asyncio.gather(_sender(), _receiver())
 
-        return clean_asr_text(final_transcript or partial_buf)
+        return (final_transcript or partial_buf).strip()
 
 
 asr_client = AsrClient()

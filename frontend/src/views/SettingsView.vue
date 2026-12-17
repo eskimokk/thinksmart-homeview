@@ -82,44 +82,27 @@ const ttsVoicePresets = [
   { id: "Ethan", label: "Ethan · 晨煦", desc: "清澈稳重、阳光暖男" },
 ];
 
-const regeneratingAck = ref(false);
-const regeneratingAsrAck = ref(false);
+const regeneratingKind = ref<"" | "wake" | "asr">("");
 
-async function regenerateWakeAck() {
-  regeneratingAck.value = true;
-  notice.value = "正在通过百炼 qwen3-tts-flash 生成并试听唤醒应答…";
+async function regenerateAck(kind: "wake" | "asr") {
+  regeneratingKind.value = kind;
+  const label = kind === "wake" ? "唤醒应答" : "识别后应答";
+  const phrase = kind === "wake" ? draft.value.voice.wake_ack_text : draft.value.voice.asr_ack_text;
+  const endpoint = kind === "wake" ? "/api/voice/wake-ack/regenerate" : "/api/voice/asr-ack/regenerate";
+  notice.value = `正在通过百炼 qwen3-tts-flash 生成并试听${label}…`;
   try {
     await store.saveConfig(draft.value);
-    const res = await apiPost<{ ok: boolean; voice?: string; error?: string }>("/api/voice/wake-ack/regenerate", {
-      text: draft.value.voice.wake_ack_text,
+    const res = await apiPost<{ ok: boolean; voice?: string; error?: string }>(endpoint, {
+      text: phrase,
       voice: draft.value.voice.tts_voice,
     });
     notice.value = res.ok
-      ? `已用 ${res.voice} 音色更新「${draft.value.voice.wake_ack_text}」`
+      ? `已用 ${res.voice} 音色更新${label}「${phrase}」`
       : `生成失败：${res.error || "请先填写阿里云百炼 API Key"}`;
   } catch (err) {
     notice.value = err instanceof Error ? err.message : "生成失败";
   } finally {
-    regeneratingAck.value = false;
-  }
-}
-
-async function regenerateAsrAck() {
-  regeneratingAsrAck.value = true;
-  notice.value = "正在通过百炼 qwen3-tts-flash 生成并试听识别后应答…";
-  try {
-    await store.saveConfig(draft.value);
-    const res = await apiPost<{ ok: boolean; voice?: string; error?: string }>("/api/voice/asr-ack/regenerate", {
-      text: draft.value.voice.asr_ack_text,
-      voice: draft.value.voice.tts_voice,
-    });
-    notice.value = res.ok
-      ? `已用 ${res.voice} 音色更新识别后应答「${draft.value.voice.asr_ack_text}」`
-      : `生成失败：${res.error || "请先填写阿里云百炼 API Key"}`;
-  } catch (err) {
-    notice.value = err instanceof Error ? err.message : "生成失败";
-  } finally {
-    regeneratingAsrAck.value = false;
+    regeneratingKind.value = "";
   }
 }
 
@@ -531,7 +514,12 @@ onMounted(() => {
               </label>
               <label class="flex cursor-pointer items-center gap-2.5">
                 <input v-model="draft.screen.auto_brightness" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
-                <span>环境光辅助亮度（实验）</span>
+                <span>
+                  环境光自动亮度（VCNL4200
+                  <span v-if="store.systemInfo?.illuminance_raw != null" class="font-mono text-xs text-[var(--text-muted)]">
+                    · 当前照度 {{ store.systemInfo.illuminance_raw }}
+                  </span>）
+                </span>
               </label>
             </div>
           </div>
@@ -980,88 +968,18 @@ onMounted(() => {
             </span>
           </div>
 
-          <!-- ASR Provider Selector -->
+          <!-- 1. Aliyun Bailian Workspace Endpoint & Dual-Protocol Streaming ASR -->
           <div class="space-y-3 border-t border-[var(--border-subtle)] pt-5">
-            <h3 class="font-semibold text-[var(--text-primary)]">1. 语音识别（ASR）引擎</h3>
+            <div>
+              <h3 class="font-semibold text-[var(--text-primary)]">1. 阿里云百炼业务空间与双协议流式 ASR</h3>
+              <p class="mt-0.5 text-xs text-[var(--text-muted)]">
+                支持百炼业务空间专属域名（<span class="font-mono">{WorkspaceId}.{region}.maas.aliyuncs.com</span>），ASR / 大模型 / TTS 共用同一业务空间与 API Key。
+              </p>
+            </div>
+
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <button
-                type="button"
-                @click="draft.voice.asr_provider = 'openai_compat'"
-                class="glass-card relative rounded-2xl p-4 text-left transition-all"
-                :class="
-                  draft.voice.asr_provider === 'openai_compat'
-                    ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-                    : ''
-                "
-              >
-                <p class="font-semibold text-[var(--text-primary)]">硅基流动免费 ASR（推荐）</p>
-                <p class="mt-1 text-xs text-[var(--text-secondary)]">
-                  FunAudioLLM/SenseVoiceSmall 长期免费，~300ms 极速出字，兼容 OpenAI Whisper 接口。
-                </p>
-                <span
-                  v-if="draft.voice.asr_provider === 'openai_compat'"
-                  class="absolute top-3.5 right-3.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white"
-                >
-                  <Check :size="12" />
-                </span>
-              </button>
-
-              <button
-                type="button"
-                @click="draft.voice.asr_provider = 'dashscope_ws'"
-                class="glass-card relative rounded-2xl p-4 text-left transition-all"
-                :class="
-                  draft.voice.asr_provider === 'dashscope_ws'
-                    ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-                    : ''
-                "
-              >
-                <p class="font-semibold text-[var(--text-primary)]">阿里云百炼真流式 ASR</p>
-                <p class="mt-1 text-xs text-[var(--text-secondary)]">
-                  可选 Fun-ASR（抗噪强）或 Qwen3-ASR（中英混说纠错强），边说边实时出字。
-                </p>
-                <span
-                  v-if="draft.voice.asr_provider === 'dashscope_ws'"
-                  class="absolute top-3.5 right-3.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white"
-                >
-                  <Check :size="12" />
-                </span>
-              </button>
-            </div>
-
-            <!-- OpenAI-compatible / SiliconFlow ASR Fields -->
-            <div v-if="draft.voice.asr_provider === 'openai_compat'" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label class="space-y-1">
-                <span class="text-xs text-[var(--text-secondary)]">ASR API Key（硅基流动免费 Key）</span>
-                <input
-                  v-model="draft.voice.asr_api_key"
-                  type="password"
-                  placeholder="sk-..."
-                  class="glass-card h-11 w-full rounded-xl px-3 outline-none"
-                />
-              </label>
-              <label class="space-y-1">
-                <span class="text-xs text-[var(--text-secondary)]">ASR 模型</span>
-                <input
-                  v-model="draft.voice.asr_model"
-                  placeholder="FunAudioLLM/SenseVoiceSmall"
-                  class="glass-card h-11 w-full rounded-xl px-3 outline-none"
-                />
-              </label>
-              <label class="space-y-1 sm:col-span-2">
-                <span class="text-xs text-[var(--text-secondary)]">ASR Base URL</span>
-                <input
-                  v-model="draft.voice.asr_base_url"
-                  placeholder="https://api.siliconflow.cn/v1"
-                  class="glass-card h-11 w-full rounded-xl px-3 outline-none"
-                />
-              </label>
-            </div>
-
-            <!-- Aliyun DashScope WebSocket Fields -->
-            <div v-else class="space-y-3">
-              <label class="block space-y-1">
-                <span class="text-xs text-[var(--text-secondary)]">阿里云百炼 DashScope API Key</span>
+                <span class="text-xs text-[var(--text-secondary)]">阿里云百炼 API Key</span>
                 <input
                   v-model="draft.voice.dashscope_api_key"
                   type="password"
@@ -1069,42 +987,43 @@ onMounted(() => {
                   class="glass-card h-11 w-full rounded-xl px-3 outline-none"
                 />
               </label>
+              <label class="space-y-1">
+                <span class="text-xs text-[var(--text-secondary)]">百炼业务空间专属域名（留空自动从大模型 URL 提取）</span>
+                <input
+                  v-model="draft.voice.dashscope_host"
+                  placeholder="ws-xxxx.cn-beijing.maas.aliyuncs.com"
+                  class="glass-card h-11 w-full rounded-xl px-3 font-mono text-xs outline-none"
+                />
+              </label>
+            </div>
 
-              <div class="space-y-1.5">
-                <span class="text-xs text-[var(--text-secondary)]">选择百炼流式模型</span>
-                <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    @click="draft.voice.dashscope_model = 'fun-asr-realtime'"
-                    class="glass-card relative rounded-xl p-3 text-left transition-all"
-                    :class="
-                      draft.voice.dashscope_model === 'fun-asr-realtime'
-                        ? 'glass-card-strong border-[var(--accent)] ring-1 ring-[var(--accent)]'
-                        : ''
-                    "
+            <div class="space-y-1.5">
+              <span class="text-xs text-[var(--text-secondary)]">选择百炼真流式 ASR 模型（双独立 WebSocket 协议）</span>
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <button
+                  v-for="m in [
+                    { id: 'fun-asr-realtime', title: 'fun-asr-realtime（推荐）', desc: 'Inference WS 协议 · 放歌远场抗噪与方言口音鲁棒性最强' },
+                    { id: 'qwen3-asr-flash-realtime', title: 'qwen3-asr-flash-realtime', desc: 'Realtime WS 协议 · 千问 3 大模型底座，中英混说与点歌纠错最强' },
+                  ]"
+                  :key="m.id"
+                  type="button"
+                  @click="draft.voice.dashscope_model = m.id"
+                  class="glass-card relative rounded-xl p-3 text-left transition-all"
+                  :class="
+                    draft.voice.dashscope_model === m.id
+                      ? 'glass-card-strong border-[var(--accent)] ring-1 ring-[var(--accent)]'
+                      : ''
+                  "
+                >
+                  <p class="text-xs font-semibold text-[var(--text-primary)]">{{ m.title }}</p>
+                  <p class="mt-0.5 text-[11px] text-[var(--text-secondary)]">{{ m.desc }}</p>
+                  <span
+                    v-if="draft.voice.dashscope_model === m.id"
+                    class="absolute top-3 right-3 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white"
                   >
-                    <p class="text-xs font-semibold text-[var(--text-primary)]">fun-asr-realtime（推荐）</p>
-                    <p class="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      放歌远场抗噪 & 方言口音鲁棒性最强
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    @click="draft.voice.dashscope_model = 'qwen3-asr-flash-realtime'"
-                    class="glass-card relative rounded-xl p-3 text-left transition-all"
-                    :class="
-                      draft.voice.dashscope_model === 'qwen3-asr-flash-realtime'
-                        ? 'glass-card-strong border-[var(--accent)] ring-1 ring-[var(--accent)]'
-                        : ''
-                    "
-                  >
-                    <p class="text-xs font-semibold text-[var(--text-primary)]">qwen3-asr-flash-realtime</p>
-                    <p class="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      千问 3 大模型底座，中英混说与点歌纠错最强
-                    </p>
-                  </button>
-                </div>
+                    <Check :size="12" />
+                  </span>
+                </button>
               </div>
             </div>
           </div>
@@ -1114,19 +1033,19 @@ onMounted(() => {
             <h3 class="font-semibold text-[var(--text-primary)]">2. 语义大模型与本地唤醒</h3>
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label class="space-y-1">
-                <span class="text-xs text-[var(--text-secondary)]">大模型 Base URL</span>
+                <span class="text-xs text-[var(--text-secondary)]">大模型 Base URL（百炼空间专属或任意 OpenAI 兼容）</span>
                 <input
                   v-model="draft.voice.llm_base_url"
-                  placeholder="https://api.siliconflow.cn/v1"
-                  class="glass-card h-11 w-full rounded-xl px-3 outline-none"
+                  placeholder="https://ws-xxxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+                  class="glass-card h-11 w-full rounded-xl px-3 font-mono text-xs outline-none"
                 />
               </label>
               <label class="space-y-1">
-                <span class="text-xs text-[var(--text-secondary)]">大模型 API Key（同为硅基流动时可留空自动复用）</span>
+                <span class="text-xs text-[var(--text-secondary)]">大模型 API Key（同为百炼空间时留空自动复用）</span>
                 <input
                   v-model="draft.voice.llm_api_key"
                   type="password"
-                  placeholder="留空则复用上方硅基流动 Key"
+                  placeholder="留空则复用上方百炼 API Key"
                   class="glass-card h-11 w-full rounded-xl px-3 outline-none"
                 />
               </label>
@@ -1134,7 +1053,7 @@ onMounted(() => {
                 <span class="text-xs text-[var(--text-secondary)]">模型名称 (Model)</span>
                 <input
                   v-model="draft.voice.llm_model"
-                  placeholder="Qwen/Qwen2.5-7B-Instruct"
+                  placeholder="qwen3.8-flash"
                   class="glass-card h-11 w-full rounded-xl px-3 outline-none"
                 />
               </label>
@@ -1199,17 +1118,17 @@ onMounted(() => {
 
                 <button
                   type="button"
-                  :disabled="regeneratingAck"
-                  @click="regenerateWakeAck"
+                  :disabled="regeneratingKind === 'wake'"
+                  @click="regenerateAck('wake')"
                   class="h-11 shrink-0 rounded-xl bg-[var(--accent)] px-5 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
                 >
-                  {{ regeneratingAck ? "合成中…" : `用 ${draft.voice.tts_voice} 生成并试听「${draft.voice.wake_ack_text || '我在哦'}」` }}
+                  {{ regeneratingKind === "wake" ? "合成中…" : `用 ${draft.voice.tts_voice} 生成并试听「${draft.voice.wake_ack_text || '我在哦'}」` }}
                 </button>
               </div>
 
               <div class="flex flex-wrap items-end gap-3">
                 <label class="min-w-[180px] flex-1 space-y-1">
-                  <span class="text-xs text-[var(--text-secondary)]">识别后固定应答词（ASR 识别到有效内容后立刻播放）</span>
+                  <span class="text-xs text-[var(--text-secondary)]">识别后固定应答词（进入云端大模型思考时并行播放）</span>
                   <input
                     v-model="draft.voice.asr_ack_text"
                     placeholder="我看看！"
@@ -1219,11 +1138,11 @@ onMounted(() => {
 
                 <button
                   type="button"
-                  :disabled="regeneratingAsrAck"
-                  @click="regenerateAsrAck"
+                  :disabled="regeneratingKind === 'asr'"
+                  @click="regenerateAck('asr')"
                   class="h-11 shrink-0 rounded-xl bg-[var(--accent)] px-5 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
                 >
-                  {{ regeneratingAsrAck ? "合成中…" : `用 ${draft.voice.tts_voice} 生成并试听「${draft.voice.asr_ack_text || '我看看！'}」` }}
+                  {{ regeneratingKind === "asr" ? "合成中…" : `用 ${draft.voice.tts_voice} 生成并试听「${draft.voice.asr_ack_text || '我看看！'}」` }}
                 </button>
               </div>
             </div>

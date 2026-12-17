@@ -1,20 +1,14 @@
+export type PlayMode = "list" | "single" | "shuffle";
+
 export interface AppConfig {
-  server: {
-    host: string;
-    port: number;
-    lan_pin: string;
-  };
+  server: { host: string; port: number; lan_pin: string };
   ui: {
     orientation: "landscape" | "portrait";
     theme_mode: "ambient" | "auto_day_night";
     day_start_hour: number;
     night_start_hour: number;
   };
-  weather: {
-    city: string;
-    latitude: number;
-    longitude: number;
-  };
+  weather: { city: string; latitude: number; longitude: number };
   screen: {
     brightness: number;
     auto_sleep_seconds: number;
@@ -22,27 +16,15 @@ export interface AppConfig {
     proximity_threshold: number;
     auto_brightness: boolean;
   };
-  home_assistant: {
-    enabled: boolean;
-    url: string;
-    token: string;
-    entities: string[];
-  };
-  music: {
-    mpv_socket: string;
-    duck_volume: number;
-    audio_device: string;
-  };
+  home_assistant: { enabled: boolean; url: string; token: string; entities: string[] };
+  music: { mpv_socket: string; duck_volume: number; audio_device: string };
   voice: {
     enabled: boolean;
     kws_enabled: boolean;
     wake_word: string;
     wake_word_pinyin: string;
     kws_threshold: number;
-    asr_provider: "openai_compat" | "dashscope_ws";
-    asr_base_url: string;
-    asr_api_key: string;
-    asr_model: string;
+    dashscope_host: string;
     dashscope_api_key: string;
     dashscope_model: string;
     llm_base_url: string;
@@ -88,6 +70,7 @@ export interface MusicState {
   user?: NetEaseUser | null;
   stream_url?: string;
   is_playing: boolean;
+  play_mode?: PlayMode;
   track: Track | null;
   position: number;
   duration: number;
@@ -146,11 +129,7 @@ export interface SystemInfo {
   proximity_backend: string;
   proximity_raw: number | null;
   illuminance_raw: number | null;
-  storage: {
-    total_mb: number;
-    used_mb: number;
-    free_mb: number;
-  };
+  storage: { total_mb: number; used_mb: number; free_mb: number };
 }
 
 const PIN_STORAGE_KEY = "thinksmart_lan_pin";
@@ -160,19 +139,14 @@ export function getLanPin(): string {
 }
 
 export function setLanPin(pin: string): void {
-  if (pin) {
-    localStorage.setItem(PIN_STORAGE_KEY, pin);
-  } else {
-    localStorage.removeItem(PIN_STORAGE_KEY);
-  }
+  if (pin) localStorage.setItem(PIN_STORAGE_KEY, pin);
+  else localStorage.removeItem(PIN_STORAGE_KEY);
 }
 
-function buildHeaders(extra?: Record<string, string>): Record<string, string> {
+export function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...(extra || {}) };
   const pin = getLanPin();
-  if (pin) {
-    headers["X-ThinkSmart-Pin"] = pin;
-  }
+  if (pin) headers["X-ThinkSmart-Pin"] = pin;
   return headers;
 }
 
@@ -181,28 +155,16 @@ export function getWsUrl(): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
-export async function apiGet<T>(path: string): Promise<T> {
-  const resp = await fetch(path, { headers: buildHeaders() });
-  if (!resp.ok) throw new Error(`GET ${path} failed (${resp.status})`);
-  return resp.json() as Promise<T>;
-}
-
-export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
+async function request<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> {
   const resp = await fetch(path, {
-    method: "POST",
-    headers: buildHeaders({ "Content-Type": "application/json" }),
+    method,
+    headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (!resp.ok) throw new Error(`POST ${path} failed (${resp.status})`);
+  if (!resp.ok) throw new Error(`${method} ${path} failed (${resp.status})`);
   return resp.json() as Promise<T>;
 }
 
-export async function apiPut<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(path, {
-    method: "PUT",
-    headers: buildHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) throw new Error(`PUT ${path} failed (${resp.status})`);
-  return resp.json() as Promise<T>;
-}
+export const apiGet = <T>(path: string) => request<T>("GET", path);
+export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body);
+export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);

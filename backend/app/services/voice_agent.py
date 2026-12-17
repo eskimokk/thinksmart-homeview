@@ -1,6 +1,7 @@
+import asyncio
 from datetime import datetime
 import json
-from typing import Any
+from typing import Any, Awaitable, Callable
 import httpx
 
 from app.config import config_store
@@ -13,12 +14,36 @@ from app.services.tts_service import tts_service
 from app.services.weather_service import fetch_weather, geocode_city
 from app.ws_hub import ws_hub
 
+PLAY_MODE_LABELS = {"list": "列表循环", "single": "单曲循环", "shuffle": "随机播放"}
+
 
 class VoiceAgent:
     """Metadata-driven voice agent powered by backend/voice_capabilities.yaml."""
 
     def __init__(self) -> None:
         self._http: httpx.AsyncClient | None = None
+        self._handlers: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
+            "weather_get": self._tool_weather_get,
+            "weather_set_city": self._tool_weather_set_city,
+            "system_get_time": self._tool_system_get_time,
+            "ui_navigate": self._tool_ui_navigate,
+            "ui_set_theme_mode": self._tool_ui_set_theme_mode,
+            "display_set_brightness": self._tool_display_set_brightness,
+            "display_sleep": self._tool_display_sleep,
+            "display_wake": self._tool_display_wake,
+            "audio_set_volume": self._tool_audio_set_volume,
+            "audio_switch_output": self._tool_audio_switch_output,
+            "audio_list_devices": self._tool_audio_list_devices,
+            "music_play": self._tool_music_play,
+            "music_toggle_pause": self._tool_music_toggle_pause,
+            "music_next": self._tool_music_next,
+            "music_prev": self._tool_music_prev,
+            "music_stop": self._tool_music_stop,
+            "music_set_play_mode": self._tool_music_set_play_mode,
+            "ha_call_service": self._tool_ha_call_service,
+            "system_get_info": self._tool_system_get_info,
+            "voice_set_ack_phrase": self._tool_voice_set_ack_phrase,
+        }
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -33,187 +58,154 @@ class VoiceAgent:
         return capability_registry.build_tool_schemas(ha_configured=ha_client.is_configured())
 
     def list_capabilities(self) -> dict[str, Any]:
-        meta = capability_registry.get_meta()
         return {
-            **meta,
+            **capability_registry.get_meta(),
             "capabilities": capability_registry.list_capabilities(ha_configured=ha_client.is_configured()),
         }
 
-    async def _switch_audio_output(self, target: str) -> dict[str, Any]:
-        t = target.strip().lower()
-        want_builtin = any(k in t for k in ("builtin", "本机", "内置", "自带", "本地", "扬声器", "喇叭")) and "蓝牙" not in t
+    async def _tool_weather_get(self, args: dict[str, Any]) -> dict[str, Any]:
+        w = await fetch_weather(args.get("city"))
+        if not w.get("error") and w.get("temp") is not None:
+            spoken = f"{w['city']}现在{w['condition']}，气温 {round(w['temp'])} 度"
+            if w.get("temp_min") is not None and w.get("temp_max") is not None:
+                spoken += f"，今天 {round(w['temp_min'])} 到 {round(w['temp_max'])} 度"
+            w["spoken"] = spoken + "。"
+        return w
 
-        if want_builtin:
-            sinks = hardware_service.list_audio_sinks()
-            aec = next((s for s in sinks if not s.get("is_bluetooth")), None)
-            if aec:
-                hardware_service.set_default_sink(aec["id"], aec["name"])
-                await mpv_player.set_audio_device(aec["mpv_device"])
-                return {"ok": True, "mode": "builtin", "device": aec["description"], "spoken": "已切回本机扬声器播放。"}
-            await mpv_player.set_audio_device("pipewire/thinksmart_aec_sink")
-            return {"ok": True, "mode": "builtin", "device": "本机扬声器", "spoken": "已切回本机扬声器播放。"}
+    async def _tool_weather_set_city(self, args: dict[str, Any]) -> dict[str, Any]:
+        city = str(args.get("city", "")).strip()
+        geo = await geocode_city(city)
+        if not geo:
+            return {"ok": False, "error": f"未找到城市 {city}", "spoken": f"没有找到城市{city}。"}
+        display_city, lat, lon = geo
+        config_store.config.weather.city = display_city
+        config_store.config.weather.latitude = lat
+        config_store.config.weather.longitude = lon
+        saved = config_store.save(config_store.config)
+        await ws_hub.broadcast("config", saved.model_dump())
+        return {"ok": True, "city": display_city, "spoken": f"已将默认天气城市切换为{display_city}。"}
 
-        devices = hardware_service.list_bluetooth_devices()
-        matched_dev = None
-        if t not in ("bluetooth", "bt", "蓝牙", "蓝牙音箱", "音箱"):
-            matched_dev = next((d for d in devices if t in str(d.get("name", "")).lower()), None)
-        if not matched_dev:
-            matched_dev = (
-                next((d for d in devices if d.get("connected")), None)
-                or next((d for d in devices if d.get("paired")), None)
-                or (devices[0] if devices else None)
-            )
-        if not matched_dev:
-            return {"ok": False, "error": "没有找到已配对的蓝牙音箱，请先在设置里配对。", "spoken": "还没找到已配对的蓝牙音箱，请先在设置里配对哦。"}
+    async def _tool_system_get_time(self, _args: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now()
+        weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        t_str, d_str, wd = now.strftime("%H:%M"), f"{now.year}年{now.month}月{now.day}日", weekdays[now.weekday()]
+        return {"date": d_str, "weekday": wd, "time": t_str, "spoken": f"现在是{d_str}{wd} {t_str}。"}
 
-        res = await hardware_service.connect_bluetooth(str(matched_dev["mac"]))
+    async def _tool_ui_navigate(self, args: dict[str, Any]) -> dict[str, Any]:
+        payload = {k: args[k] for k in ("tab", "settings_section") if k in args}
+        if "vinyl_open" in args:
+            payload["vinyl_open"] = bool(args["vinyl_open"])
+        await ws_hub.broadcast("ui", payload)
+        return {"ok": True, **payload, "spoken": "已为您切换界面。"}
+
+    async def _tool_ui_set_theme_mode(self, args: dict[str, Any]) -> dict[str, Any]:
+        mode = str(args.get("mode", "ambient"))
+        if mode not in ("ambient", "auto_day_night"):
+            return {"ok": False, "error": f"不支持的主题模式: {mode}"}
+        config_store.config.ui.theme_mode = mode  # type: ignore[assignment]
+        saved = config_store.save(config_store.config)
+        await ws_hub.broadcast("config", saved.model_dump())
+        label = "专辑封面氛围光" if mode == "ambient" else "日夜自动切换"
+        return {"ok": True, "theme_mode": mode, "spoken": f"已切换为{label}模式。"}
+
+    async def _tool_display_set_brightness(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("delta") is not None:
+            res = hardware_service.adjust_brightness(int(args["delta"]))
+        else:
+            res = hardware_service.set_brightness(int(args.get("percent", 70)))
+        await ws_hub.broadcast("screen", {"screen_on": res["screen_on"], "brightness": res["brightness"]})
+        return {**res, "spoken": f"亮度已调至 {res['brightness']}%。"}
+
+    async def _tool_display_sleep(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await hardware_service.sleep_screen()), "spoken": "已关闭屏幕。"}
+
+    async def _tool_display_wake(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await hardware_service.wake_screen()), "spoken": "屏幕已点亮。"}
+
+    async def _tool_audio_set_volume(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("delta") is not None:
+            res = await hardware_service.adjust_volume_async(int(args["delta"]))
+        else:
+            res = await hardware_service.set_volume_async(int(args.get("percent", 50)))
+        return {**res, "spoken": f"音量已调至 {res['volume']}%。"}
+
+    async def _tool_audio_switch_output(self, args: dict[str, Any]) -> dict[str, Any]:
+        res = await hardware_service.switch_audio_output(str(args.get("target", "bluetooth")))
         if res.get("ok") and res.get("mpv_device"):
             await mpv_player.set_audio_device(str(res["mpv_device"]))
-        elif res.get("ok"):
-            sinks = hardware_service.list_audio_sinks()
-            bt_sink = next((s for s in sinks if s.get("is_bluetooth")), None)
-            if bt_sink:
-                hardware_service.set_default_sink(bt_sink["id"], bt_sink["name"])
-                await mpv_player.set_audio_device(bt_sink["mpv_device"])
-        ok = bool(res.get("ok"))
-        spoken = f"已切换到蓝牙音箱 {matched_dev['name']} 播放。" if ok else "切换蓝牙音箱失败，请检查音箱是否开机。"
-        return {"ok": ok, "device": matched_dev["name"], "mac": matched_dev["mac"], "spoken": spoken}
+        return res
+
+    async def _tool_audio_list_devices(self, _args: dict[str, Any]) -> dict[str, Any]:
+        bt, sinks = await asyncio.gather(
+            hardware_service.list_bluetooth_devices_async(),
+            hardware_service.list_audio_sinks_async(),
+        )
+        return {"bluetooth_devices": bt, "audio_sinks": sinks}
+
+    async def _tool_music_play(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args["query"])
+        songs = await asyncio.to_thread(netease_service.search, query, 1)
+        if not songs:
+            return {"ok": False, "error": f"未在网易云音乐找到「{query}」", "spoken": f"没有找到{query}。"}
+        url = await asyncio.to_thread(netease_service.get_track_url, songs[0]["id"])
+        if not url:
+            return {"ok": False, "error": f"找到《{songs[0]['name']}》，但无法获取播放音源", "spoken": "找到这首歌了，但暂时无法获取音源。"}
+        res = await mpv_player.play_url(url, songs[0])
+        return {**res, "spoken": f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
+
+    async def _tool_music_toggle_pause(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await mpv_player.toggle_pause()), "spoken": "已切换播放状态。"}
+
+    async def _tool_music_next(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await mpv_player.next_track()), "spoken": "已切到下一首。"}
+
+    async def _tool_music_prev(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await mpv_player.prev_track()), "spoken": "已切到上一首。"}
+
+    async def _tool_music_stop(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return {**(await mpv_player.stop()), "spoken": "已停止播放。"}
+
+    async def _tool_music_set_play_mode(self, args: dict[str, Any]) -> dict[str, Any]:
+        mode = str(args.get("mode", "")).strip()
+        res = await (mpv_player.set_play_mode(mode) if mode in PLAY_MODE_LABELS else mpv_player.cycle_play_mode())
+        label = PLAY_MODE_LABELS.get(res.get("play_mode", "list"), "列表循环")
+        return {**res, "spoken": f"已切换为{label}。"}
+
+    async def _tool_ha_call_service(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await ha_client.call_service(args["domain"], args["service"], args["entity_id"])
+
+    async def _tool_system_get_info(self, _args: dict[str, Any]) -> dict[str, Any]:
+        return hardware_service.get_system_info()
+
+    async def _tool_voice_set_ack_phrase(self, args: dict[str, Any]) -> dict[str, Any]:
+        kind = "wake" if str(args.get("kind", "asr")) == "wake" else "asr"
+        phrase = str(args.get("text", "")).strip()
+        if not phrase:
+            return {"ok": False, "error": "应答词不能为空"}
+        if kind == "wake":
+            config_store.config.voice.wake_ack_text = phrase
+        else:
+            config_store.config.voice.asr_ack_text = phrase
+        saved = config_store.save(config_store.config)
+        await ws_hub.broadcast("config", saved.model_dump())
+        res = await tts_service.regenerate_ack(kind, text=phrase)
+        label = "唤醒应答词" if kind == "wake" else "识别后应答词"
+        return {**res, "spoken": f"已把{label}更新为{phrase}。"}
 
     async def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        if name == "weather_get":
-            w = await fetch_weather(args.get("city"))
-            if not w.get("error") and w.get("temp") is not None:
-                spoken = f"{w['city']}现在{w['condition']}，气温 {round(w['temp'])} 度"
-                if w.get("temp_min") is not None and w.get("temp_max") is not None:
-                    spoken += f"，今天 {round(w['temp_min'])} 到 {round(w['temp_max'])} 度"
-                spoken += "。"
-                w["spoken"] = spoken
-            return w
+        handler = self._handlers.get(name)
+        if not handler:
+            return {"ok": False, "error": f"Unknown capability: {name}"}
+        return await handler(args)
 
-        if name == "weather_set_city":
-            city = str(args.get("city", "")).strip()
-            geo = await geocode_city(city)
-            if not geo:
-                return {"ok": False, "error": f"未找到城市 {city}", "spoken": f"没有找到城市{city}。"}
-            display_city, lat, lon = geo
-            config_store.config.weather.city = display_city
-            config_store.config.weather.latitude = lat
-            config_store.config.weather.longitude = lon
-            saved = config_store.save(config_store.config)
-            await ws_hub.broadcast("config", saved.model_dump())
-            return {"ok": True, "city": display_city, "spoken": f"已将默认天气城市切换为{display_city}。"}
-
-        if name == "system_get_time":
-            now = datetime.now()
-            weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-            t_str = now.strftime("%H:%M")
-            d_str = f"{now.year}年{now.month}月{now.day}日"
-            wd = weekdays[now.weekday()]
-            return {"date": d_str, "weekday": wd, "time": t_str, "spoken": f"现在是{d_str}{wd} {t_str}。"}
-
-        if name == "ui_navigate":
-            payload: dict[str, Any] = {}
-            if "tab" in args:
-                payload["tab"] = args["tab"]
-            if "settings_section" in args:
-                payload["settings_section"] = args["settings_section"]
-            if "vinyl_open" in args:
-                payload["vinyl_open"] = bool(args["vinyl_open"])
-            await ws_hub.broadcast("ui", payload)
-            return {"ok": True, **payload, "spoken": "已为您切换界面。"}
-
-        if name == "ui_set_theme_mode":
-            mode = str(args.get("mode", "ambient"))
-            if mode not in ("ambient", "auto_day_night"):
-                return {"ok": False, "error": f"不支持的主题模式: {mode}"}
-            config_store.config.ui.theme_mode = mode  # type: ignore[assignment]
-            saved = config_store.save(config_store.config)
-            await ws_hub.broadcast("config", saved.model_dump())
-            label = "专辑封面氛围光" if mode == "ambient" else "日夜自动切换"
-            return {"ok": True, "theme_mode": mode, "spoken": f"已切换为{label}模式。"}
-
-        if name == "display_set_brightness":
-            if "delta" in args and args["delta"] is not None:
-                res = hardware_service.adjust_brightness(int(args["delta"]))
-            else:
-                res = hardware_service.set_brightness(int(args.get("percent", 70)))
-            await ws_hub.broadcast("screen", {"screen_on": res["screen_on"], "brightness": res["brightness"]})
-            return {**res, "spoken": f"亮度已调至 {res['brightness']}%。"}
-
-        if name == "display_sleep":
-            res = await hardware_service.sleep_screen()
-            return {**res, "spoken": "已关闭屏幕。"}
-
-        if name == "display_wake":
-            res = await hardware_service.wake_screen()
-            return {**res, "spoken": "屏幕已点亮。"}
-
-        if name == "audio_set_volume":
-            if "delta" in args and args["delta"] is not None:
-                res = hardware_service.adjust_volume(int(args["delta"]))
-            else:
-                res = hardware_service.set_volume(int(args.get("percent", 50)))
-            return {**res, "spoken": f"音量已调至 {res['volume']}%。"}
-
-        if name == "audio_switch_output":
-            return await self._switch_audio_output(str(args.get("target", "bluetooth")))
-
-        if name == "audio_list_devices":
-            return {
-                "bluetooth_devices": hardware_service.list_bluetooth_devices(),
-                "audio_sinks": hardware_service.list_audio_sinks(),
-            }
-
-        if name == "music_play":
-            songs = netease_service.search(str(args["query"]), limit=1)
-            if not songs:
-                return {"ok": False, "error": f"未在网易云音乐找到「{args['query']}」", "spoken": f"没有找到{args['query']}。"}
-            url = netease_service.get_track_url(songs[0]["id"])
-            if not url:
-                return {"ok": False, "error": f"找到《{songs[0]['name']}》，但无法获取播放音源", "spoken": "找到这首歌了，但暂时无法获取音源。"}
-            res = await mpv_player.play_url(url, songs[0])
-            return {**res, "spoken": f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
-
-        if name == "music_toggle_pause":
-            res = await mpv_player.toggle_pause()
-            return {**res, "spoken": "已切换播放状态。"}
-
-        if name == "music_next":
-            res = await mpv_player.next_track()
-            return {**res, "spoken": "已切到下一首。"}
-
-        if name == "music_prev":
-            res = await mpv_player.prev_track()
-            return {**res, "spoken": "已切到上一首。"}
-
-        if name == "music_stop":
-            res = await mpv_player.stop()
-            return {**res, "spoken": "已停止播放。"}
-
-        if name == "ha_call_service":
-            return await ha_client.call_service(args["domain"], args["service"], args["entity_id"])
-
-        if name == "system_get_info":
-            return hardware_service.get_system_info()
-
-        if name == "voice_set_ack_phrase":
-            kind = str(args.get("kind", "asr"))
-            phrase = str(args.get("text", "")).strip()
-            if not phrase:
-                return {"ok": False, "error": "应答词不能为空"}
-            if kind == "wake":
-                config_store.config.voice.wake_ack_text = phrase
-                saved = config_store.save(config_store.config)
-                await ws_hub.broadcast("config", saved.model_dump())
-                res = await tts_service.regenerate_wake_ack(text=phrase)
-                return {**res, "spoken": f"已把唤醒应答词更新为{phrase}。"}
-            config_store.config.voice.asr_ack_text = phrase
-            saved = config_store.save(config_store.config)
-            await ws_hub.broadcast("config", saved.model_dump())
-            res = await tts_service.regenerate_asr_ack(text=phrase)
-            return {**res, "spoken": f"已把识别后应答词更新为{phrase}。"}
-
-        return {"ok": False, "error": f"Unknown capability: {name}"}
+    def _resolve_llm_key(self) -> str:
+        vc = config_store.config.voice
+        if vc.llm_api_key.strip():
+            return vc.llm_api_key.strip()
+        url_l = vc.llm_base_url.lower()
+        if "maas.aliyuncs.com" in url_l or "dashscope" in url_l:
+            return vc.dashscope_api_key.strip()
+        return ""
 
     async def _build_system_prompt(self) -> str:
         ha_ready = ha_client.is_configured()
@@ -222,7 +214,7 @@ class VoiceAgent:
         info = hardware_service.get_system_info()
         track = mpv_player.current_track
         track_desc = f"{track.get('name')} - {track.get('artists')}" if track else "无"
-        bt_devs = hardware_service.list_bluetooth_devices()
+        bt_devs = await hardware_service.list_bluetooth_devices_async()
         bt_summary = ", ".join(
             f"{d['name']}({'已连' if d.get('connected') else '已配对' if d.get('paired') else '未配对'})"
             for d in bt_devs[:6]
@@ -233,7 +225,7 @@ class VoiceAgent:
             meta["reply_style"],
             "你必须严格依据以下能力清单优先调用工具执行用户需求，绝不要在已支持的能力上回复不支持：",
             cap_summary,
-            f"本机当前状态：默认城市 {config_store.config.weather.city}，主题 {config_store.config.ui.theme_mode}，亮度 {info['brightness']}%，音量 {info['volume']}%，正在播放：{track_desc}，已知蓝牙设备：{bt_summary}。",
+            f"本机当前状态：默认城市 {config_store.config.weather.city}，主题 {config_store.config.ui.theme_mode}，亮度 {info['brightness']}%，音量 {info['volume']}%，正在播放：{track_desc}，播放模式：{PLAY_MODE_LABELS.get(mpv_player.play_mode, '列表循环')}，已知蓝牙设备：{bt_summary}。",
         ]
         if ha_ready:
             entities = await ha_client.get_entities()
@@ -243,7 +235,7 @@ class VoiceAgent:
         return "\n".join(lines)
 
     async def handle_text_command(self, text: str) -> dict[str, Any]:
-        """Executes transcribed voice text via metadata fast-path or 2-step LLM Function Calling."""
+        """Executes transcribed voice text via metadata fast-path or LLM Function Calling."""
         await mpv_player.duck()
         await ws_hub.broadcast("voice", {"state": "thinking", "text": text})
         try:
@@ -258,30 +250,20 @@ class VoiceAgent:
                 return {"reply": reply, "actions": actions, "fast_path": True}
 
             vc = config_store.config.voice
-            llm_key = (
-                vc.llm_api_key.strip()
-                or (vc.asr_api_key.strip() if "siliconflow" in vc.llm_base_url.lower() else "")
-                or (vc.dashscope_api_key.strip() if "dashscope" in vc.llm_base_url.lower() else "")
-            )
+            llm_key = self._resolve_llm_key()
             if not vc.llm_base_url or not llm_key or not vc.llm_model:
-                reply = "未命中本地快捷指令，请在「设置 → 语音与大模型」配置大模型 Key。"
+                reply = "未命中本地快捷指令，请在「设置 → 语音与大模型」配置大模型地址与 Key。"
                 await ws_hub.broadcast("voice", {"state": "done", "text": text, "reply": reply, "actions": []})
                 return {"reply": reply, "actions": []}
 
-            system_prompt = await self._build_system_prompt()
             messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": await self._build_system_prompt()},
                 {"role": "user", "content": text},
             ]
-
             resp = await self._client().post(
                 f"{vc.llm_base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {llm_key}"},
-                json={
-                    "model": vc.llm_model,
-                    "messages": messages,
-                    "tools": self.get_tool_schemas(),
-                },
+                json={"model": vc.llm_model, "messages": messages, "tools": self.get_tool_schemas()},
             )
             resp.raise_for_status()
             msg = resp.json()["choices"][0]["message"]
@@ -307,18 +289,22 @@ class VoiceAgent:
                         }
                     )
 
-                follow = await self._client().post(
-                    f"{vc.llm_base_url.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {llm_key}"},
-                    json={"model": vc.llm_model, "messages": messages},
-                )
-                reply = (
-                    str(follow.json()["choices"][0]["message"].get("content") or "").strip()
-                    if follow.status_code < 400
-                    else ""
-                )
-                if not reply:
-                    reply = str(actions[-1]["result"].get("spoken") or "已经帮您处理好了。")
+                # Short-circuit 2nd LLM round-trip when a single tool already returned a deterministic spoken reply.
+                if len(actions) == 1 and actions[0]["result"].get("spoken"):
+                    reply = str(actions[0]["result"]["spoken"])
+                else:
+                    follow = await self._client().post(
+                        f"{vc.llm_base_url.rstrip('/')}/chat/completions",
+                        headers={"Authorization": f"Bearer {llm_key}"},
+                        json={"model": vc.llm_model, "messages": messages},
+                    )
+                    reply = (
+                        str(follow.json()["choices"][0]["message"].get("content") or "").strip()
+                        if follow.status_code < 400
+                        else ""
+                    )
+                    if not reply:
+                        reply = str(actions[-1]["result"].get("spoken") or "已经帮您处理好了。")
             else:
                 reply = str(msg.get("content") or "").strip() or "没听明白，请再说一次。"
 
