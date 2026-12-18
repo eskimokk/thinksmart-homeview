@@ -271,9 +271,9 @@ class MpvPlayer:
             self._saved_volume = None
 
     async def set_audio_device(self, device: str) -> dict[str, Any]:
-        """Dynamically switch mpv output between built-in AEC sink and Bluetooth A2DP sink."""
-        config_store.config.music.audio_device = device
-        config_store.save(config_store.config)
+        """Dynamically switch mpv output between built-in AEC sink and Bluetooth A2DP sink, syncing config & WS."""
+        if config_store.config.music.audio_device != device:
+            await config_store.patch({"music": {"audio_device": device}})
         if self._writer and not self._writer.is_closing():
             await self._send_cmd(["set_property", "audio-device", device])
         return {"audio_device": device}

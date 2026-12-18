@@ -1,7 +1,7 @@
 from typing import Any
-import httpx
 
 from app.config import config_store
+from app.http_client import get_http_client
 
 WMO_LABELS = {
     0: "晴朗",
@@ -27,23 +27,23 @@ WMO_LABELS = {
 
 async def geocode_city(city: str) -> tuple[str, float, float] | None:
     """Resolve any city name to (display_name, lat, lon) using Open-Meteo's free geocoding API."""
-    url = "https://geocoding-api.open-meteo.com/v1/search"
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        resp = await client.get(url, params={"name": city, "count": 1, "language": "zh", "format": "json"})
-        resp.raise_for_status()
-        results = resp.json().get("results") or []
-        if not results:
-            return None
-        top = results[0]
-        return str(top.get("name") or city), float(top["latitude"]), float(top["longitude"])
+    resp = await get_http_client().get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": city, "count": 1, "language": "zh", "format": "json"},
+        timeout=8.0,
+    )
+    resp.raise_for_status()
+    results = resp.json().get("results") or []
+    if not results:
+        return None
+    top = results[0]
+    return str(top.get("name") or city), float(top["latitude"]), float(top["longitude"])
 
 
 async def fetch_weather(city: str | None = None) -> dict[str, Any]:
     """Fetch current weather + today/tomorrow forecast from Open-Meteo (free, no API key)."""
     wc = config_store.config.weather
-    display_city = wc.city
-    lat = wc.latitude
-    lon = wc.longitude
+    display_city, lat, lon = wc.city, wc.latitude, wc.longitude
 
     if city and city.strip() and city.strip().lower() != wc.city.strip().lower():
         geo = await geocode_city(city.strip())
@@ -51,19 +51,21 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
             return {"city": city, "error": f"未找到城市「{city}」的位置信息"}
         display_city, lat, lon = geo
 
-    url = (
-        "https://api.open-meteo.com/v1/forecast"
-        f"?latitude={lat}&longitude={lon}"
-        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
-        "&daily=weather_code,temperature_2m_max,temperature_2m_min"
-        "&forecast_days=2"
-        "&timezone=auto"
-    )
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            data = resp.json()
+        resp = await get_http_client().get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min",
+                "forecast_days": 2,
+                "timezone": "auto",
+            },
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
         cur = data.get("current", {})
         daily = data.get("daily", {})
         code = int(cur.get("weather_code", 0))

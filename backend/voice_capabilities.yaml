@@ -412,3 +412,35 @@ capabilities:
           type: string
           description: "新的简短应答词文本"
       required: ["kind", "text"]
+
+  - id: voice_set_audio_options
+    module: voice
+    title: "开关背景降噪、双麦波束成形或语音打断"
+    ui_sync: "设置 → 语音与大模型 → 远场双麦声学前端与语音打断"
+    enabled_when: always
+    description: "开启或关闭远场语音前端的用户开关：enc_enabled（GTCRN 背景降噪）、barge_in_enabled（播报期语音打断）、beamforming_enabled（双麦阵列波束成形）。"
+    examples:
+      - "开启背景降噪"
+      - "关闭语音打断"
+      - "打开语音打断"
+    parameters:
+      type: object
+      properties:
+        enc_enabled:
+          type: boolean
+          description: "是否开启 GTCRN 流式神经背景降噪"
+        barge_in_enabled:
+          type: boolean
+          description: "是否开启播报/思考期唤醒词打断"
+        beamforming_enabled:
+          type: boolean
+          description: "是否开启双麦阵列波束成形"
+    fast_path_rules:
+      - pattern: "^(开启|打开)背景降噪$"
+        args: { enc_enabled: true }
+      - pattern: "^(关闭|关掉)背景降噪$"
+        args: { enc_enabled: false }
+      - pattern: "^(开启|打开)语音打断$"
+        args: { barge_in_enabled: true }
+      - pattern: "^(关闭|关掉)语音打断$"
+        args: { barge_in_enabled: false }

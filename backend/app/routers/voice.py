@@ -32,10 +32,8 @@ async def list_voice_capabilities():
 
 @router.post("/command", dependencies=[Depends(verify_lan_pin)])
 async def run_text_command(text: str = Body(..., embed=True)):
-    """Test or trigger voice intent execution directly via text (same path as ASR output)."""
-    res = await voice_agent.handle_text_command(text)
-    await tts_service.speak_text(str(res.get("reply", "")))
-    return res
+    """Test or trigger voice intent execution directly via text (unified duck + barge-in lifecycle)."""
+    return await voice_listener.handle_text_command(text)
 
 
 @router.post("/wake-ack/regenerate", dependencies=[Depends(verify_lan_pin)])

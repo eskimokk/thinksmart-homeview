@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.http_client import close_http_client
 from app.routers import ha, music, system, voice, weather
 from app.services.asr_client import asr_client
 from app.services.hardware import hardware_service
@@ -28,6 +29,7 @@ async def lifespan(_app: FastAPI):
     await voice_agent.shutdown()
     await asr_client.shutdown()
     await tts_service.shutdown()
+    await close_http_client()
 
 
 app = FastAPI(title="ThinkSmart Desktop Backend", version="0.2.0", lifespan=lifespan)

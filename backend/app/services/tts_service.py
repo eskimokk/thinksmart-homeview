@@ -8,9 +8,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
-
 from app.config import config_store, resolve_dashscope_host
+from app.http_client import get_http_client
 from app.services.asr_client import pcm16_to_wav
 
 logger = logging.getLogger("thinksmart.tts")
@@ -22,20 +21,55 @@ DISMISS_CHIME_WAV = ASSETS_DIR / "dismiss_chime.wav"
 QWEN_TTS_SAMPLE_RATE = 24000
 
 
+def _resolve_audio_player_cmd(path: Path) -> list[str] | None:
+    if platform.system() == "Darwin" and shutil.which("afplay"):
+        return ["afplay", str(path)]
+    if platform.system() == "Linux":
+        for player in ("pw-play", "paplay", "aplay"):
+            if shutil.which(player):
+                return [player, str(path)]
+    return None
+
+
 class TtsService:
-    """High-fidelity low-latency neural TTS powered by Aliyun Bailian qwen3-tts-flash (inline SSE stream)."""
+    """High-fidelity low-latency neural TTS powered by Aliyun Bailian qwen3-tts-flash with race-free barge-in stop."""
 
     def __init__(self) -> None:
-        self._http: httpx.AsyncClient | None = None
-
-    def _client(self) -> httpx.AsyncClient:
-        if self._http is None or self._http.is_closed:
-            self._http = httpx.AsyncClient(timeout=20.0)
-        return self._http
+        self._active_procs: set[asyncio.subprocess.Process] = set()
+        self._playback_gen: int = 0
 
     async def shutdown(self) -> None:
-        if self._http and not self._http.is_closed:
-            await self._http.aclose()
+        self.stop_playback()
+
+    def is_speaking(self) -> bool:
+        return any(p.returncode is None for p in self._active_procs)
+
+    def _terminate_proc(self, proc: asyncio.subprocess.Process) -> bool:
+        if proc.returncode is not None:
+            return False
+        try:
+            proc.terminate()
+            return True
+        except ProcessLookupError:
+            return False
+
+    async def _terminate_and_reap(self, proc: asyncio.subprocess.Process | None, timeout: float = 1.5) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        self._terminate_proc(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except Exception:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+
+    def stop_playback(self) -> bool:
+        """Immediately terminate ALL active TTS/prompt audio playback processes (race-free barge-in)."""
+        self._playback_gen += 1
+        return any([self._terminate_proc(proc) for proc in list(self._active_procs)])
 
     async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
         vc = config_store.config.voice
@@ -49,7 +83,7 @@ class TtsService:
         chosen_voice = (voice or vc.tts_voice or "Cherry").strip()
 
         pcm_parts: list[bytes] = []
-        async with self._client().stream(
+        async with get_http_client().stream(
             "POST",
             tts_url,
             headers={
@@ -61,6 +95,7 @@ class TtsService:
                 "model": model,
                 "input": {"text": text.strip()[:200], "voice": chosen_voice, "language_type": "Chinese"},
             },
+            timeout=20.0,
         ) as resp:
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", errors="ignore")
@@ -94,26 +129,48 @@ class TtsService:
 
         return pcm16_to_wav(pcm_bytes, sample_rate=QWEN_TTS_SAMPLE_RATE, channels=1)
 
-    async def play_wav_file(self, path: Path) -> None:
+    async def play_wav_file(self, path: Path, expected_gen: int | None = None) -> bool:
+        """Plays a WAV file via PipeWire (Linux AEC sink) or afplay (macOS). Race-free against stop_playback()."""
         if not path.exists():
-            return
-        cmd: list[str] | None = None
-        if platform.system() == "Darwin" and shutil.which("afplay"):
-            cmd = ["afplay", str(path)]
-        elif platform.system() == "Linux":
-            for player in ("pw-play", "paplay", "aplay"):
-                if shutil.which(player):
-                    cmd = [player, str(path)]
-                    break
+            return True
+
+        if expected_gen is None:
+            self.stop_playback()
+            gen = self._playback_gen
+        elif expected_gen != self._playback_gen:
+            return False
+        else:
+            gen = expected_gen
+
+        cmd = _resolve_audio_player_cmd(path)
         if not cmd:
-            return
+            return True
+
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
             )
-            await asyncio.wait_for(proc.wait(), timeout=15.0)
+            self._active_procs.add(proc)
+            if gen != self._playback_gen:
+                await self._terminate_and_reap(proc, timeout=2.0)
+                return False
+
+            await asyncio.wait_for(proc.wait(), timeout=20.0)
+            return gen == self._playback_gen
+        except asyncio.TimeoutError:
+            logger.warning("Audio playback timed out (%s), terminating process", path)
+            await self._terminate_and_reap(proc, timeout=2.0)
+            return False
+        except asyncio.CancelledError:
+            await self._terminate_and_reap(proc, timeout=1.0)
+            raise
         except Exception as exc:
             logger.warning("Audio playback failed (%s): %s", path, exc)
+            return False
+        finally:
+            if proc is not None:
+                self._active_procs.discard(proc)
 
     async def play_wake_ack(self) -> None:
         await self.play_wav_file(WAKE_ACK_WAV)
@@ -128,37 +185,34 @@ class TtsService:
         self, kind: Literal["wake", "asr"], text: str | None = None, voice: str | None = None
     ) -> dict[str, Any]:
         vc = config_store.config.voice
-        if kind == "wake":
-            target_path = WAKE_ACK_WAV
-            phrase = (text or vc.wake_ack_text or "我在哦").strip()
-        else:
-            target_path = ASR_ACK_WAV
-            phrase = (text or vc.asr_ack_text or "我看看！").strip()
-
+        target_path = WAKE_ACK_WAV if kind == "wake" else ASR_ACK_WAV
+        default_text = vc.wake_ack_text or "我在哦" if kind == "wake" else vc.asr_ack_text or "我看看！"
+        phrase = (text or default_text).strip()
         chosen_voice = (voice or vc.tts_voice or "Cherry").strip()
+
         wav_bytes = await self.synthesize_wav(phrase, voice=chosen_voice)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_bytes(wav_bytes)
         await self.play_wav_file(target_path)
         return {"ok": True, "text": phrase, "voice": chosen_voice, "size_bytes": len(wav_bytes)}
 
-    async def regenerate_wake_ack(self, text: str | None = None, voice: str | None = None) -> dict[str, Any]:
-        return await self.regenerate_ack("wake", text=text, voice=voice)
-
-    async def regenerate_asr_ack(self, text: str | None = None, voice: str | None = None) -> dict[str, Any]:
-        return await self.regenerate_ack("asr", text=text, voice=voice)
-
     async def speak_text(self, text: str) -> None:
         vc = config_store.config.voice
         if not vc.tts_enabled or not text.strip() or not vc.dashscope_api_key.strip():
             return
+        gen = self._playback_gen
         tmp_path: Path | None = None
         try:
             wav_bytes = await self.synthesize_wav(text)
+            if gen != self._playback_gen:
+                return
             with tempfile.NamedTemporaryFile(prefix="thinksmart-tts-", suffix=".wav", delete=False) as tf:
                 tf.write(wav_bytes)
                 tmp_path = Path(tf.name)
-            await self.play_wav_file(tmp_path)
+            await self.play_wav_file(tmp_path, expected_gen=gen)
+        except asyncio.CancelledError:
+            self.stop_playback()
+            raise
         except Exception as exc:
             logger.warning("Bailian TTS speak_text failed: %s", exc)
         finally:

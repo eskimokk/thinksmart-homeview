@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import {
   Bluetooth,
   Calendar,
@@ -11,7 +11,6 @@ import {
   Heart,
   Home,
   ListMusic,
-  LogOut,
   Mic,
   Pause,
   Play,
@@ -25,8 +24,10 @@ import {
   SkipForward,
   Volume2,
 } from "lucide-vue-next";
-import { apiGet, apiPost, type NetEasePlaylist, type Track } from "../api/client";
+import { apiGet, type NetEasePlaylist, type Track } from "../api/client";
+import NetEaseQrPanel from "../components/NetEaseQrPanel.vue";
 import VinylDisc from "../components/VinylDisc.vue";
+import { usePlayerControls } from "../composables/usePlayerControls";
 import {
   DEMO_TRACKS,
   FEATURE_CARDS,
@@ -37,6 +38,7 @@ import {
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
+const { progressPct, playModeLabel, handleProgressBarSeek, formatClockDuration, formatPlayCount } = usePlayerControls();
 
 type MusicSubView = "discover" | "search" | "daily" | "liked" | "recent" | "playlist" | "qr";
 const subView = ref<MusicSubView>("discover");
@@ -50,40 +52,6 @@ const searching = ref(false);
 const searchResults = ref<Track[]>([]);
 const searchNote = ref("");
 
-const qrImage = ref("");
-const qrUrl = ref("");
-const qrStatus = ref("");
-const qrUnikey = ref("");
-let qrPollTimer: number | null = null;
-
-function stopQrPolling() {
-  if (qrPollTimer !== null) {
-    window.clearInterval(qrPollTimer);
-    qrPollTimer = null;
-  }
-}
-
-watch(subView, (next) => {
-  if (next !== "qr") {
-    stopQrPolling();
-  } else if (!store.music.logged_in && !qrImage.value) {
-    void fetchQrCode();
-  }
-});
-
-onUnmounted(() => {
-  stopQrPolling();
-});
-
-const progressPct = computed(() => {
-  if (!store.music.duration || store.music.duration <= 0) return 0;
-  return Math.min(100, Math.max(0, (store.music.position / store.music.duration) * 100));
-});
-
-const playModeLabel = computed(() =>
-  store.playMode === "single" ? "单曲循环" : store.playMode === "shuffle" ? "随机播放" : "列表循环",
-);
-
 const displayTrackList = computed<Track[]>(() => {
   if (subView.value === "daily") return store.dailySongs.length ? store.dailySongs : DEMO_TRACKS;
   if (subView.value === "liked") return store.likedTracks;
@@ -91,19 +59,6 @@ const displayTrackList = computed<Track[]>(() => {
   if (subView.value === "playlist") return activePlaylistSongs.value;
   return searchResults.value;
 });
-
-function formatPlayCount(count?: number): string {
-  if (!count) return "";
-  if (count >= 100000000) return `${(count / 100000000).toFixed(1)}亿`;
-  if (count >= 10000) return `${(count / 10000).toFixed(1)}万`;
-  return String(count);
-}
-
-function formatDuration(sec?: number): string {
-  if (!sec || sec <= 0) return "--:--";
-  const s = Math.floor(sec);
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-}
 
 async function doSearch() {
   const q = query.value.trim();
@@ -164,69 +119,6 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
     .map((id) => findDemoTrack(id))
     .filter((t): t is NonNullable<typeof t> => Boolean(t));
   subView.value = "playlist";
-}
-
-function handleDockProgressClick(event: MouseEvent) {
-  const target = event.currentTarget as HTMLElement;
-  const rect = target.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-  store.seekPosition(ratio * (store.music.duration || 1));
-}
-
-async function fetchQrCode() {
-  stopQrPolling();
-  qrStatus.value = "正在生成网易云登录二维码…";
-  qrImage.value = "";
-  try {
-    const res = await apiGet<{
-      available: boolean;
-      unikey?: string;
-      qr_url?: string;
-      qr_image?: string;
-      error?: string;
-    }>("/api/music/qr/new");
-    if (!res.available || res.error) {
-      qrStatus.value = res.error || "后端未安装 pyncm";
-      return;
-    }
-    qrUnikey.value = res.unikey || "";
-    qrUrl.value = res.qr_url || "";
-    qrImage.value = res.qr_image || "";
-    qrStatus.value = "请打开手机网易云音乐 App 扫码登录";
-
-    qrPollTimer = window.setInterval(() => {
-      void checkQrStatus();
-    }, 2000);
-  } catch {
-    qrStatus.value = "当前后端未运行，启动 FastAPI 后端后即可获取真实网易云二维码";
-  }
-}
-
-async function checkQrStatus() {
-  if (!qrUnikey.value) return;
-  try {
-    const res = await apiGet<{ code?: number; message?: string; logged_in?: boolean }>(
-      `/api/music/qr/check?unikey=${encodeURIComponent(qrUnikey.value)}`,
-    );
-    qrStatus.value = res.message || `状态码：${res.code ?? "未知"}`;
-    if (res.code === 803 || res.logged_in) {
-      stopQrPolling();
-      await store.refreshMusic();
-      subView.value = "discover";
-    } else if (res.code === 800) {
-      stopQrPolling();
-    }
-  } catch {
-    // ignore transient poll error
-  }
-}
-
-async function handleLogout() {
-  await apiPost("/api/music/logout");
-  qrImage.value = "";
-  qrUnikey.value = "";
-  await store.refreshMusic();
-  await fetchQrCode();
 }
 </script>
 
@@ -561,59 +453,8 @@ async function handleLogout() {
           </div>
 
           <!-- 2. QR Login / Account View -->
-          <div v-else-if="subView === 'qr'" class="flex h-full flex-col items-center justify-center gap-4 text-center">
-            <div v-if="store.music.logged_in && store.music.user" class="glass-card max-w-md rounded-3xl p-8">
-              <img
-                v-if="store.music.user.avatar_url"
-                :src="store.music.user.avatar_url"
-                alt=""
-                class="mx-auto h-20 w-20 rounded-full object-cover shadow-lg"
-              />
-              <h3 class="mt-4 text-xl font-semibold text-[var(--text-primary)]">
-                {{ store.music.user.nickname }}
-              </h3>
-              <p class="mt-1 text-xs text-[var(--text-secondary)]">
-                已登录网易云音乐 · 会话已持久化（重启自动保持登录）
-              </p>
-              <div class="mt-6 flex justify-center gap-3">
-                <button
-                  type="button"
-                  @click="store.refreshMusic(); subView = 'discover'"
-                  class="h-10 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white"
-                >
-                  同步歌单并返回
-                </button>
-                <button
-                  type="button"
-                  @click="handleLogout"
-                  class="glass-card flex h-10 items-center gap-1.5 rounded-full px-5 text-xs text-[var(--text-secondary)]"
-                >
-                  <LogOut :size="14" />
-                  <span>退出登录</span>
-                </button>
-              </div>
-            </div>
-
-            <div v-else class="glass-card max-w-md rounded-3xl p-8">
-              <h3 class="text-lg font-semibold text-[var(--text-primary)]">网易云音乐扫码登录</h3>
-              <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
-                {{ qrStatus || "请使用手机网易云音乐 App 扫描下方二维码" }}
-              </p>
-
-              <div v-if="qrImage" class="mx-auto mt-5 flex h-52 w-52 items-center justify-center rounded-2xl bg-white p-3 shadow-lg">
-                <img :src="qrImage" alt="网易云登录二维码" class="h-full w-full" />
-              </div>
-
-              <div class="mt-5 flex justify-center gap-3">
-                <button
-                  type="button"
-                  @click="fetchQrCode"
-                  class="h-11 rounded-full bg-[#fc3d49] px-6 text-sm font-semibold text-white active:scale-95"
-                >
-                  {{ qrImage ? "刷新二维码" : "获取二维码" }}
-                </button>
-              </div>
-            </div>
+          <div v-else-if="subView === 'qr'" class="flex h-full items-center justify-center">
+            <NetEaseQrPanel @done="subView = 'discover'" />
           </div>
 
           <!-- 3. Track List View (Search / Daily / Liked / Recent / Playlist Detail) -->
@@ -687,7 +528,7 @@ async function handleLogout() {
                     <Heart :size="16" :class="store.isLiked(song.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
                   </button>
                   <span class="tabular-clock hidden w-12 text-right text-xs text-[var(--text-muted)] sm:inline">
-                    {{ formatDuration(song.duration || findDemoTrack(song.id)?.duration) }}
+                    {{ formatClockDuration(song.duration || findDemoTrack(song.id)?.duration, "--:--") }}
                   </span>
                   <button
                     type="button"
@@ -720,7 +561,7 @@ async function handleLogout() {
       title="点击播放条展开黑胶唱盘与歌词"
     >
       <div
-        @click.stop="handleDockProgressClick"
+        @click.stop="handleProgressBarSeek"
         class="absolute inset-x-0 top-0 h-1.5 cursor-pointer bg-black/10 dark:bg-white/10"
       >
         <div

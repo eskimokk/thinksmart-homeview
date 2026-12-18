@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onUnmounted, ref } from "vue";
+import { onUnmounted, ref, watch } from "vue";
 import { Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
-import { apiPost, buildAuthHeaders } from "../api/client";
+import { apiPost, apiUpload } from "../api/client";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -10,6 +10,16 @@ const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
 
 const quickChips = ["暂停播放", "大声一点", "亮一点", "息屏"];
+
+// Clear "device" listening badge as soon as backend transitions from listening -> thinking/done/idle
+watch(
+  () => store.voice.state,
+  (nextState) => {
+    if (recordingMode.value === "device" && nextState !== "listening") {
+      recordingMode.value = "none";
+    }
+  },
+);
 
 let mediaStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
@@ -84,44 +94,34 @@ async function finishBrowserRecording(sendAudio: boolean) {
   }
 
   const wavBlob = encodeWav16k(merged, sampleRate);
-  store.voice = {
-    visible: true,
-    state: "thinking",
-    text: "正在上传并语音识别…",
-    reply: "",
-    actions: [],
-  };
+  store.setVoiceState({ state: "thinking", text: "正在上传并语音识别…" });
 
   try {
     const form = new FormData();
     form.append("file", wavBlob, "voice.wav");
-    const resp = await fetch("/api/voice/audio", { method: "POST", headers: buildAuthHeaders(), body: form });
-    const data = (await resp.json()) as {
+    const data = await apiUpload<{
       silent_dismiss?: boolean;
       text?: string;
       reply?: string;
       actions?: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
-    };
+    }>("/api/voice/audio", form);
     if (data.silent_dismiss) {
       store.closeVoiceOverlay();
       return;
     }
-    store.voice = {
-      visible: true,
+    store.setVoiceState({
       state: "done",
       text: data.text || "",
       reply: data.reply || "已完成。",
       actions: data.actions || [],
-    };
+    });
     await store.refreshSystemInfo();
   } catch (err) {
-    store.voice = {
-      visible: true,
+    store.setVoiceState({
       state: "done",
       text: "",
       reply: err instanceof Error ? err.message : "上传语音失败",
-      actions: [],
-    };
+    });
   }
 }
 
@@ -146,13 +146,7 @@ async function toggleBrowserMic() {
     elapsedMs = 0;
     recordingMode.value = "browser";
 
-    store.voice = {
-      visible: true,
-      state: "listening",
-      text: "请说话（说完自动停顿识别）…",
-      reply: "",
-      actions: [],
-    };
+    store.setVoiceState({ state: "listening", text: "请说话（说完自动停顿识别）…" });
 
     const chunkMs = (4096 / audioCtx.sampleRate) * 1000;
     processor.onaudioprocess = (ev) => {
@@ -183,13 +177,10 @@ async function toggleBrowserMic() {
   } catch (err) {
     cleanupBrowserMic();
     recordingMode.value = "none";
-    store.voice = {
-      visible: true,
+    store.setVoiceState({
       state: "done",
-      text: "",
       reply: `无法打开浏览器麦克风：${err instanceof Error ? err.message : "请检查权限或使用右侧本机直录"}`,
-      actions: [],
-    };
+    });
   }
 }
 
@@ -204,13 +195,7 @@ async function triggerDeviceMic() {
   }
 
   recordingMode.value = "device";
-  store.voice = {
-    visible: true,
-    state: "listening",
-    text: "本机麦克风聆听中（支持流式实时出字）…",
-    reply: "",
-    actions: [],
-  };
+  store.setVoiceState({ state: "listening", text: "本机麦克风聆听中（支持流式实时出字）…" });
   try {
     await apiPost("/api/voice/listen/start");
   } finally {

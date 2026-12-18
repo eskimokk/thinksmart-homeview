@@ -1,8 +1,10 @@
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field
+
+from app.ws_hub import ws_hub
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.example.yaml"
@@ -55,6 +57,12 @@ class VoiceConfig(BaseModel):
     wake_word: str = "你好小刘"
     wake_word_pinyin: str = "n ǐ h ǎo x iǎo l iú"
     kws_threshold: float = 0.25
+    kws_input_mode: Literal["dual_channel", "mono", "broadside"] = "dual_channel"
+    beamforming_enabled: bool = True
+    mic_distance_m: float = Field(default=0.16, ge=0.02, le=0.50)
+    enc_enabled: bool = True
+    barge_in_enabled: bool = True
+    vad_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
     dashscope_host: str = ""
     dashscope_api_key: str = ""
     dashscope_model: str = "fun-asr-realtime"
@@ -96,15 +104,44 @@ def resolve_dashscope_host(vc: VoiceConfig | None = None) -> str:
         return explicit
     llm_host = _extract_host(cfg.llm_base_url)
     if llm_host and "{" not in llm_host and (
-        llm_host.endswith("maas.aliyuncs.com") or llm_host.endswith("dashscope.aliyuncs.com") or llm_host.endswith("dashscope-intl.aliyuncs.com")
+        llm_host.endswith("maas.aliyuncs.com")
+        or llm_host.endswith("dashscope.aliyuncs.com")
+        or llm_host.endswith("dashscope-intl.aliyuncs.com")
     ):
         return llm_host
     return DEFAULT_DASHSCOPE_HOST
 
 
+def mask_config_secrets(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **data,
+        "server": {**data["server"], "lan_pin": ""},
+        "home_assistant": {**data["home_assistant"], "token": ""},
+        "voice": {**data["voice"], "dashscope_api_key": "", "llm_api_key": ""},
+    }
+
+
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in patch.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+ConfigListener = Callable[[AppConfig, AppConfig], Awaitable[None]]
+
+
 class ConfigStore:
     def __init__(self) -> None:
+        self._listeners: list[ConfigListener] = []
         self.config = self.load()
+
+    def subscribe(self, listener: ConfigListener) -> None:
+        if listener not in self._listeners:
+            self._listeners.append(listener)
 
     def load(self) -> AppConfig:
         src = CONFIG_PATH if CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH
@@ -120,6 +157,28 @@ class ConfigStore:
             encoding="utf-8",
         )
         return self.config
+
+    async def update(self, updated: AppConfig) -> AppConfig:
+        """Persist full config, broadcast to WebSocket clients (masking secrets for unauthed LAN peers), and notify subscribers."""
+        prev = self.config.model_copy(deep=True)
+        saved = self.save(updated)
+        full_dump = saved.model_dump()
+        pin = saved.server.lan_pin.strip()
+        await ws_hub.broadcast(
+            "config",
+            full_dump,
+            unauthed_payload=mask_config_secrets(full_dump) if pin else None,
+            required_pin=pin,
+        )
+        for listener in self._listeners:
+            await listener(prev, saved)
+        return saved
+
+    async def patch(self, partial: dict[str, Any]) -> AppConfig:
+        """Atomically merge and validate a partial config dictionary, persist, and broadcast."""
+        merged = _deep_merge(self.config.model_dump(), partial)
+        validated = AppConfig.model_validate(merged)
+        return await self.update(validated)
 
 
 config_store = ConfigStore()

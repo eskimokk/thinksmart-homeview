@@ -38,6 +38,12 @@ voice:
   wake_word: "你好小刘"
   wake_word_pinyin: "n ǐ h ǎo x iǎo l iú"
   kws_threshold: 0.25
+  kws_input_mode: "dual_channel" # "dual_channel" (推荐，双麦并行零盲区) | "mono" | "broadside"
+  beamforming_enabled: true # 唤醒词 GCC-PHAT 锁方向 + 定向 Delay-and-Sum + 相干后滤波
+  mic_distance_m: 0.16 # ThinkSmart View 横屏双 DMIC 物理间距（米）
+  enc_enabled: true # 唤醒后 ASR 收音阶段启用 GTCRN 流式神经降噪（需 models/gtcrn_simple.onnx）
+  barge_in_enabled: true # 思考或 TTS 播报期间允许唤醒词打断
+  vad_threshold: 0.45 # Silero VAD 语音检测阈值（5 米远场推荐 0.35-0.50）
   dashscope_host: "" # 留空则自动从 llm_base_url 提取 {WorkspaceId}.{region}.maas.aliyuncs.com
   dashscope_api_key: ""
   dashscope_model: "fun-asr-realtime" # "fun-asr-realtime" | "qwen3-asr-flash-realtime"

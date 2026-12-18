@@ -96,27 +96,76 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 
 * **强制同步规范**（已固化于 `.agents/rules/project-sync-rules.md`）：凡变更需求、UI 或后端控制接口，必须同步更新 `REQUIREMENTS.md` / `DESIGN.md` / `README.md`、`backend/voice_capabilities.yaml` 及 `voice_agent.py` 中同 `id` 的执行分支，并及时清理过时内容。
 * **端到端语音闭环**：
-  1. **常驻唤醒（`voice_listener.py`）**：`sherpa-onnx` int8 KWS 常驻监听「你好小刘」（`n ǐ h ǎo x iǎo l iú`），Linux 上自动优先采音 `thinksmart_aec_mic`；
+  1. **常驻唤醒与远场声学前端（`voice_listener.py` + `audio_frontend.py`）**：见下方 **3.4 远场双麦声学前端与全双工打断架构**，Linux 真机优先采音 2 声道 `thinksmart_aec_mic`，KWS 与 ASR 分流处理；
   2. **零延迟固定应答**：唤醒命中 → `mpv.duck()` → 浮层弹出 → **先播完本地固定文件 `backend/assets/wake_ack.wav`（「我在哦」）再开麦收音**，杜绝自录回声；
-  3. **VAD 断句、沉默轻提示与识别后固定应答**：未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`（「叮」）；若未命中本地短路（需请求云端大模型），立刻异步并行播放本地固定 `backend/assets/asr_ack.wav`（「我看看！」）以遮蔽大模型思考延迟，并在播报最终结果前等待其播完避免声音重叠；
+  3. **远场神经 VAD 断句、400ms 预卷按需连云、沉默轻提示与识别后固定应答**：使用 `sherpa-onnx` 内置 **Silero VAD**（模型缺失时自动回退自适应能量 VAD）精准捕捉 5 米远场弱语音；本地维护 **400 ms 预卷缓冲（Pre-roll）**，仅在检测到真实人声后才发起百炼 ASR WebSocket 连接并冲入预卷帧（误唤醒/沉默时零云端连接与零配额消耗，同时不丢首字辅音）；未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`（「叮」）；若未命中本地短路（需请求云端大模型），立刻异步并行播放本地固定 `backend/assets/asr_ack.wav`（「我看看！」）以遮蔽大模型思考延迟，并在播报最终结果前等待其播完避免声音重叠；
   4. **阿里云百炼业务空间双协议流式 ASR（`asr_client.py`）**：
      * 统一解析业务空间专属域名（`{WorkspaceId}.{region}.maas.aliyuncs.com`，留空自动从 `llm_base_url` 提取）；
      * 原生维护两套独立 WebSocket 协议：**`fun-asr-realtime`**（`/api-ws/v1/inference`，抗噪强）与 **`qwen3-asr-flash-realtime`**（`/api-ws/v1/realtime`，中英混说纠错强）；
-  5. **元数据 Function Calling + 高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
+  5. **无状态意图引擎 + 可打断高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
+     * `VoiceListener` 独占音频生命周期（`mpv.duck/unduck`、打断任务句柄与 TTS 播报），`VoiceAgent` 专注无状态意图路由与工具执行，并通过蓝牙/HA 并发 TTL 缓存确保构建 System Prompt 零子进程/网络阻塞；
      * 命中 `fast_path` 零延迟直出；单工具已返回确定性 `spoken` 回复时直接播报（省去冗余二轮 LLM 延迟），查询/多工具意图经二轮大模型生成 ≤40 字纯口语中文；
-     * 通过阿里云百炼业务空间专属端点调用 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable` 单次内联返回 24 kHz PCM，自动剥离内层 44 字节流式 `RIFF` 头消除开头爆音）播报，支持在设置页一键用选定音色重生成 `wake_ack.wav` / `asr_ack.wav` 保持音色完全一致。
+     * 通过阿里云百炼业务空间专属端点调用 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable` 单次内联返回 24 kHz PCM，自动剥离内层 44 字节流式 `RIFF` 头消除开头爆音）播报，支持播报期毫秒级无竞态 `stop_playback()` 打断与设置页一键重生成 `wake_ack.wav` / `asr_ack.wav`。
+
+### 3.4 远场双麦声学前端与全双工打断架构（ThinkSmart View Linux 真机）
+
+针对 **Lenovo ThinkSmart View（CD-18781Y）** 横屏双数字麦（DMIC1/DMIC2，Linux UCM2 暴露为 2 声道立体声 `FL`/`FR`，间距约 `0.16 m`）与 **3–5 米远场** 交互目标，采用 **「唤醒与定向解耦、唤醒词锁方向、KWS/ASR 分流降噪、全双工关键词打断」** 的四级声学前端架构：
+
+```text
+硬件双 DMIC (FL/FR, 48kHz→16kHz, S16LE)
+  │
+  ▼ ① PipeWire 2ch WebRTC AEC（deploy/pipewire/99-thinksmart-aec.conf）
+      • audio.channels = 2, audio.position = [ FL FR ], audio.rate = 48000（保持音乐 48 kHz 高保真与双麦立体声相位）
+      • 以 thinksmart_aec_sink（mpv + pw-play TTS）为参考信号，关闭 PipeWire 侧独立 NS/AGC，仅做双通道独立回声消除 + 高通滤波
+      • 完整保留两麦之间的到达时间差（TDOA）与幅度/相位一致性
+  │
+  ▼ ② 单一常驻 2ch 采音流 + 1 秒 2ch 环形缓冲（voice_listener.py + audio_frontend.py）
+      ├─▶ [24×7 常驻唤醒路径 · KWS]
+      │     • 不经过会冷启动指歪的自适应波束成形、相干后滤波与神经降噪（避免吞掉「你好小刘」首字与待机耗电）
+      │     • 仅做极轻远场软限幅 AGC 后送入 sherpa-onnx int8 KWS
+      │     • 默认 `dual_channel` 双通道并行 KWS（左/右麦独立 stream，任一命中即唤醒，零侧面梳状抵消盲区）；
+      │       也支持配置切换为 `mono`（单通道）或 `broadside`（正前 `(L+R)/2`）
+      │
+      └─▶ [唤醒命中瞬间 · 唤醒词 DOA 锁定]
+            • 立刻从 1 秒 2ch 环形缓冲提取刚说完的「你好小刘」双通道音频
+            • 运行 GCC-PHAT（广义互相关相位变换，受限于物理间距窗口 ±mic_distance_m/c）
+            • 100% 锁定真实说话人时延 τ（不会被待机时的空调/风扇/电视带偏）
+            │
+            ▼ ③ [仅唤醒后 3–10 秒收音路径 · 定向双麦阵 + 流式神经 ENC + 神经 VAD]
+                • 定向 Delay-and-Sum 波束成形（整数采样对齐 + 频域无损相位旋转 e^{-jωd} + 节流慢速跟踪；手动按钮录音默认正前 0° 防锁噪）
+                • 温和频域相干性后滤波（Coherence Post-Filter，抑制室内漫反射与侧向背景噪声）
+                • 远场软限幅 AGC（拉升 5 米处微弱人声并防近讲削波）
+                • 流式神经 ENC 背景降噪（sherpa-onnx OnlineSpeechDenoiser · GTCRN，~523 KB 模型，
+                  ARM64 单核 RTF < 0.1，专杀双麦阵拦不住的 <500 Hz 低频轰鸣与同向非平稳杂音；可配置开关 `enc_enabled`）
+                • 神经 VAD 断句（sherpa-onnx Silero VAD，~628 KB 模型，min_silence_duration=0.15s 配合外层 0.8s 计数实现 ~0.95s 灵敏断句）
+                • 400 ms 预卷缓冲（见真实人声才连接百炼流式 ASR WebSocket，干净单声道 16 kHz PCM 流实时上云）
+```
+
+#### 全双工语音打断状态机（Keyword Barge-in）
+* **常驻不间断采音**：音频采集流常驻运行，唤醒/收音/思考/播报切换零设备重开延迟。
+* **状态流转**：
+  1. `IDLE`：2ch 音频持续写入 1 秒环形缓冲并喂给 KWS；
+  2. `LISTENING`（唤醒命中 → 锁定 DOA → 播完 `wake_ack.wav` 后开麦）：暂停 KWS，音频走定向波束 + GTCRN ENC + Silero VAD + 百炼流式 ASR；
+  3. `PROCESSING / SPEAKING`（识别完成 → 后台执行 LLM 与播报 TTS）：当 `barge_in_enabled = true` **且当前处于闭合 AEC 链路（Linux `thinksmart_aec_mic` + 非蓝牙输出）** 时，在进入思考与 TTS 播报阶段立即恢复 KWS 监听；在无 AEC 的 Mac 开发机或蓝牙音箱模式下自动抑制播报期自动打断防自唤醒（界面手动按钮随时可打断）；
+  4. **触发打断**：若在 `PROCESSING / SPEAKING` 期间 KWS 再次命中「你好小刘」（或用户手动触发收音），立刻执行：
+     * `tts_service.stop_playback()`（毫秒级终止当前 `pw-play` / `afplay` 播报子进程）；
+     * 取消上一轮尚未完成的 LLM/TTS 异步任务（`task.cancel()`）；
+     * 用新一次唤醒词音频重新锁定 DOA 并无缝切入新一轮 `LISTENING`（`mpv` 引用计数 `duck` 保持平稳不反复跳音量）。
+* **平台降级与蓝牙边界**：
+  * **Mac 开发机（1ch 默认麦 / 无 PipeWire AEC）**：`AudioFrontend` 自动识别单声道并跳过双麦 DOA/波束成形，保留 AGC + GTCRN（模型存在时）+ Silero VAD + 打断机制；
+  * **Linux 蓝牙音箱模式**：因蓝牙 A2DP 延迟不可预测绕过 AEC，仍保留双麦阵列 + GTCRN ENC + Silero VAD + `mpv.duck()`。
 
 ---
 
 ## 4. 前后端接口契约（同源 `http://<host>:8765`）
 
 * **REST 路由**：
-  * **系统与硬件**：`GET/PUT /api/system/config`、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
+  * **系统与硬件**：`GET/PUT/PATCH /api/system/config`（`PATCH` 支持原子局部合并并自动同步所有端与运行时订阅者）、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
   * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询）
   * **Home Assistant**：`GET /api/ha/status`、`POST /api/ha/call`
   * **网易云音乐**：`GET /api/music/status`、`GET /api/music/qr/new`、`GET /api/music/qr/check`、`POST /api/music/logout`、`GET /api/music/search`、`GET /api/music/lyric`、`GET /api/music/similar`、`GET /api/music/daily`、`GET /api/music/playlists`、`GET /api/music/playlist/{id}`、`GET /api/music/recommend`、`POST /api/music/play`、`POST /api/music/queue/add`、`POST /api/music/seek`、`POST /api/music/mode`、`POST /api/music/next`、`POST /api/music/prev`、`POST /api/music/toggle`、`POST /api/music/stop`
   * **语音与 TTS**：`GET /api/voice/status`、`GET /api/voice/tools`、`GET /api/voice/capabilities`、`POST /api/voice/command`、`POST /api/voice/listen/start`、`POST /api/voice/listen/stop`、`POST /api/voice/audio`、`POST /api/voice/wake-ack/regenerate`、`POST /api/voice/asr-ack/regenerate`
-* **WebSocket 广播事件（`/ws`）**：
+* **WebSocket 广播事件（`/ws`，局域网非本机启用 `lan_pin` 时支持 `/ws?pin=<PIN>`，未鉴权连接自动对 `config` 中的密钥与 PIN 脱敏）**：
   * `voice`：`{"state": "idle|listening|thinking|done", "text", "reply", "actions"}`
   * `music`：`{"is_playing", "track", "position", "duration", "queue", "queue_index", "stream_url", ...}`
   * `screen`：`{"screen_on", "brightness"}`
@@ -131,5 +180,5 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 | :--- | :---: | :--- |
 | **M1 — 底座与 Apple 风横屏 UI** | ✅ 已完成 | Vue 3 + FastAPI 同源托管、Apple 风格双主题、8 分栏独立设置页、Open-Meteo 天气与常用城市即时切换、WebSocket 同步。 |
 | **M2 — 网易云与智能家居闭环** | ✅ 已完成 | 网易云主界面 + 全屏黑胶唱盘与同步歌词、矢量二维码登录与会话持久化、蓝牙音箱/音频输出 API 与 UI、HA 桥接。 |
-| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 20 项元数据驱动。 |
+| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 21 项元数据驱动。 |
 | **M4 — ThinkSmart View 真机上机与调优** | ⏳ 待执行 | 真机获取 SSH（清理旧系统或干净重刷 `rickx/ubuntu-thinksmart`）→ 卸载 KDE 释放 eMMC + 开 1 GB zram → 部署 `deploy/` 模板 → 跑 `m0-smoke-test.sh` 验证 `greetd+cage+cog`、IIO VCNL4200、PipeWire AEC 消回声、蓝牙音箱与 24 小时稳定性。 |

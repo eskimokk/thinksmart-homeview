@@ -1,15 +1,28 @@
+import asyncio
+import time
 from typing import Any
 import httpx
 
 from app.config import config_store
+from app.http_client import get_http_client
 
 
 class HomeAssistantClient:
-    """Optional Home Assistant REST bridge. Inactive when disabled or unconfigured."""
+    """Optional Home Assistant REST bridge with concurrent entity fetch and short TTL cache."""
+
+    CACHE_TTL_SEC = 15.0
+
+    def __init__(self) -> None:
+        self._cached_entities: list[dict[str, Any]] = []
+        self._cache_ts: float = 0.0
+        self._cache_sig: tuple[str, tuple[str, ...]] = ("", ())
 
     def is_configured(self) -> bool:
         ha = config_store.config.home_assistant
         return bool(ha.enabled and ha.url and ha.token)
+
+    def invalidate_cache(self) -> None:
+        self._cache_ts = 0.0
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -17,40 +30,54 @@ class HomeAssistantClient:
             "Content-Type": "application/json",
         }
 
-    async def get_entities(self) -> list[dict[str, Any]]:
+    async def get_entities(self, use_cache: bool = False, timeout: float = 3.5) -> list[dict[str, Any]]:
         if not self.is_configured():
+            self._cached_entities = []
             return []
+
         ha = config_store.config.home_assistant
-        base = ha.url.rstrip("/")
-        results: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            for entity_id in ha.entities:
-                try:
-                    resp = await client.get(f"{base}/api/states/{entity_id}", headers=self._headers())
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        results.append(
-                            {
-                                "entity_id": data["entity_id"],
-                                "state": data["state"],
-                                "name": data.get("attributes", {}).get("friendly_name", entity_id),
-                            }
-                        )
-                except httpx.HTTPError:
-                    continue
+        sig = (ha.url.rstrip("/"), tuple(ha.entities))
+        now = time.monotonic()
+        if use_cache and sig == self._cache_sig and (now - self._cache_ts) < self.CACHE_TTL_SEC:
+            return list(self._cached_entities)
+
+        base = sig[0]
+        client = get_http_client()
+        headers = self._headers()
+
+        async def _fetch_one(entity_id: str) -> dict[str, Any] | None:
+            try:
+                resp = await client.get(f"{base}/api/states/{entity_id}", headers=headers, timeout=timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    return {
+                        "entity_id": data["entity_id"],
+                        "state": data["state"],
+                        "name": data.get("attributes", {}).get("friendly_name", entity_id),
+                    }
+            except httpx.HTTPError:
+                pass
+            return None
+
+        fetched = await asyncio.gather(*(_fetch_one(eid) for eid in ha.entities))
+        results = [item for item in fetched if item is not None]
+        self._cached_entities = results
+        self._cache_sig = sig
+        self._cache_ts = time.monotonic()
         return results
 
     async def call_service(self, domain: str, service: str, entity_id: str) -> dict[str, Any]:
         if not self.is_configured():
             return {"ok": False, "error": "Home Assistant not configured"}
         base = config_store.config.home_assistant.url.rstrip("/")
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.post(
-                f"{base}/api/services/{domain}/{service}",
-                headers=self._headers(),
-                json={"entity_id": entity_id},
-            )
-            return {"ok": resp.status_code < 300, "status": resp.status_code}
+        resp = await get_http_client().post(
+            f"{base}/api/services/{domain}/{service}",
+            headers=self._headers(),
+            json={"entity_id": entity_id},
+            timeout=5.0,
+        )
+        self.invalidate_cache()
+        return {"ok": resp.status_code < 300, "status": resp.status_code}
 
 
 ha_client = HomeAssistantClient()

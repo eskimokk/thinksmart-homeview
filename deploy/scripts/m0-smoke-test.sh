@@ -37,11 +37,15 @@ if [ "$FOUND_IIO" -eq 0 ]; then
 fi
 
 echo ""
-echo "=== 4. PipeWire & WebRTC AEC Nodes ==="
+echo "=== 4. PipeWire 2ch WebRTC AEC & Dual-DMIC Check ==="
 if command -v wpctl >/dev/null 2>&1; then
   wpctl status | grep -E "Sinks:|Sources:|thinksmart_aec" -A 4 || true
 else
   echo "WARN: wpctl not found"
+fi
+if command -v pactl >/dev/null 2>&1; then
+  pactl list short sources | grep -E "thinksmart_aec_mic|alsa_input" || true
+  echo "Default sink: $(pactl get-default-sink 2>/dev/null || echo unknown)"
 fi
 
 echo ""

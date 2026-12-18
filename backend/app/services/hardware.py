@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import config_store
+from app.services.mpv_player import mpv_player
 from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.hardware")
@@ -46,6 +47,8 @@ def compute_auto_brightness(lux: int) -> int:
 class HardwareService:
     """Manages ThinkSmart View hardware: backlight, volume, Wi-Fi, Bluetooth, VCNL4200 (IIO/I2C), safe halt."""
 
+    BT_CACHE_TTL_SEC = 20.0
+
     def __init__(self) -> None:
         self._proximity_task: asyncio.Task[None] | None = None
         self._screen_on: bool = True
@@ -56,6 +59,8 @@ class HardwareService:
         self._iio_device: Path | None = self._find_iio_proximity_device()
         self._mock_bt_connected: set[str] = set()
         self._mock_active_sink: str = "thinksmart_aec_sink"
+        self._bt_cache: list[dict[str, Any]] = []
+        self._bt_cache_ts: float = 0.0
 
     def _find_backlight_path(self) -> Path | None:
         if not IS_LINUX or not BACKLIGHT_DIR.exists():
@@ -104,6 +109,15 @@ class HardwareService:
 
     def adjust_brightness(self, delta: int) -> dict[str, Any]:
         return self.set_brightness(config_store.config.screen.brightness + delta)
+
+    async def set_brightness_async(self, percent: int) -> dict[str, Any]:
+        res = self.set_brightness(percent, persist=False)
+        await config_store.patch({"screen": {"brightness": res["brightness"]}})
+        await ws_hub.broadcast("screen", {"screen_on": res["screen_on"], "brightness": res["brightness"]})
+        return res
+
+    async def adjust_brightness_async(self, delta: int) -> dict[str, Any]:
+        return await self.set_brightness_async(config_store.config.screen.brightness + delta)
 
     async def wake_screen(self) -> dict[str, Any]:
         target = max(20, config_store.config.screen.brightness)
@@ -169,9 +183,12 @@ class HardwareService:
         rc, stdout, stderr = await _run_cmd("nmcli", "dev", "wifi", "connect", ssid, "password", password, timeout=20.0)
         return {"ok": rc == 0, "stdout": stdout.strip(), "stderr": stderr.strip()}
 
-    # --- Bluetooth Speaker & Audio Output Routing ---
+    # --- Bluetooth Speaker & Audio Output Routing (Single Coordinator) ---
 
-    async def list_bluetooth_devices_async(self) -> list[dict[str, Any]]:
+    def _invalidate_bt_cache(self) -> None:
+        self._bt_cache_ts = 0.0
+
+    async def list_bluetooth_devices_async(self, use_cache: bool = False) -> list[dict[str, Any]]:
         if not IS_LINUX or not shutil.which("bluetoothctl"):
             return [
                 {
@@ -190,6 +207,10 @@ class HardwareService:
                 },
             ]
 
+        now = time.monotonic()
+        if use_cache and self._bt_cache and (now - self._bt_cache_ts) < self.BT_CACHE_TTL_SEC:
+            return list(self._bt_cache)
+
         _, stdout, _ = await _run_cmd("bluetoothctl", "devices")
         pairs: list[tuple[str, str]] = []
         for line in stdout.splitlines():
@@ -207,7 +228,10 @@ class HardwareService:
                 "trusted": "Trusted: yes" in info,
             }
 
-        return list(await asyncio.gather(*(_inspect(mac, name) for mac, name in pairs)))
+        devices = list(await asyncio.gather(*(_inspect(mac, name) for mac, name in pairs)))
+        self._bt_cache = devices
+        self._bt_cache_ts = time.monotonic()
+        return devices
 
     async def scan_bluetooth(self, duration: int = 5) -> list[dict[str, Any]]:
         if IS_LINUX and shutil.which("bluetoothctl"):
@@ -215,46 +239,50 @@ class HardwareService:
             await _run_cmd("bluetoothctl", "--timeout", str(sec), "scan", "on", timeout=sec + 5.0)
         else:
             await asyncio.sleep(0.4)
+        self._invalidate_bt_cache()
         return await self.list_bluetooth_devices_async()
 
     async def connect_bluetooth(self, mac: str) -> dict[str, Any]:
+        self._invalidate_bt_cache()
         if not IS_LINUX or not shutil.which("bluetoothctl"):
             self._mock_bt_connected.add(mac)
-            self._mock_active_sink = f"bluez_output.{mac.replace(':', '_')}.a2dp-sink"
-            return {
-                "ok": True,
-                "mac": mac,
-                "active_sink": self._mock_active_sink,
-                "mpv_device": f"pipewire/{self._mock_active_sink}",
-                "note": "mock connected",
-            }
+            sink_name = f"bluez_output.{mac.replace(':', '_')}.a2dp-sink"
+            routed = await self.set_default_sink_async(sink_name, sink_name)
+            return {"ok": True, "mac": mac, **routed, "note": "mock connected"}
 
         await _run_cmd("bluetoothctl", "power", "on")
         await _run_cmd("bluetoothctl", "pair", mac, timeout=15.0)
         await _run_cmd("bluetoothctl", "trust", mac)
         rc, stdout, stderr = await _run_cmd("bluetoothctl", "connect", mac, timeout=15.0)
         ok = rc == 0 or "Connection successful" in stdout
+        self._invalidate_bt_cache()
         if ok:
             await asyncio.sleep(1.0)
             sinks = await self.list_audio_sinks_async()
             bt_sink = next((s for s in sinks if s["is_bluetooth"]), None)
             if bt_sink:
-                await self.set_default_sink_async(bt_sink["id"], bt_sink["name"])
-                return {"ok": True, "mac": mac, "active_sink": bt_sink["name"], "mpv_device": bt_sink["mpv_device"]}
+                routed = await self.set_default_sink_async(bt_sink["id"], bt_sink["name"], bt_sink["mpv_device"])
+                return {"ok": True, "mac": mac, **routed}
         return {"ok": ok, "mac": mac, "stdout": stdout.strip(), "stderr": stderr.strip()}
 
     async def disconnect_bluetooth(self, mac: str) -> dict[str, Any]:
+        self._invalidate_bt_cache()
         if not IS_LINUX or not shutil.which("bluetoothctl"):
             self._mock_bt_connected.discard(mac)
-            self._mock_active_sink = "thinksmart_aec_sink"
-            return {"ok": True, "mac": mac, "active_sink": self._mock_active_sink}
+            routed = await self.set_default_sink_async("aec", "thinksmart_aec_sink", "pipewire/thinksmart_aec_sink")
+            return {"ok": True, "mac": mac, **routed}
 
         rc, _, _ = await _run_cmd("bluetoothctl", "disconnect", mac)
+        self._invalidate_bt_cache()
         sinks = await self.list_audio_sinks_async()
-        aec_sink = next((s for s in sinks if "thinksmart_aec_sink" in s["name"]), None)
+        aec_sink = next((s for s in sinks if "thinksmart_aec_sink" in s["name"]), None) or next(
+            (s for s in sinks if not s.get("is_bluetooth")), None
+        )
         if aec_sink:
-            await self.set_default_sink_async(aec_sink["id"], aec_sink["name"])
-        return {"ok": rc == 0, "mac": mac, "active_sink": aec_sink["name"] if aec_sink else "default"}
+            routed = await self.set_default_sink_async(aec_sink["id"], aec_sink["name"], aec_sink["mpv_device"])
+            return {"ok": rc == 0, "mac": mac, **routed}
+        await mpv_player.set_audio_device("pipewire/thinksmart_aec_sink")
+        return {"ok": rc == 0, "mac": mac, "active_sink": "default", "mpv_device": "pipewire/thinksmart_aec_sink"}
 
     async def list_audio_sinks_async(self) -> list[dict[str, Any]]:
         if not IS_LINUX:
@@ -313,12 +341,14 @@ class HardwareService:
             }
         ]
 
-    async def set_default_sink_async(self, sink_id: str, sink_name: str = "") -> dict[str, Any]:
-        if not IS_LINUX:
-            self._mock_active_sink = sink_name or sink_id
-            return {"ok": True, "active_sink": self._mock_active_sink, "mpv_device": f"pipewire/{self._mock_active_sink}"}
-
+    async def set_default_sink_async(self, sink_id: str, sink_name: str = "", mpv_device: str = "") -> dict[str, Any]:
         target = sink_name or sink_id
+        resolved_mpv = mpv_device or f"pipewire/{target}"
+        if not IS_LINUX:
+            self._mock_active_sink = target
+            await mpv_player.set_audio_device(resolved_mpv)
+            return {"ok": True, "active_sink": self._mock_active_sink, "mpv_device": resolved_mpv}
+
         if shutil.which("pactl") and sink_name:
             rc, _, _ = await _run_cmd("pactl", "set-default-sink", sink_name)
             ok = rc == 0
@@ -327,7 +357,9 @@ class HardwareService:
             ok = rc == 0
         else:
             ok = False
-        return {"ok": ok, "active_sink": target, "mpv_device": f"pipewire/{target}"}
+        if ok:
+            await mpv_player.set_audio_device(resolved_mpv)
+        return {"ok": ok, "active_sink": target, "mpv_device": resolved_mpv}
 
     async def switch_audio_output(self, target: str) -> dict[str, Any]:
         """Unified built-in AEC / Bluetooth A2DP output switcher used by voice agent and API."""
@@ -338,7 +370,7 @@ class HardwareService:
             sinks = await self.list_audio_sinks_async()
             aec = next((s for s in sinks if not s.get("is_bluetooth")), None)
             if aec:
-                await self.set_default_sink_async(aec["id"], aec["name"])
+                await self.set_default_sink_async(aec["id"], aec["name"], aec["mpv_device"])
                 return {
                     "ok": True,
                     "mode": "builtin",
@@ -346,6 +378,7 @@ class HardwareService:
                     "mpv_device": aec["mpv_device"],
                     "spoken": "已切回本机扬声器播放。",
                 }
+            await mpv_player.set_audio_device("pipewire/thinksmart_aec_sink")
             return {
                 "ok": True,
                 "mode": "builtin",
@@ -365,7 +398,11 @@ class HardwareService:
                 or (devices[0] if devices else None)
             )
         if not matched_dev:
-            return {"ok": False, "error": "没有找到已配对的蓝牙音箱，请先在设置里配对。", "spoken": "还没找到已配对的蓝牙音箱，请先在设置里配对哦。"}
+            return {
+                "ok": False,
+                "error": "没有找到已配对的蓝牙音箱，请先在设置里配对。",
+                "spoken": "还没找到已配对的蓝牙音箱，请先在设置里配对哦。",
+            }
 
         res = await self.connect_bluetooth(str(matched_dev["mac"]))
         mpv_dev = res.get("mpv_device")
@@ -373,7 +410,7 @@ class HardwareService:
             sinks = await self.list_audio_sinks_async()
             bt_sink = next((s for s in sinks if s.get("is_bluetooth")), None)
             if bt_sink:
-                await self.set_default_sink_async(bt_sink["id"], bt_sink["name"])
+                await self.set_default_sink_async(bt_sink["id"], bt_sink["name"], bt_sink["mpv_device"])
                 mpv_dev = bt_sink["mpv_device"]
         ok = bool(res.get("ok"))
         spoken = f"已切换到蓝牙音箱 {matched_dev['name']} 播放。" if ok else "切换蓝牙音箱失败，请检查音箱是否开机。"

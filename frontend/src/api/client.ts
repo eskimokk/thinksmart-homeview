@@ -24,6 +24,12 @@ export interface AppConfig {
     wake_word: string;
     wake_word_pinyin: string;
     kws_threshold: number;
+    kws_input_mode: "dual_channel" | "mono" | "broadside";
+    beamforming_enabled: boolean;
+    mic_distance_m: number;
+    enc_enabled: boolean;
+    barge_in_enabled: boolean;
+    vad_threshold: number;
     dashscope_host: string;
     dashscope_api_key: string;
     dashscope_model: string;
@@ -132,6 +138,18 @@ export interface SystemInfo {
   storage: { total_mb: number; used_mb: number; free_mb: number };
 }
 
+export type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends Array<infer U>
+    ? Array<U>
+    : T[K] extends object
+      ? DeepPartial<T[K]>
+      : T[K];
+};
+
+export function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 const PIN_STORAGE_KEY = "thinksmart_lan_pin";
 
 export function getLanPin(): string {
@@ -152,10 +170,12 @@ export function buildAuthHeaders(extra?: Record<string, string>): Record<string,
 
 export function getWsUrl(): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws`;
+  const pin = getLanPin();
+  const qs = pin ? `?pin=${encodeURIComponent(pin)}` : "";
+  return `${protocol}//${window.location.host}/ws${qs}`;
 }
 
-async function request<T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown): Promise<T> {
+async function request<T>(method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown): Promise<T> {
   const resp = await fetch(path, {
     method,
     headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
@@ -168,3 +188,10 @@ async function request<T>(method: "GET" | "POST" | "PUT", path: string, body?: u
 export const apiGet = <T>(path: string) => request<T>("GET", path);
 export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body);
 export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
+export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
+
+export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
+  const resp = await fetch(path, { method: "POST", headers: buildAuthHeaders(), body: form });
+  if (!resp.ok) throw new Error(`POST ${path} failed (${resp.status})`);
+  return resp.json() as Promise<T>;
+}

@@ -14,11 +14,13 @@ import {
   Sparkles,
   Volume2,
 } from "lucide-vue-next";
+import { usePlayerControls } from "../composables/usePlayerControls";
 import { findDemoTrack } from "../data/musicPreview";
 import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
+const { progressPct, playModeLabel, handleProgressBarSeek, formatClockDuration } = usePlayerControls();
 
 const rightPanel = ref<"lyrics" | "queue" | "similar">("lyrics");
 const lyricContainer = ref<HTMLElement | null>(null);
@@ -62,35 +64,12 @@ watch(
   { immediate: true },
 );
 
-const progressPct = computed(() => {
-  if (!store.music.duration || store.music.duration <= 0) return 0;
-  return Math.min(100, Math.max(0, (store.music.position / store.music.duration) * 100));
-});
-
 const currentTags = computed(() => {
   const t = store.music.track;
   if (!t) return [];
   const demo = findDemoTrack(t.id);
   return demo?.tags ?? ["SQ"];
 });
-
-const playModeLabel = computed(() =>
-  store.playMode === "single" ? "单曲循环" : store.playMode === "shuffle" ? "随机播放" : "列表循环",
-);
-
-function formatTime(sec: number): string {
-  const s = Math.max(0, Math.floor(sec || 0));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-}
-
-function handleProgressClick(event: MouseEvent) {
-  const target = event.currentTarget as HTMLElement;
-  const rect = target.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-  store.seekPosition(ratio * (store.music.duration || 1));
-}
 </script>
 
 <template>
@@ -303,10 +282,10 @@ function handleProgressClick(event: MouseEvent) {
         <!-- Seekable Progress Line -->
         <div class="flex items-center gap-3">
           <span class="tabular-clock w-11 text-right text-xs text-white/55">
-            {{ formatTime(store.music.position) }}
+            {{ formatClockDuration(store.music.position) }}
           </span>
           <div
-            @click="handleProgressClick"
+            @click="handleProgressBarSeek"
             class="group relative flex h-4 flex-1 cursor-pointer items-center"
           >
             <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
@@ -321,7 +300,7 @@ function handleProgressClick(event: MouseEvent) {
             />
           </div>
           <span class="tabular-clock w-11 text-xs text-white/55">
-            {{ formatTime(store.music.duration) }}
+            {{ formatClockDuration(store.music.duration) }}
           </span>
         </div>
 

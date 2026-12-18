@@ -49,6 +49,23 @@ if HAS_PYNCM:
     def _top_playlists(limit: int = 10):
         return "/weapi/playlist/list", {"cat": "全部", "order": "hot", "limit": limit, "offset": 0, "total": True}
 
+    @WeapiCryptoRequest
+    def _search_legacy(query: str, limit: int = 15):
+        return "/weapi/search/get", {"s": query, "type": "1", "limit": str(limit), "offset": "0"}
+
+
+def _configure_session() -> None:
+    """Set standard client cookies & UA so NetEase endpoints don't reject anonymous/unlogged sessions (-110)."""
+    if not HAS_PYNCM:
+        return
+    sess = pyncm.GetCurrentSession()
+    sess.cookies.set("os", "pc", domain=".music.163.com")
+    sess.cookies.set("appver", "8.10.90", domain=".music.163.com")
+    sess.headers["User-Agent"] = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
 
 def _format_song(s: dict[str, Any]) -> dict[str, Any]:
     artists = s.get("ar") or s.get("artists") or []
@@ -80,6 +97,7 @@ class NetEaseService:
     def __init__(self) -> None:
         self._user: dict[str, Any] | None = None
         if HAS_PYNCM:
+            _configure_session()
             self._restore_session()
 
     def is_available(self) -> bool:
@@ -93,6 +111,7 @@ class NetEaseService:
             if not raw:
                 return
             pyncm.SetCurrentSession(pyncm.LoadSessionFromString(raw))
+            _configure_session()
             self._refresh_user_profile()
             if self._user:
                 logger.info("Restored NetEase session for user: %s", self._user.get("nickname"))
@@ -134,12 +153,14 @@ class NetEaseService:
             SESSION_FILE.unlink(missing_ok=True)
         if HAS_PYNCM:
             pyncm.SetCurrentSession(pyncm.Session())
+            _configure_session()
         return {"ok": True, "logged_in": False}
 
     def create_qr_login(self) -> dict[str, Any]:
         if not HAS_PYNCM:
             return {"available": False, "error": "Install optional dependency: pip install -e '.[music]'"}
         pyncm.SetCurrentSession(pyncm.Session())
+        _configure_session()
         res = _qr_unikey()
         key = str(res.get("unikey", ""))
         if not key:
@@ -166,11 +187,19 @@ class NetEaseService:
         return {"code": code, "message": labels.get(code, res.get("message") or f"状态码 {code}"), "logged_in": False}
 
     def search(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
-        return _safe_call(
-            "search",
-            [],
-            lambda: [_format_song(s) for s in apis.cloudsearch.GetSearchResult(query, type=1, limit=limit).get("result", {}).get("songs", [])],
-        )
+        def _do_search() -> list[dict[str, Any]]:
+            songs = apis.cloudsearch.GetSearchResult(query, type=1, limit=limit).get("result", {}).get("songs") or []
+            if songs:
+                return [_format_song(s) for s in songs]
+            # Fallback to /weapi/search/get when anonymous cloudsearch returns 50000005, then enrich album covers.
+            legacy = (_search_legacy(query, limit=limit).get("result") or {}).get("songs") or []
+            if not legacy:
+                return []
+            ids = [int(s["id"]) for s in legacy if s.get("id")]
+            details = apis.track.GetTrackDetail(ids).get("songs") or []
+            return [_format_song(s) for s in (details or legacy)]
+
+        return _safe_call("search", [], _do_search)
 
     def get_track_url(self, song_id: int) -> str | None:
         if not HAS_PYNCM:

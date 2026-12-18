@@ -21,34 +21,41 @@ agent/
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 依赖声明（music / voice / hardware 可选组）
 │   ├── config.example.yaml                # 配置文件模板（运行时自动生成 config.yaml）
-│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，20 项能力）
+│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，21 项能力）
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
 │   │   └── dismiss_chime.wav              # 沉默/误唤醒轻柔结束提示音（「叮」）
+│   ├── tests/
+│   │   └── test_farfield_voice_pipeline.py # 远场双麦前端、打断状态机、Pre-roll 与配置同步单测
 │   └── app/
 │       ├── main.py                        # FastAPI 入口、lifespan、/ws 与前端 SPA 同源托管
-│       ├── config.py                      # Pydantic 配置模型与 YAML 读写
+│       ├── config.py                      # Pydantic 配置模型、原子 PATCH 合并与订阅广播
+│       ├── http_client.py                 # 全局循环感知的共享 httpx.AsyncClient 连接池
 │       ├── ws_hub.py                      # WebSocket 实时事件广播中心
 │       ├── routers/                       # system / weather / ha / music / voice 路由
 │       └── services/
+│           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
-│           ├── voice_agent.py             # 元数据驱动的两轮 Function Calling 语音 Agent
-│           ├── voice_listener.py          # sherpa-onnx KWS 常驻唤醒 + VAD 断句录音
+│           ├── voice_agent.py             # 无状态元数据语音意图执行器（Function Calling + TTL 上下文缓存）
+│           ├── voice_listener.py          # 常驻 2ch 采音流、400ms 预卷按需连 ASR 与全双工打断生命周期管理
 │           ├── asr_client.py              # 阿里云百炼业务空间双协议流式 ASR（Fun-ASR & Qwen3-ASR）
-│           ├── tts_service.py             # 阿里云百炼 qwen3-tts-flash SSE 内联流式 TTS
+│           ├── tts_service.py             # 阿里云百炼 qwen3-tts-flash SSE 内联流式 TTS（无竞态毫秒打断）
 │           ├── netease.py                 # 网易云音乐 pyncm 封装、SVG 二维码与会话持久化
-│           ├── mpv_player.py              # mpv 常驻 Unix Socket IPC 与精确 Audio Ducking
+│           ├── mpv_player.py              # mpv 常驻 Unix Socket IPC 与引用计数 Audio Ducking
 │           ├── weather_service.py         # Open-Meteo 实时天气与免费城市地理编码
-│           ├── hardware.py                # 背光 / VCNL4200 (IIO优先) / Wi-Fi / 蓝牙 / 安全关机
-│           └── ha_client.py               # 可选 Home Assistant REST 桥接
+│           ├── hardware.py                # 背光 / VCNL4200 / Wi-Fi / 蓝牙与音频输出统一协调 / 安全关机
+│           └── ha_client.py               # 可选 Home Assistant REST 桥接（并发拉取 + TTL 缓存）
 ├── frontend/                              # Vue 3 + TypeScript + Vite + Tailwind CSS v4 + Pinia
 │   ├── package.json / vite.config.ts / tsconfig.json
 │   └── src/
-│       ├── api/client.ts                  # 同源 REST / WebSocket 客户端（含可选 LAN PIN）
-│       ├── stores/app.ts                  # 全局状态、双主题引擎、封面氛围取色、浏览器音频回退
-│       ├── components/                    # NavRail / VinylDisc / VinylPlayerModal / VoiceOverlay / SleepShield / TouchKeyboard
-│       ├── views/                         # StandbyView / MusicView / SettingsView（8 独立分栏）
+│       ├── api/client.ts                  # 同源 REST (GET/POST/PUT/PATCH/Upload) / WS 客户端
+│       ├── stores/app.ts                  # 精简全局状态树、双主题联动与局部配置同步
+│       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
+│       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退引擎)
+│       ├── components/                    # NavRail / VinylDisc / VinylPlayerModal / VoiceOverlay / NetEaseQrPanel / SleepShield / TouchKeyboard
+│       │   └── settings/                  # 8 个职责单一的独立设置分栏子组件
+│       ├── views/                         # StandbyView / MusicView / SettingsView（增量脏分栏 PATCH 壳层）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
 └── deploy/                                # ThinkSmart View 真机部署模板
     ├── greetd/config.toml                 # tty1 自动登录拉起 cage + cog
@@ -71,12 +78,19 @@ source .venv/bin/activate
 pip install -e ".[music,voice]"
 ```
 
-### 2. 下载本地轻量中文唤醒词模型（`sherpa-onnx`，仅 ~31 MB 压缩包）
+### 2. 下载本地语音模型（KWS 唤醒 + 远场 GTCRN ENC 降噪 + Silero VAD）
 ```bash
 mkdir -p backend/models
+# 1) 中文唤醒词模型（~31 MB 压缩包，仅需 int8 ONNX）
 curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2" -o /tmp/kws-model.tar.bz2
 tar -xjf /tmp/kws-model.tar.bz2 -C backend/models
 rm -f /tmp/kws-model.tar.bz2
+
+# 2) 流式神经背景降噪模型 GTCRN（~523 KB，5 米远场 ASR 降噪）
+curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx" -o backend/models/gtcrn_simple.onnx
+
+# 3) 神经语音活动检测模型 Silero VAD（~628 KB，5 米远场精准断句）
+curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" -o backend/models/silero_vad.onnx
 ```
 
 ### 3. 构建前端并启动统一同源服务

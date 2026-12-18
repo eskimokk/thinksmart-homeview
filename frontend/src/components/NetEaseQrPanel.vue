@@ -1,0 +1,154 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
+import { LogOut } from "lucide-vue-next";
+import { apiGet, apiPost } from "../api/client";
+import { useAppStore } from "../stores/app";
+
+const props = withDefaults(
+  defineProps<{
+    autoFetch?: boolean;
+    returnLabel?: string;
+  }>(),
+  {
+    autoFetch: true,
+    returnLabel: "同步歌单并返回",
+  },
+);
+
+const emit = defineEmits<{
+  (e: "done"): void;
+  (e: "logged-out"): void;
+}>();
+
+const store = useAppStore();
+const qrImage = ref("");
+const qrStatus = ref("");
+const qrUnikey = ref("");
+let qrPollTimer: number | null = null;
+
+function stopQrPolling() {
+  if (qrPollTimer !== null) {
+    window.clearInterval(qrPollTimer);
+    qrPollTimer = null;
+  }
+}
+
+async function fetchQrCode() {
+  stopQrPolling();
+  qrStatus.value = "正在生成网易云登录二维码…";
+  qrImage.value = "";
+  try {
+    const res = await apiGet<{
+      available: boolean;
+      unikey?: string;
+      qr_image?: string;
+      error?: string;
+    }>("/api/music/qr/new");
+    if (!res.available || res.error) {
+      qrStatus.value = res.error || "后端未安装 pyncm";
+      return;
+    }
+    qrUnikey.value = res.unikey || "";
+    qrImage.value = res.qr_image || "";
+    qrStatus.value = "请打开手机网易云音乐 App 扫码登录";
+    qrPollTimer = window.setInterval(() => void checkQrStatus(), 2000);
+  } catch {
+    qrStatus.value = "当前后端未运行，启动 FastAPI 后端后即可获取真实网易云二维码";
+  }
+}
+
+async function checkQrStatus() {
+  if (!qrUnikey.value) return;
+  try {
+    const res = await apiGet<{ code?: number; message?: string; logged_in?: boolean }>(
+      `/api/music/qr/check?unikey=${encodeURIComponent(qrUnikey.value)}`,
+    );
+    qrStatus.value = res.message || `状态码：${res.code ?? "未知"}`;
+    if (res.code === 803 || res.logged_in) {
+      stopQrPolling();
+      await store.refreshMusic();
+      emit("done");
+    } else if (res.code === 800) {
+      stopQrPolling();
+    }
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+async function handleLogout() {
+  await apiPost("/api/music/logout");
+  qrImage.value = "";
+  qrUnikey.value = "";
+  await store.refreshMusic();
+  emit("logged-out");
+  await fetchQrCode();
+}
+
+onMounted(() => {
+  if (props.autoFetch && !store.music.logged_in) {
+    void fetchQrCode();
+  }
+});
+
+onUnmounted(() => {
+  stopQrPolling();
+});
+</script>
+
+<template>
+  <div class="flex flex-col items-center justify-center gap-4 text-center">
+    <div v-if="store.music.logged_in && store.music.user" class="glass-card max-w-md rounded-3xl p-8">
+      <img
+        v-if="store.music.user.avatar_url"
+        :src="store.music.user.avatar_url"
+        alt=""
+        class="mx-auto h-20 w-20 rounded-full object-cover shadow-lg"
+      />
+      <h3 class="mt-4 text-xl font-semibold text-[var(--text-primary)]">
+        {{ store.music.user.nickname }}
+      </h3>
+      <p class="mt-1 text-xs text-[var(--text-secondary)]">
+        已登录网易云音乐 · 会话已持久化（重启自动保持登录）
+      </p>
+      <div class="mt-6 flex justify-center gap-3">
+        <button
+          type="button"
+          @click="store.refreshMusic(); emit('done')"
+          class="h-10 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white"
+        >
+          {{ returnLabel }}
+        </button>
+        <button
+          type="button"
+          @click="handleLogout"
+          class="glass-card flex h-10 items-center gap-1.5 rounded-full px-5 text-xs text-[var(--text-secondary)]"
+        >
+          <LogOut :size="14" />
+          <span>退出登录</span>
+        </button>
+      </div>
+    </div>
+
+    <div v-else class="glass-card max-w-md rounded-3xl p-8">
+      <h3 class="text-lg font-semibold text-[var(--text-primary)]">网易云音乐扫码登录</h3>
+      <p class="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+        {{ qrStatus || "请使用手机网易云音乐 App 扫描下方二维码" }}
+      </p>
+
+      <div v-if="qrImage" class="mx-auto mt-5 flex h-52 w-52 items-center justify-center rounded-2xl bg-white p-3 shadow-lg">
+        <img :src="qrImage" alt="网易云登录二维码" class="h-full w-full" />
+      </div>
+
+      <div class="mt-5 flex justify-center gap-3">
+        <button
+          type="button"
+          @click="fetchQrCode"
+          class="h-11 rounded-full bg-[#fc3d49] px-6 text-sm font-semibold text-white active:scale-95"
+        >
+          {{ qrImage ? "刷新二维码" : "获取二维码" }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

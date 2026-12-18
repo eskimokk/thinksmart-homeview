@@ -2,10 +2,13 @@ import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import {
   apiGet,
+  apiPatch,
   apiPost,
   apiPut,
+  clonePlain,
   getWsUrl,
   type AppConfig,
+  type DeepPartial,
   type HaEntity,
   type MusicState,
   type NetEasePlaylist,
@@ -16,6 +19,8 @@ import {
   type WeatherState,
 } from "../api/client";
 import { DEMO_TRACKS, findDemoTrack, parseLrc, type DemoTrack, type LyricLine } from "../data/musicPreview";
+import { resolveTrackAmbientPalette } from "../utils/ambientPalette";
+import { BrowserAudioFallback } from "../utils/browserAudio";
 
 export type TabKey = "standby" | "music" | "settings";
 export type SettingsSectionKey =
@@ -44,6 +49,12 @@ const DEFAULT_CONFIG: AppConfig = {
     wake_word: "你好小刘",
     wake_word_pinyin: "n ǐ h ǎo x iǎo l iú",
     kws_threshold: 0.25,
+    kws_input_mode: "dual_channel",
+    beamforming_enabled: true,
+    mic_distance_m: 0.16,
+    enc_enabled: true,
+    barge_in_enabled: true,
+    vad_threshold: 0.45,
     dashscope_host: "",
     dashscope_api_key: "",
     dashscope_model: "fun-asr-realtime",
@@ -58,30 +69,6 @@ const DEFAULT_CONFIG: AppConfig = {
     kws_model_dir: "",
   },
 };
-
-const AMBIENT_PALETTES: Array<[string, string]> = [
-  ["224, 114, 96", "164, 94, 132"],
-  ["218, 148, 86", "156, 88, 94"],
-  ["196, 102, 136", "134, 96, 158"],
-  ["214, 122, 82", "132, 112, 92"],
-  ["184, 132, 96", "126, 98, 124"],
-];
-
-function hashPalette(seed: string): [string, string] {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
-  return AMBIENT_PALETTES[hash % AMBIENT_PALETTES.length];
-}
-
-function cloneConfig(cfg: AppConfig): AppConfig {
-  return JSON.parse(JSON.stringify(cfg)) as AppConfig;
-}
-
-function boostAmbientRgb(r: number, g: number, b: number): string {
-  const max = Math.max(r, g, b, 1);
-  const scale = max < 180 ? 180 / max : 1;
-  return `${Math.min(245, Math.round(r * scale))}, ${Math.min(235, Math.round(g * scale))}, ${Math.min(235, Math.round(b * scale))}`;
-}
 
 function loadInitialLikedTracks(): Track[] {
   try {
@@ -100,7 +87,7 @@ export const useAppStore = defineStore("app", () => {
   const activeTab = ref<TabKey>("standby");
   const settingsSection = ref<SettingsSectionKey>("appearance");
   const now = ref<Date>(new Date());
-  const config = ref<AppConfig>(cloneConfig(DEFAULT_CONFIG));
+  const config = ref<AppConfig>(clonePlain(DEFAULT_CONFIG));
   const systemInfo = ref<SystemInfo | null>(null);
   const weather = ref<WeatherState | null>(null);
   const haEnabled = ref<boolean>(false);
@@ -124,9 +111,6 @@ export const useAppStore = defineStore("app", () => {
   const userPlaylists = ref<NetEasePlaylist[]>([]);
   const recommendPlaylists = ref<NetEasePlaylist[]>([]);
   const playError = ref<string>("");
-
-  let fallbackAudio: HTMLAudioElement | null = null;
-  let lastFallbackUrl = "";
 
   const screenOn = ref<boolean>(true);
   const wsConnected = ref<boolean>(false);
@@ -153,21 +137,33 @@ export const useAppStore = defineStore("app", () => {
 
   const playMode = computed<PlayMode>(() => music.value.play_mode || "list");
 
+  const browserAudio = new BrowserAudioFallback({
+    getMpvAvailable: () => Boolean(music.value.mpv_available),
+    getPlayMode: () => playMode.value,
+    onProgress: (pos, dur) => {
+      music.value.position = pos;
+      if (dur !== undefined) music.value.duration = dur;
+    },
+    onAdvance: () => void nextTrack(true),
+    onError: (msg) => (playError.value = msg),
+  });
+
   const currentTrackCoverGradient = computed(() => {
     const t = music.value.track;
     if (!t) return "linear-gradient(135deg, #334155 0%, #0f172a 100%)";
     return findDemoTrack(t.id)?.coverGradient || "linear-gradient(135deg, #38bdf8 0%, #f43f5e 100%)";
   });
 
-  function applyThemeCssVars() {
-    const root = document.documentElement;
-    root.dataset.theme = resolvedTheme.value;
-    root.style.setProperty("--ambient-primary", ambientPrimary.value);
-    root.style.setProperty("--ambient-secondary", ambientSecondary.value);
-  }
-
-  // Only mutate :root CSS variables when theme or ambient palette actually changes (avoids 1Hz full-tree recalc)
-  watch([resolvedTheme, ambientPrimary, ambientSecondary], applyThemeCssVars, { immediate: true });
+  watch(
+    [resolvedTheme, ambientPrimary, ambientSecondary],
+    ([theme, primary, secondary]) => {
+      const root = document.documentElement;
+      root.dataset.theme = theme;
+      root.style.setProperty("--ambient-primary", primary);
+      root.style.setProperty("--ambient-secondary", secondary);
+    },
+    { immediate: true },
+  );
 
   function isLiked(trackId?: number): boolean {
     return Boolean(trackId && likedTracks.value.some((t) => t.id === trackId));
@@ -175,11 +171,9 @@ export const useAppStore = defineStore("app", () => {
 
   function toggleLike(track?: Track | null) {
     if (!track) return;
-    if (isLiked(track.id)) {
-      likedTracks.value = likedTracks.value.filter((t) => t.id !== track.id);
-    } else {
-      likedTracks.value = [track, ...likedTracks.value];
-    }
+    likedTracks.value = isLiked(track.id)
+      ? likedTracks.value.filter((t) => t.id !== track.id)
+      : [track, ...likedTracks.value];
     try {
       localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(likedTracks.value));
     } catch {
@@ -203,57 +197,16 @@ export const useAppStore = defineStore("app", () => {
       apiGet<{ lyric: string }>(`/api/music/lyric?id=${track.id}`),
       apiGet<{ songs: Track[] }>(`/api/music/similar?id=${track.id}`),
     ]);
-    currentLyrics.value =
-      lyricRes.status === "fulfilled" && lyricRes.value.lyric ? parseLrc(lyricRes.value.lyric) : [];
+    currentLyrics.value = lyricRes.status === "fulfilled" && lyricRes.value.lyric ? parseLrc(lyricRes.value.lyric) : [];
     const sim = simRes.status === "fulfilled" ? simRes.value.songs || [] : [];
     similarTracks.value = sim.length ? sim : DEMO_TRACKS.filter((t) => t.id !== track.id);
   }
 
   function updateAmbientFromTrack(track: Track | null) {
-    if (!track) {
-      ambientPrimary.value = "224, 114, 96";
-      ambientSecondary.value = "164, 94, 132";
-      return;
-    }
-    const demo = findDemoTrack(track.id);
-    if (demo) {
-      ambientPrimary.value = demo.accentPrimary;
-      ambientSecondary.value = demo.accentSecondary;
-      return;
-    }
-    const [p, s] = hashPalette(`${track.id}:${track.name}`);
-    ambientPrimary.value = p;
-    ambientSecondary.value = s;
-
-    if (!track.cover) return;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      try {
-        const canvas = document.createElement("canvas");
-        canvas.width = 16;
-        canvas.height = 16;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, 16, 16);
-        const data = ctx.getImageData(0, 0, 16, 16).data;
-        let r1 = 0, g1 = 0, b1 = 0, c1 = 0, r2 = 0, g2 = 0, b2 = 0, c2 = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          if (i < data.length / 2) {
-            r1 += data[i]; g1 += data[i + 1]; b1 += data[i + 2]; c1 += 1;
-          } else {
-            r2 += data[i]; g2 += data[i + 1]; b2 += data[i + 2]; c2 += 1;
-          }
-        }
-        if (c1 > 0 && c2 > 0) {
-          ambientPrimary.value = boostAmbientRgb(r1 / c1, g1 / c1, b1 / c1);
-          ambientSecondary.value = boostAmbientRgb(r2 / c2, g2 / c2, b2 / c2);
-        }
-      } catch {
-        // Cross-origin cover without CORS headers: keep deterministic hash palette
-      }
-    };
-    img.src = track.cover;
+    resolveTrackAmbientPalette(track, (primary, secondary) => {
+      ambientPrimary.value = primary;
+      ambientSecondary.value = secondary;
+    });
   }
 
   function resetAutoSleepTimer() {
@@ -282,12 +235,19 @@ export const useAppStore = defineStore("app", () => {
     await Promise.all([refreshWeather(), refreshHa()]);
   }
 
+  async function patchConfig(partial: DeepPartial<AppConfig>) {
+    config.value = await apiPatch<AppConfig>("/api/system/config", partial);
+    resetAutoSleepTimer();
+    const tasks: Array<Promise<unknown>> = [];
+    if (partial.weather) tasks.push(refreshWeather());
+    if (partial.home_assistant) tasks.push(refreshHa());
+    if (tasks.length) await Promise.all(tasks);
+  }
+
   async function setThemeMode(mode: "ambient" | "auto_day_night") {
-    const cloned = cloneConfig(config.value);
-    cloned.ui.theme_mode = mode;
-    config.value = cloned;
+    config.value.ui.theme_mode = mode;
     try {
-      await apiPut<AppConfig>("/api/system/config", cloned);
+      await patchConfig({ ui: { theme_mode: mode } });
     } catch {
       // local preview still updates even if backend is offline
     }
@@ -326,38 +286,6 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  function syncBrowserAudioFallback(state: MusicState) {
-    if (state.mpv_available || !state.stream_url) {
-      fallbackAudio?.pause();
-      return;
-    }
-    if (!fallbackAudio) {
-      fallbackAudio = new Audio();
-      fallbackAudio.addEventListener("timeupdate", () => {
-        if (fallbackAudio && !music.value.mpv_available) {
-          music.value.position = Number(fallbackAudio.currentTime.toFixed(1));
-          if (Number.isFinite(fallbackAudio.duration) && fallbackAudio.duration > 0) {
-            music.value.duration = Number(fallbackAudio.duration.toFixed(1));
-          }
-        }
-      });
-      fallbackAudio.addEventListener("ended", () => {
-        if (playMode.value === "single" && fallbackAudio) {
-          fallbackAudio.currentTime = 0;
-          void fallbackAudio.play().catch(() => {});
-        } else {
-          void nextTrack();
-        }
-      });
-    }
-    if (lastFallbackUrl !== state.stream_url) {
-      lastFallbackUrl = state.stream_url;
-      fallbackAudio.src = state.stream_url;
-    }
-    if (state.is_playing) void fallbackAudio.play().catch(() => {});
-    else fallbackAudio.pause();
-  }
-
   async function refreshNetEaseLibrary() {
     try {
       const rec = await apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/recommend");
@@ -393,7 +321,7 @@ export const useAppStore = defineStore("app", () => {
           track: res.track ?? music.value.track,
           queue: res.queue.length ? res.queue : music.value.queue,
         };
-        syncBrowserAudioFallback(res);
+        browserAudio.sync(res);
         if (res.track && res.track.id !== prevTrackId) {
           updateAmbientFromTrack(res.track);
           await loadLyricsAndSimilar(res.track);
@@ -407,18 +335,32 @@ export const useAppStore = defineStore("app", () => {
 
   async function playTrack(track: Track | DemoTrack, openVinyl = false) {
     playError.value = "";
+    if (!music.value.mpv_available) browserAudio.ensure();
+
+    let targetTrack: Track = track;
     const demo = findDemoTrack(track.id);
-    if (!demo && !isDemoMusic.value) {
+    if (demo && music.value.netease_available) {
       try {
-        const res = await apiPost<MusicState & { ok?: boolean; error?: string }>("/api/music/play", track);
+        const q = `${track.name} ${track.artists}`.trim();
+        const searchRes = await apiGet<{ songs: Track[] }>(`/api/music/search?q=${encodeURIComponent(q)}`);
+        if (searchRes.songs?.length) targetTrack = searchRes.songs[0];
+      } catch {
+        // fallback to demo preview below
+      }
+    }
+
+    if (!findDemoTrack(targetTrack.id)) {
+      try {
+        const res = await apiPost<MusicState & { ok?: boolean; error?: string }>("/api/music/play", targetTrack);
         if (res.ok === false) {
           playError.value = res.error || "无法播放该歌曲";
           return;
         }
+        isDemoMusic.value = false;
         music.value = { ...music.value, ...res };
-        syncBrowserAudioFallback(music.value);
-        updateAmbientFromTrack(track);
-        await loadLyricsAndSimilar(track);
+        browserAudio.sync(music.value);
+        updateAmbientFromTrack(targetTrack);
+        await loadLyricsAndSimilar(targetTrack);
         if (openVinyl) vinylPlayerOpen.value = true;
         return;
       } catch (err) {
@@ -449,11 +391,16 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function togglePlayPause() {
+    if (!music.value.mpv_available) browserAudio.ensure();
+    if (music.value.track && findDemoTrack(music.value.track.id) && music.value.netease_available && !music.value.is_playing) {
+      await playTrack(music.value.track, false);
+      return;
+    }
     if (!isDemoMusic.value) {
       try {
         const res = await apiPost<MusicState>("/api/music/toggle");
         music.value = { ...music.value, ...res };
-        syncBrowserAudioFallback(music.value);
+        browserAudio.sync(music.value);
         return;
       } catch {
         // fallback to local toggle
@@ -480,7 +427,7 @@ export const useAppStore = defineStore("app", () => {
       try {
         const res = await apiPost<MusicState>(direction === 1 ? "/api/music/next" : "/api/music/prev");
         music.value = { ...music.value, ...res };
-        syncBrowserAudioFallback(music.value);
+        browserAudio.sync(music.value);
         if (music.value.track) {
           updateAmbientFromTrack(music.value.track);
           await loadLyricsAndSimilar(music.value.track);
@@ -511,7 +458,7 @@ export const useAppStore = defineStore("app", () => {
     const target = Math.max(0, Math.min(music.value.duration || 1, seconds));
     music.value.position = target;
     if (!isDemoMusic.value) {
-      if (fallbackAudio && !music.value.mpv_available) fallbackAudio.currentTime = target;
+      browserAudio.seek(target);
       void apiPost("/api/music/seek", { seconds: target }).catch(() => {});
     }
   }
@@ -542,38 +489,61 @@ export const useAppStore = defineStore("app", () => {
     await refreshHa();
   }
 
-  function openVoiceOverlay() {
+  function clearVoiceHideTimer() {
     if (voiceHideTimer !== null) {
       window.clearTimeout(voiceHideTimer);
       voiceHideTimer = null;
     }
-    voice.value = { visible: true, state: "listening", text: "", reply: "", actions: [] };
+  }
+
+  function setVoiceState(next: Partial<VoiceState> & { state: VoiceState["state"] }) {
+    clearVoiceHideTimer();
+    if (next.state === "idle") {
+      voice.value = { visible: false, state: "idle", text: "", reply: "", actions: [] };
+      return;
+    }
+    voice.value = {
+      visible: next.visible ?? true,
+      state: next.state,
+      text: next.text ?? "",
+      reply: next.reply ?? "",
+      actions: next.actions ?? [],
+    };
+    if (next.state === "done") {
+      voiceHideTimer = window.setTimeout(() => (voice.value.visible = false), 7000);
+    }
+  }
+
+  function openVoiceOverlay() {
+    setVoiceState({ state: "listening", text: "", reply: "", actions: [] });
   }
 
   function closeVoiceOverlay() {
-    voice.value.visible = false;
-    voice.value.state = "idle";
+    setVoiceState({ state: "idle" });
   }
 
   async function sendVoiceText(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
-    voice.value = { visible: true, state: "thinking", text: trimmed, reply: "", actions: [] };
+    setVoiceState({ state: "thinking", text: trimmed });
     try {
       const res = await apiPost<{
+        silent_dismiss?: boolean;
         reply: string;
         actions: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
       }>("/api/voice/command", { text: trimmed });
-      voice.value = { visible: true, state: "done", text: trimmed, reply: res.reply, actions: res.actions || [] };
+      if (res.silent_dismiss) {
+        closeVoiceOverlay();
+        return;
+      }
+      setVoiceState({ state: "done", text: trimmed, reply: res.reply, actions: res.actions || [] });
       await refreshSystemInfo();
     } catch (err) {
-      voice.value = {
-        visible: true,
+      setVoiceState({
         state: "done",
         text: trimmed,
         reply: err instanceof Error ? err.message : "请求失败",
-        actions: [],
-      };
+      });
     }
   }
 
@@ -598,29 +568,14 @@ export const useAppStore = defineStore("app", () => {
             const prevId = music.value.track?.id;
             isDemoMusic.value = false;
             music.value = { ...music.value, ...(msg.payload as unknown as MusicState) };
-            syncBrowserAudioFallback(music.value);
+            browserAudio.sync(music.value);
             if (music.value.track?.id !== prevId) {
               updateAmbientFromTrack(music.value.track);
               void loadLyricsAndSimilar(music.value.track);
             }
           } else if (msg.type === "voice") {
             const p = msg.payload as Partial<VoiceState>;
-            if (p.state === "idle") {
-              if (voiceHideTimer !== null) window.clearTimeout(voiceHideTimer);
-              voice.value = { visible: false, state: "idle", text: "", reply: "", actions: [] };
-              return;
-            }
-            voice.value = {
-              visible: true,
-              state: p.state || "done",
-              text: p.text || "",
-              reply: p.reply || "",
-              actions: p.actions || [],
-            };
-            if (p.state === "done") {
-              if (voiceHideTimer !== null) window.clearTimeout(voiceHideTimer);
-              voiceHideTimer = window.setTimeout(() => (voice.value.visible = false), 7000);
-            }
+            setVoiceState({ ...p, state: p.state || "done" });
           } else if (msg.type === "config") {
             config.value = msg.payload as unknown as AppConfig;
             resetAutoSleepTimer();
@@ -637,6 +592,20 @@ export const useAppStore = defineStore("app", () => {
     } catch {
       reconnectTimer = window.setTimeout(connectWebSocket, 3000);
     }
+  }
+
+  function reconnectWebSocket() {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+    wsConnected.value = false;
+    connectWebSocket();
   }
 
   function startLifecycle() {
@@ -664,7 +633,7 @@ export const useAppStore = defineStore("app", () => {
     if (weatherTimer !== null) window.clearInterval(weatherTimer);
     if (sleepTimer !== null) window.clearTimeout(sleepTimer);
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-    if (voiceHideTimer !== null) window.clearTimeout(voiceHideTimer);
+    clearVoiceHideTimer();
     window.removeEventListener("pointerdown", resetAutoSleepTimer);
     ws?.close();
   }
@@ -699,8 +668,10 @@ export const useAppStore = defineStore("app", () => {
     toggleLike,
     startLifecycle,
     stopLifecycle,
+    reconnectWebSocket,
     refreshConfig,
     saveConfig,
+    patchConfig,
     setThemeMode,
     toggleThemeMode,
     refreshSystemInfo,
@@ -717,6 +688,7 @@ export const useAppStore = defineStore("app", () => {
     sleepScreen,
     wakeScreen,
     toggleHaEntity,
+    setVoiceState,
     openVoiceOverlay,
     closeVoiceOverlay,
     sendVoiceText,
