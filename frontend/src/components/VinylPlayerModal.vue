@@ -92,7 +92,7 @@ const currentTags = computed(() => {
         <div class="flex items-center gap-2 text-xs text-white/60">
           <Sparkles :size="14" class="text-white/70" />
           <span>沉浸黑胶 · 封面氛围光</span>
-          <span v-if="store.isDemoMusic" class="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-white/75">
+          <span v-if="store.isDemoMusic" class="rounded-full bg-white/10 px-2.5 py-0.5 text-[16px] text-white/75">
             预览演示
           </span>
         </div>
@@ -173,7 +173,7 @@ const currentTags = computed(() => {
             <span
               v-for="tag in currentTags"
               :key="tag"
-              class="rounded border border-white/30 px-1.5 py-0.5 text-[10px] font-medium tracking-wider text-white/80"
+              class="rounded border border-white/30 px-1.5 py-0.5 text-[14px] font-medium tracking-wider text-white/80"
             >
               {{ tag }}
             </span>
@@ -218,7 +218,7 @@ const currentTags = computed(() => {
                 class="cursor-pointer transition-all duration-300"
                 :class="
                   idx === activeLyricIndex
-                    ? 'text-[26px] font-semibold leading-snug text-white'
+                    ? 'text-[34px] font-semibold leading-snug text-white'
                     : 'text-lg font-normal text-white/45 hover:text-white/70'
                 "
               >

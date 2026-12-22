@@ -1,0 +1,19 @@
+# Place in /etc/systemd/system/tmp.mount
+# Mounts /tmp on size-capped tmpfs (192M) to protect the 8 GB eMMC from wear caused by
+# /tmp/kiosk.log, mpv IPC sockets, and WebKit/PipeWire/Python temp files, while capping
+# RAM usage on 2 GB hardware. Use `TMPDIR=/var/tmp` when unpacking huge packages.
+[Unit]
+Description=Temporary Directory /tmp (192M tmpfs for ThinkSmart eMMC protection)
+ConditionPathIsSymbolicLink=!/tmp
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/tmp
+Type=tmpfs
+Options=mode=1777,strictatime,nosuid,nodev,size=192M
+
+[Install]
+WantedBy=local-fs.target

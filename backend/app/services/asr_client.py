@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 from app.config import config_store, resolve_dashscope_host
 
 logger = logging.getLogger("thinksmart.asr")
+FINAL_RESULT_TIMEOUT = 8.0
 
 
 def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) -> bytes:
@@ -24,7 +25,27 @@ def pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 16000, channels: int = 1) 
 
 def wav_to_pcm16(wav_bytes: bytes) -> bytes:
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) != (16000, 1, 2):
+            raise ValueError("ASR 需要 16 kHz、单声道、16 位 PCM WAV 音频")
         return wf.readframes(wf.getnframes())
+
+
+async def _run_stream(sender: Awaitable[None], receiver: Awaitable[None]) -> None:
+    """Bound the wait for the final ASR event and always cancel sibling tasks."""
+    send_task = asyncio.ensure_future(sender)
+    receive_task = asyncio.ensure_future(receiver)
+    try:
+        # The receiver may fail before capture completes. Propagate that error immediately.
+        done, _ = await asyncio.wait({send_task, receive_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+        if send_task in done:
+            await asyncio.wait_for(receive_task, timeout=FINAL_RESULT_TIMEOUT)
+    finally:
+        for task in (send_task, receive_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(send_task, receive_task, return_exceptions=True)
 
 
 class AsrClient:
@@ -59,9 +80,10 @@ class AsrClient:
 
         host = resolve_dashscope_host(vc)
         model = vc.dashscope_model.strip() or "fun-asr-realtime"
-        if "qwen" in model.lower():
-            return await self._stream_qwen_realtime(host, api_key, model, pcm_queue, on_partial)
-        return await self._stream_fun_asr(host, api_key, model, pcm_queue, on_partial)
+        async with asyncio.timeout(35.0):
+            if "qwen" in model.lower():
+                return await self._stream_qwen_realtime(host, api_key, model, pcm_queue, on_partial)
+            return await self._stream_fun_asr(host, api_key, model, pcm_queue, on_partial)
 
     async def _stream_fun_asr(
         self,
@@ -142,7 +164,7 @@ class AsrClient:
                         err = (data.get("header") or {}).get("error_message") or "unknown"
                         raise RuntimeError(f"Fun-ASR 识别异常：{err}")
 
-            await asyncio.gather(_sender(), _receiver())
+            await _run_stream(_sender(), _receiver())
 
         return ("".join(final_sentences) + latest_partial).strip()
 
@@ -222,7 +244,7 @@ class AsrClient:
                         err = (ev.get("error") or {}).get("message") or str(ev)
                         raise RuntimeError(f"Qwen3-ASR 识别异常：{err}")
 
-            await asyncio.gather(_sender(), _receiver())
+            await _run_stream(_sender(), _receiver())
 
         return (final_transcript or partial_buf).strip()
 

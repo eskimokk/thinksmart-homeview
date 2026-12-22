@@ -1,8 +1,8 @@
-"""Far-field dual-microphone acoustic front-end for ThinkSmart View (Linux 2ch PipeWire AEC).
+"""Far-field dual-microphone acoustic front-end for ThinkSmart View (Linux 2ch PipeWire S16LE).
 
 Pipeline (per DESIGN.md §3.4):
-  1. PipeWire 2ch WebRTC AEC preserves FL/FR inter-mic TDOA while removing speaker echo
-     (with PipeWire per-channel NS disabled so KWS and dual-mic phase stay uncorrupted).
+  1. PipeWire ALSA bridge captures 2ch (FL/FR) preserving inter-mic TDOA from the built-in DMICs
+     (WirePlumber locks S16LE / 48 kHz / 2ch; legacy PipeWire echo-cancel is disabled on q6asm-dai).
   2. Idle/KWS path: 1.0s 2ch ring buffer + light far-field AGC -> KWS (dual_channel / mono / broadside)
      WITHOUT adaptive beamforming or neural ENC (avoids cold-start mis-steering & idle CPU burn).
   3. On wake-word hit: Wake-Word DOA Lock runs GCC-PHAT on the 1.0s 2ch ring buffer snapshot to lock
@@ -137,7 +137,7 @@ class DualMicBeamformer:
     def __init__(
         self,
         sample_rate: int = SAMPLE_RATE,
-        mic_distance_m: float = 0.16,
+        mic_distance_m: float = 0.07,
         coherence_min_gain: float = 0.25,
         coherence_beta: float = 0.6,
         fft_size: int = 256,
@@ -274,7 +274,8 @@ class DualMicBeamformer:
         self._chunk_counter += 1
         if enable_tracking and arr.shape[0] >= 512 and (self._chunk_counter % self.tracking_stride == 0):
             d_est, conf = self.estimate_tdoa_gcc_phat(arr, interp=2)
-            if conf >= 4.0 and abs(d_est - self.locked_delay_samples) <= 2.5:
+            max_track_delta = min(2.5, max(1.0, 0.35 * self.max_tau_samples))
+            if conf >= 4.0 and abs(d_est - self.locked_delay_samples) <= max_track_delta:
                 self.locked_delay_samples = 0.88 * self.locked_delay_samples + 0.12 * d_est
                 sin_theta = max(-1.0, min(1.0, self.locked_delay_samples / max(self.max_tau_samples, 1e-6)))
                 self.locked_doa_deg = round(math.degrees(math.asin(sin_theta)), 1)
@@ -457,7 +458,7 @@ class AudioFrontend:
 
     def __init__(
         self,
-        mic_distance_m: float = 0.16,
+        mic_distance_m: float = 0.07,
         vad_threshold: float = 0.45,
         gtcrn_model: Path = DEFAULT_GTCRN_MODEL,
         vad_model: Path = DEFAULT_SILERO_VAD_MODEL,
@@ -467,7 +468,8 @@ class AudioFrontend:
         self.beamformer = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=mic_distance_m)
         self.kws_agc_l = SoftFarFieldAGC(target_rms=0.07, max_gain=4.0, noise_floor=0.0008)
         self.kws_agc_r = SoftFarFieldAGC(target_rms=0.07, max_gain=4.0, noise_floor=0.0008)
-        self.asr_agc = SoftFarFieldAGC(target_rms=0.08, max_gain=8.0, noise_floor=0.0006)
+        # A short command can finish before the default slow gain increase catches up.
+        self.asr_agc = SoftFarFieldAGC(target_rms=0.08, max_gain=16.0, noise_floor=0.0006, release=0.65)
         self.denoiser = StreamingGTCRNDenoiser(model_path=gtcrn_model)
         self.vad = FarFieldVAD(model_path=vad_model, threshold=vad_threshold)
 
@@ -478,7 +480,7 @@ class AudioFrontend:
         # Load ONNX VAD outside self._lock so main-thread KWS & /api/voice/status never stall on disk/init
         reloaded_vad = self.vad.prepare_reload(vad_threshold)
         with self._lock:
-            if abs(mic_distance_m - self.beamformer.mic_distance_m) > 0.005:
+            if abs(mic_distance_m - self.beamformer.mic_distance_m) > 1e-4:
                 self.beamformer.set_mic_distance(mic_distance_m)
             if reloaded_vad is not None:
                 self.vad.commit_reload(*reloaded_vad)
@@ -500,6 +502,12 @@ class AudioFrontend:
             if mode == "broadside":
                 return [self.kws_agc_l.process(0.5 * (arr[:, 0] + arr[:, 1]))]
             return [self.kws_agc_l.process(arr[:, 0]), self.kws_agc_r.process(arr[:, 1])]
+
+    def reset_kws_context(self) -> None:
+        with self._lock:
+            self.ring_buffer.reset()
+            self.kws_agc_l.reset()
+            self.kws_agc_r.reset()
 
     def start_asr_session(self, beamforming_enabled: bool = True, lock_from_wake: bool = True) -> dict[str, float]:
         """Reset ASR processors and lock speaker DOA only when triggered by wake word (not manual click on ambient noise)."""

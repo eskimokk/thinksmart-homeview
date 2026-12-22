@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { Bluetooth, RefreshCw, Speaker, Volume2 } from "lucide-vue-next";
-import { apiGet, apiPost, type AudioSink, type BluetoothDevice } from "../../api/client";
+import { apiGet, apiPost, requireOperationSuccess, type OperationResult, type AudioSink, type BluetoothDevice } from "../../api/client";
 import { useAppStore } from "../../stores/app";
 
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
@@ -14,7 +14,15 @@ const btBusyMac = ref("");
 const audioSinks = ref<AudioSink[]>([]);
 
 async function applyVolume() {
-  await apiPost("/api/system/volume", { percent: volume.value });
+  try {
+    const res = await apiPost<OperationResult & { volume: number }>("/api/system/volume", { percent: volume.value });
+    volume.value = res.volume;
+    requireOperationSuccess(res, "音量调整失败");
+  } catch (err) {
+    await store.refreshSystemInfo();
+    volume.value = store.systemInfo?.volume ?? volume.value;
+    emit("notify", err instanceof Error ? err.message : "音量调整失败");
+  }
 }
 
 async function refreshBluetoothAndAudio() {
@@ -49,37 +57,44 @@ async function toggleBluetoothDevice(dev: BluetoothDevice) {
   btBusyMac.value = dev.mac;
   try {
     if (dev.connected) {
-      await apiPost("/api/system/bluetooth/disconnect", { mac: dev.mac });
-      emit("notify", `已断开 ${dev.name}，音频回落至本机扬声器`);
+      const res = await apiPost<OperationResult>("/api/system/bluetooth/disconnect", { mac: dev.mac });
+      requireOperationSuccess(res, "蓝牙断开失败");
+      emit("notify", `已断开 ${dev.name}`);
     } else {
-      const res = await apiPost<{ ok?: boolean; stderr?: string }>("/api/system/bluetooth/connect", { mac: dev.mac });
-      emit("notify", res.ok !== false ? `已连接 ${dev.name} 并切换音频输出` : `连接失败：${res.stderr || "请重试"}`);
+      const res = await apiPost<OperationResult>("/api/system/bluetooth/connect", { mac: dev.mac });
+      requireOperationSuccess(res, "蓝牙连接失败");
+      emit("notify", `已连接 ${dev.name} 并切换音频输出`);
     }
-    await refreshBluetoothAndAudio();
-  } catch {
-    emit("notify", "蓝牙操作失败");
+  } catch (err) {
+    emit("notify", err instanceof Error ? err.message : "蓝牙操作失败");
   } finally {
+    await refreshBluetoothAndAudio();
     btBusyMac.value = "";
   }
 }
 
 async function selectAudioSink(sink: AudioSink) {
   try {
-    await apiPost("/api/system/audio/output", {
+    const res = await apiPost<OperationResult>("/api/system/audio/output", {
       sink_id: sink.id,
       sink_name: sink.name,
       mpv_device: sink.mpv_device,
     });
+    requireOperationSuccess(res, "音频输出切换失败");
     emit("notify", `音频输出已切换至：${sink.description}`);
+  } catch (err) {
+    emit("notify", err instanceof Error ? err.message : "音频输出切换失败");
+  } finally {
     await refreshBluetoothAndAudio();
-  } catch {
-    emit("notify", "音频输出切换失败");
   }
 }
 
 onMounted(() => {
   if (store.systemInfo?.volume != null) volume.value = store.systemInfo.volume;
   void refreshBluetoothAndAudio();
+});
+watch(() => store.systemInfo?.volume, (value) => {
+  if (value != null) volume.value = value;
 });
 </script>
 
@@ -108,7 +123,7 @@ onMounted(() => {
           <Speaker :size="16" class="text-[var(--accent)]" /> 音频输出设备（本机扬声器 / 蓝牙音箱）
         </h3>
         <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          本机扬声器自动走 WebRTC AEC 回声消除；蓝牙音箱直连 A2DP 避免无线延迟干扰。
+          本机扬声器使用 PipeWire S16LE 音频输出；蓝牙音箱使用 A2DP。
         </p>
       </div>
 
@@ -123,8 +138,8 @@ onMounted(() => {
         >
           <div class="min-w-0 pr-2">
             <p class="truncate font-medium text-[var(--text-primary)]">{{ sink.description }}</p>
-            <p class="truncate text-[11px] text-[var(--text-muted)]">
-              {{ sink.is_bluetooth ? "蓝牙 A2DP 直连" : "本机 AEC 闭环" }}
+            <p class="truncate text-[16px] text-[var(--text-muted)]">
+              {{ sink.is_bluetooth ? "蓝牙 A2DP 直连" : "本机扬声器" }}
             </p>
           </div>
           <span v-if="sink.is_default" class="shrink-0 text-xs font-semibold text-[var(--accent)]">当前</span>
@@ -162,7 +177,7 @@ onMounted(() => {
         >
           <div class="min-w-0">
             <p class="truncate font-medium text-[var(--text-primary)]">{{ dev.name }}</p>
-            <p class="truncate font-mono text-[11px] text-[var(--text-muted)]">
+            <p class="truncate font-mono text-[16px] text-[var(--text-muted)]">
               {{ dev.mac }} · {{ dev.connected ? "已连接" : dev.paired ? "已配对" : "未配对" }}
             </p>
           </div>

@@ -1,7 +1,36 @@
+import re
 from typing import Any
 
 from app.config import config_store
 from app.http_client import get_http_client
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+CITY_ZH_ALIASES = {
+    "shanghai": "上海",
+    "beijing": "北京",
+    "shenzhen": "深圳",
+    "guangzhou": "广州",
+    "hangzhou": "杭州",
+    "chengdu": "成都",
+    "taipei": "台北",
+    "nanjing": "南京",
+    "suzhou": "苏州",
+    "wuhan": "武汉",
+    "chongqing": "重庆",
+    "tianjin": "天津",
+    "xi'an": "西安",
+    "xian": "西安",
+    "hong kong": "香港",
+}
+
+
+def normalize_zh_city_name(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        return cleaned
+    return CITY_ZH_ALIASES.get(cleaned.lower(), cleaned)
+
 
 WMO_LABELS = {
     0: "晴朗",
@@ -27,9 +56,10 @@ WMO_LABELS = {
 
 async def geocode_city(city: str) -> tuple[str, float, float] | None:
     """Resolve any city name to (display_name, lat, lon) using Open-Meteo's free geocoding API."""
+    query = city.strip()
     resp = await get_http_client().get(
         "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": city, "count": 1, "language": "zh", "format": "json"},
+        params={"name": query, "count": 1, "language": "zh", "format": "json"},
         timeout=8.0,
     )
     resp.raise_for_status()
@@ -37,19 +67,27 @@ async def geocode_city(city: str) -> tuple[str, float, float] | None:
     if not results:
         return None
     top = results[0]
-    return str(top.get("name") or city), float(top["latitude"]), float(top["longitude"])
+    api_name = str(top.get("name") or query).strip()
+    # Preserve Chinese city names even when Open-Meteo GeoNames returns Latin/pinyin (e.g. "Shenzhen")
+    if _CJK_RE.search(query) and not _CJK_RE.search(api_name):
+        display_name = query
+    else:
+        display_name = normalize_zh_city_name(api_name)
+    return display_name, float(top["latitude"]), float(top["longitude"])
 
 
 async def fetch_weather(city: str | None = None) -> dict[str, Any]:
     """Fetch current weather + today/tomorrow forecast from Open-Meteo (free, no API key)."""
     wc = config_store.config.weather
-    display_city, lat, lon = wc.city, wc.latitude, wc.longitude
+    display_city, lat, lon = normalize_zh_city_name(wc.city), wc.latitude, wc.longitude
 
-    if city and city.strip() and city.strip().lower() != wc.city.strip().lower():
-        geo = await geocode_city(city.strip())
-        if not geo:
-            return {"city": city, "error": f"未找到城市「{city}」的位置信息"}
-        display_city, lat, lon = geo
+    if city and city.strip():
+        req_norm = normalize_zh_city_name(city)
+        if req_norm.lower() != display_city.lower() and city.strip().lower() != wc.city.strip().lower():
+            geo = await geocode_city(city.strip())
+            if not geo:
+                return {"city": req_norm, "error": f"未找到城市「{req_norm}」的位置信息"}
+            display_city, lat, lon = geo
 
     try:
         resp = await get_http_client().get(

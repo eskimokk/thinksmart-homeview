@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -10,6 +11,7 @@ from app.routers import ha, music, system, voice, weather
 from app.services.asr_client import asr_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
+from app.services.netease import netease_service
 from app.services.tts_service import tts_service
 from app.services.voice_agent import voice_agent
 from app.services.voice_listener import voice_listener
@@ -22,14 +24,19 @@ FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "di
 async def lifespan(_app: FastAPI):
     await hardware_service.start_proximity_watcher()
     await voice_listener.start_kws_daemon()
-    yield
-    await voice_listener.stop_kws_daemon()
-    await hardware_service.stop_proximity_watcher()
-    await mpv_player.shutdown()
-    await voice_agent.shutdown()
-    await asr_client.shutdown()
-    await tts_service.shutdown()
-    await close_http_client()
+    profile_task = asyncio.create_task(netease_service.refresh_restored_profile())
+    try:
+        yield
+    finally:
+        profile_task.cancel()
+        await asyncio.gather(profile_task, return_exceptions=True)
+        await voice_listener.stop_kws_daemon()
+        await hardware_service.stop_proximity_watcher()
+        await mpv_player.shutdown()
+        await voice_agent.shutdown()
+        await asr_client.shutdown()
+        await tts_service.shutdown()
+        await close_http_client()
 
 
 app = FastAPI(title="ThinkSmart Desktop Backend", version="0.2.0", lifespan=lifespan)
@@ -63,7 +70,7 @@ async def websocket_endpoint(ws: WebSocket):
         await ws_hub.disconnect(ws)
 
 
-# Serve built Vue 3 SPA from frontend/dist when present (same-origin for cog kiosk & LAN phone access).
+# Serve built Vue 3 SPA from frontend/dist when present (same-origin for WebKitGTK kiosk & LAN phone access).
 if (FRONTEND_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
 
@@ -81,4 +88,10 @@ async def serve_spa(full_path: str):
     candidate = (FRONTEND_DIST / full_path).resolve()
     if full_path and candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
         return FileResponse(candidate)
-    return FileResponse(index_file)
+    return FileResponse(
+        index_file,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )

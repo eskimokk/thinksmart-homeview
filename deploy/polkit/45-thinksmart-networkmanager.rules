@@ -1,0 +1,13 @@
+// Allow users in the netdev group (e.g. ubuntu running thinksmart-backend.service
+// under systemd --user) to scan Wi-Fi and connect/modify NetworkManager profiles
+// directly from the touchscreen Kiosk UI without an active tty/seat session or sudo.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.NetworkManager.wifi.scan" ||
+         action.id == "org.freedesktop.NetworkManager.network-control" ||
+         action.id == "org.freedesktop.NetworkManager.settings.modify.own" ||
+         action.id == "org.freedesktop.NetworkManager.settings.modify.system" ||
+         action.id == "org.freedesktop.NetworkManager.enable-disable-wifi") &&
+        subject.isInGroup("netdev")) {
+        return polkit.Result.YES;
+    }
+});

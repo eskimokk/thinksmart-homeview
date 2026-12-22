@@ -1,10 +1,15 @@
+import asyncio
 import logging
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 logger = logging.getLogger("thinksmart.netease")
 SESSION_FILE = Path(__file__).resolve().parent.parent.parent / ".netease_session"
 T = TypeVar("T")
+SESSION_LOCK = threading.RLock()
 
 try:
     import pyncm  # type: ignore
@@ -42,6 +47,10 @@ if HAS_PYNCM:
         return "/weapi/v3/discovery/recommend/songs", {}
 
     @WeapiCryptoRequest
+    def _personal_fm():
+        return "/weapi/v1/radio/get", {}
+
+    @WeapiCryptoRequest
     def _similar_songs(song_id: int):
         return "/weapi/v1/discovery/simiSong", {"songid": str(song_id)}
 
@@ -59,6 +68,15 @@ def _configure_session() -> None:
     if not HAS_PYNCM:
         return
     sess = pyncm.GetCurrentSession()
+    if not getattr(sess, "_thinksmart_timeout", False):
+        request = sess.request
+
+        def bounded_request(method, url, *args, **kwargs):
+            kwargs.setdefault("timeout", (4, 8))
+            return request(method, url, *args, **kwargs)
+
+        sess.request = bounded_request
+        sess._thinksmart_timeout = True
     sess.cookies.set("os", "pc", domain=".music.163.com")
     sess.cookies.set("appver", "8.10.90", domain=".music.163.com")
     sess.headers["User-Agent"] = (
@@ -85,7 +103,8 @@ def _safe_call(label: str, default: T, fn: Callable[[], T]) -> T:
     if not HAS_PYNCM:
         return default
     try:
-        return fn()
+        with SESSION_LOCK:
+            return fn()
     except Exception as exc:
         logger.warning("NetEase %s failed: %s", label, exc)
         return default
@@ -96,6 +115,8 @@ class NetEaseService:
 
     def __init__(self) -> None:
         self._user: dict[str, Any] | None = None
+        self._qr_session: tuple[str, Any] | None = None
+        self._restored = False
         if HAS_PYNCM:
             _configure_session()
             self._restore_session()
@@ -110,22 +131,41 @@ class NetEaseService:
             raw = SESSION_FILE.read_text(encoding="utf-8").strip()
             if not raw:
                 return
-            pyncm.SetCurrentSession(pyncm.LoadSessionFromString(raw))
+            pyncm.LoadSessionFromString(raw)
             _configure_session()
-            self._refresh_user_profile()
-            if self._user:
-                logger.info("Restored NetEase session for user: %s", self._user.get("nickname"))
+            self._restored = True
         except Exception as exc:
             logger.warning("Failed to restore NetEase session: %s", exc)
+            pyncm.SetCurrentSession(pyncm.Session())
+            _configure_session()
 
-    def _save_session(self) -> None:
+    async def refresh_restored_profile(self) -> None:
+        if self._restored:
+            from app.ws_hub import ws_hub
+            await asyncio.to_thread(self._refresh_user_profile)
+            await ws_hub.broadcast("music", self.get_account_state())
+
+    def _save_session(self) -> bool:
         if not HAS_PYNCM:
-            return
+            return False
+        temp_path = None
         try:
-            SESSION_FILE.write_text(pyncm.DumpCurrentSessionAsString(), encoding="utf-8")
-            SESSION_FILE.chmod(0o600)
+            with SESSION_LOCK:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=SESSION_FILE.parent, delete=False
+                ) as f:
+                    temp_path = Path(f.name)
+                    f.write(pyncm.DumpCurrentSessionAsString())
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_path, SESSION_FILE)
+            return True
         except Exception as exc:
             logger.warning("Failed to persist NetEase session: %s", exc)
+            return False
+        finally:
+            if temp_path:
+                temp_path.unlink(missing_ok=True)
 
     def _refresh_user_profile(self) -> dict[str, Any] | None:
         def _query() -> dict[str, Any] | None:
@@ -148,20 +188,32 @@ class NetEaseService:
         return {"available": HAS_PYNCM, "logged_in": self._user is not None, "user": self._user}
 
     def logout(self) -> dict[str, Any]:
-        self._user = None
-        if SESSION_FILE.exists():
-            SESSION_FILE.unlink(missing_ok=True)
-        if HAS_PYNCM:
-            pyncm.SetCurrentSession(pyncm.Session())
-            _configure_session()
+        with SESSION_LOCK:
+            try:
+                SESSION_FILE.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Unable to remove NetEase session: %s", exc)
+                return {"ok": False, "error": "无法删除已保存的登录状态，请重试"}
+            self._user = None
+            self._qr_session = None
+            if HAS_PYNCM:
+                pyncm.SetCurrentSession(pyncm.Session())
+                _configure_session()
         return {"ok": True, "logged_in": False}
 
     def create_qr_login(self) -> dict[str, Any]:
         if not HAS_PYNCM:
             return {"available": False, "error": "Install optional dependency: pip install -e '.[music]'"}
-        pyncm.SetCurrentSession(pyncm.Session())
-        _configure_session()
-        res = _qr_unikey()
+        with SESSION_LOCK:
+            previous = pyncm.GetCurrentSession()
+            qr_session = pyncm.Session()
+            try:
+                pyncm.SetCurrentSession(qr_session)
+                _configure_session()
+                res = _qr_unikey()
+            finally:
+                pyncm.SetCurrentSession(previous)
+            self._qr_session = (str(res.get("unikey", "")), qr_session)
         key = str(res.get("unikey", ""))
         if not key:
             return {"available": True, "error": f"获取二维码 key 失败: {res}"}
@@ -172,7 +224,30 @@ class NetEaseService:
     def check_qr_login(self, unikey: str) -> dict[str, Any]:
         if not HAS_PYNCM:
             return {"available": False}
-        res = _qr_check(unikey)
+        with SESSION_LOCK:
+            if not self._qr_session or self._qr_session[0] != unikey:
+                return {"code": 800, "message": "二维码已过期，请重新获取", "logged_in": False}
+            previous = pyncm.GetCurrentSession()
+            previous_user = self._user
+            _, qr_session = self._qr_session
+            accepted = False
+            try:
+                pyncm.SetCurrentSession(qr_session)
+                res = _qr_check(unikey)
+                if int(res.get("code", 0)) == 803:
+                    self._user = None
+                    if self._refresh_user_profile() is None:
+                        self._user = previous_user
+                        self._qr_session = None
+                        return {"code": 800, "message": "账号同步失败，请重新扫码", "logged_in": False}
+                    self._qr_session = None
+                    if not self._save_session():
+                        self._user = previous_user
+                        return {"code": 800, "message": "登录状态保存失败，请检查存储空间后重新扫码", "logged_in": False}
+                    accepted = True
+            finally:
+                if not accepted:
+                    pyncm.SetCurrentSession(previous)
         code = int(res.get("code", 0))
         labels = {
             800: "二维码已过期，请重新获取",
@@ -181,8 +256,6 @@ class NetEaseService:
             803: "登录成功！正在同步账号与歌单",
         }
         if code == 803:
-            self._save_session()
-            self._refresh_user_profile()
             return {"code": code, "message": labels[803], "logged_in": self._user is not None, "user": self._user}
         return {"code": code, "message": labels.get(code, res.get("message") or f"状态码 {code}"), "logged_in": False}
 
@@ -206,7 +279,8 @@ class NetEaseService:
             return None
         for quality in ("lossless", "higher", "standard"):
             try:
-                data = apis.track.GetTrackAudio([song_id], quality=quality).get("data", [])
+                with SESSION_LOCK:
+                    data = apis.track.GetTrackAudio([song_id], quality=quality).get("data", [])
                 if data and data[0].get("url"):
                     return str(data[0]["url"])
             except Exception as exc:
@@ -233,6 +307,17 @@ class NetEaseService:
             return [_format_song(s) for s in songs[:30]]
 
         return _safe_call("get_daily_songs", [], _fetch)
+
+    def get_personal_fm(self) -> list[dict[str, Any]]:
+        if not self._user:
+            return []
+        return _safe_call("personal_fm", [], lambda: [_format_song(s) for s in _personal_fm().get("data", [])])
+
+    def get_radar_songs(self) -> list[dict[str, Any]]:
+        if not self._user:
+            return []
+        # NetEase resolves the shared radar playlist against the logged-in session.
+        return self.get_playlist_tracks(3136952023).get("songs", [])
 
     def get_user_playlists(self, limit: int = 12) -> list[dict[str, Any]]:
         if not self._user:

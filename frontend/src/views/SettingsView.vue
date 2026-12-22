@@ -147,34 +147,34 @@ onMounted(() => {
           type="button"
           :disabled="saving"
           @click="saveDirtySections"
-          class="flex h-11 items-center gap-2 rounded-2xl bg-[var(--accent)] px-5 text-sm font-semibold text-white active:scale-95 disabled:opacity-60"
+          class="flex h-12 items-center gap-2 rounded-2xl bg-[var(--accent)] px-6 text-sm font-semibold text-white active:scale-95 disabled:opacity-60"
         >
-          <Save :size="16" />
+          <Save :size="18" />
           <span>{{ saving ? "保存中…" : "保存配置" }}</span>
         </button>
       </div>
     </header>
 
-    <div class="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-12">
-      <nav class="flex gap-2 overflow-x-auto md:col-span-3 md:flex-col md:overflow-y-auto md:pr-1">
+    <div class="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-[260px_1fr]">
+      <nav class="flex gap-2.5 overflow-x-auto md:flex-col md:overflow-y-auto md:pr-1">
         <button
           v-for="item in menuItems"
           :key="item.key"
           type="button"
           @click="store.settingsSection = item.key"
-          class="flex h-12 shrink-0 items-center gap-3 rounded-2xl px-4 text-sm font-medium transition-colors"
+          class="flex h-[60px] shrink-0 items-center gap-3.5 rounded-2xl px-4 text-sm font-medium transition-colors"
           :class="
             store.settingsSection === item.key
               ? 'glass-card-strong text-[var(--accent)]'
               : 'glass-card text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
           "
         >
-          <component :is="item.icon" :size="18" />
-          <span>{{ item.label }}</span>
+          <component :is="item.icon" :size="20" />
+          <span class="truncate">{{ item.label }}</span>
         </button>
       </nav>
 
-      <div class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6 md:col-span-9">
+      <div class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6">
         <SettingsAppearanceSection
           v-if="store.settingsSection === 'appearance'"
           :draft="draft"

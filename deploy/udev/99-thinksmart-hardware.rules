@@ -4,3 +4,5 @@
 
 SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod 664 /sys/class/backlight/%k/brightness"
 SUBSYSTEM=="i2c-dev", GROUP="i2c", MODE="0660"
+# Bind built-in touchscreen to DSI-1 so Wayland compositors (sway) automatically rotate touch coordinates
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{WL_OUTPUT}="DSI-1"

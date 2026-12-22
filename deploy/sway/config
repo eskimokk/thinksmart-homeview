@@ -1,0 +1,20 @@
+# Place in ~/.config/sway/config
+# ThinkSmart View (CD-18781Y) minimal Wayland Kiosk config:
+# 1) Native 270-degree landscape rotation for the 800x1280 DSI-1 panel
+# 2) Automatic touchscreen coordinate mapping to DSI-1
+# 3) Zero window borders / hidden cursor / fullscreen WebKitGTK 6.0 kiosk
+# 4) Hardware volume keys wired to local FastAPI backend (PipeWire + on-screen Volume HUD)
+
+output DSI-1 transform 270
+input type:touch map_to_output DSI-1
+
+default_border none
+default_floating_border none
+seat * hide_cursor 1000
+output * bg #000000 solid_color
+
+bindsym XF86AudioRaiseVolume exec curl -s -X POST "http://127.0.0.1:8765/api/system/volume/step?delta=5" >/dev/null
+bindsym XF86AudioLowerVolume exec curl -s -X POST "http://127.0.0.1:8765/api/system/volume/step?delta=-5" >/dev/null
+bindsym XF86AudioMute exec curl -s -X POST "http://127.0.0.1:8765/api/system/volume/step?toggle_mute=true" >/dev/null
+
+exec /usr/bin/python3 /home/ubuntu/thinksmart-desktop/deploy/kiosk/thinksmart-kiosk.py http://127.0.0.1:8765

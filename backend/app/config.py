@@ -1,8 +1,10 @@
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.ws_hub import ws_hub
 
@@ -25,7 +27,7 @@ class UiConfig(BaseModel):
 
 
 class WeatherConfig(BaseModel):
-    city: str = "Shanghai"
+    city: str = "上海"
     latitude: float = 31.2304
     longitude: float = 121.4737
 
@@ -48,7 +50,13 @@ class HomeAssistantConfig(BaseModel):
 class MusicConfig(BaseModel):
     mpv_socket: str = "/tmp/thinksmart-mpv.sock"
     duck_volume: int = Field(default=20, ge=0, le=100)
-    audio_device: str = "pipewire/thinksmart_aec_sink"
+    audio_device: str = "pipewire"
+
+    @field_validator("audio_device")
+    @classmethod
+    def migrate_aec_sink(cls, value: str) -> str:
+        # The device's Qualcomm audio driver cannot run the legacy AEC module.
+        return "pipewire" if value == "pipewire/thinksmart_aec_sink" else value
 
 
 class VoiceConfig(BaseModel):
@@ -59,7 +67,7 @@ class VoiceConfig(BaseModel):
     kws_threshold: float = 0.25
     kws_input_mode: Literal["dual_channel", "mono", "broadside"] = "dual_channel"
     beamforming_enabled: bool = True
-    mic_distance_m: float = Field(default=0.16, ge=0.02, le=0.50)
+    mic_distance_m: float = Field(default=0.07, ge=0.02, le=0.50)
     enc_enabled: bool = True
     barge_in_enabled: bool = True
     vad_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
@@ -151,11 +159,19 @@ class ConfigStore:
         return AppConfig()
 
     def save(self, updated: AppConfig) -> AppConfig:
+        # A sudden power cut must leave either the old or the new complete YAML.
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False) as f:
+                temp_path = Path(f.name)
+                yaml.safe_dump(updated.model_dump(), f, allow_unicode=True, sort_keys=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, CONFIG_PATH)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         self.config = updated
-        CONFIG_PATH.write_text(
-            yaml.safe_dump(updated.model_dump(), allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
         return self.config
 
     async def update(self, updated: AppConfig) -> AppConfig:

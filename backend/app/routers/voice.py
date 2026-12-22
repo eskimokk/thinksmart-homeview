@@ -40,7 +40,7 @@ async def run_text_command(text: str = Body(..., embed=True)):
 async def regenerate_wake_ack(body: WakeAckPayload):
     """Regenerates fixed backend/assets/wake_ack.wav using Aliyun Bailian qwen3-tts-flash and plays preview."""
     try:
-        return await tts_service.regenerate_ack("wake", text=body.text, voice=body.voice)
+        return await voice_listener.regenerate_ack("wake", body.text, body.voice)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -49,7 +49,7 @@ async def regenerate_wake_ack(body: WakeAckPayload):
 async def regenerate_asr_ack(body: WakeAckPayload):
     """Regenerates fixed backend/assets/asr_ack.wav using Aliyun Bailian qwen3-tts-flash and plays preview."""
     try:
-        return await tts_service.regenerate_ack("asr", text=body.text, voice=body.voice)
+        return await voice_listener.regenerate_ack("asr", body.text, body.voice)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 

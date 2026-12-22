@@ -5,6 +5,7 @@ from pydantic import BaseModel
 from app.routers.system import verify_lan_pin
 from app.services.mpv_player import mpv_player
 from app.services.netease import netease_service
+from app.ws_hub import ws_hub
 
 router = APIRouter()
 
@@ -16,6 +17,11 @@ class TrackPayload(BaseModel):
     album: str = ""
     cover: str = ""
     duration: float = 0.0
+
+
+class FavoritePayload(BaseModel):
+    track: TrackPayload
+    liked: bool
 
 
 @router.get("/status")
@@ -34,12 +40,18 @@ async def qr_new():
 
 @router.get("/qr/check")
 async def qr_check(unikey: str = Query(...)):
-    return await asyncio.to_thread(netease_service.check_qr_login, unikey)
+    result = await asyncio.to_thread(netease_service.check_qr_login, unikey)
+    if result.get("logged_in"):
+        await ws_hub.broadcast("music", netease_service.get_account_state())
+    return result
 
 
 @router.post("/logout", dependencies=[Depends(verify_lan_pin)])
 async def music_logout():
-    return await asyncio.to_thread(netease_service.logout)
+    result = await asyncio.to_thread(netease_service.logout)
+    if result.get("ok"):
+        await ws_hub.broadcast("music", netease_service.get_account_state())
+    return result
 
 
 @router.get("/search")
@@ -60,6 +72,16 @@ async def music_similar(id: int = Query(...)):
 @router.get("/daily")
 async def music_daily():
     return {"songs": await asyncio.to_thread(netease_service.get_daily_songs)}
+
+
+@router.get("/personal-fm")
+async def personal_fm():
+    return {"songs": await asyncio.to_thread(netease_service.get_personal_fm)}
+
+
+@router.get("/radar")
+async def radar():
+    return {"songs": await asyncio.to_thread(netease_service.get_radar_songs)}
 
 
 @router.get("/playlists")
@@ -88,6 +110,16 @@ async def music_play(song: TrackPayload):
 @router.post("/queue/add", dependencies=[Depends(verify_lan_pin)])
 async def music_queue_add(song: TrackPayload):
     return await mpv_player.add_to_queue(song.model_dump())
+
+
+@router.post("/favorite", dependencies=[Depends(verify_lan_pin)])
+async def music_favorite(body: FavoritePayload):
+    return await mpv_player.set_favorite(body.track.model_dump(), body.liked)
+
+
+@router.post("/favorites/import", dependencies=[Depends(verify_lan_pin)])
+async def import_favorites(songs: list[TrackPayload]):
+    return await mpv_player.import_favorites([song.model_dump() for song in songs])
 
 
 @router.post("/seek", dependencies=[Depends(verify_lan_pin)])

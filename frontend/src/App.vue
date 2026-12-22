@@ -4,6 +4,7 @@ import NavRail from "./components/NavRail.vue";
 import SleepShield from "./components/SleepShield.vue";
 import VinylPlayerModal from "./components/VinylPlayerModal.vue";
 import VoiceOverlay from "./components/VoiceOverlay.vue";
+import VolumeHud from "./components/VolumeHud.vue";
 import MusicView from "./views/MusicView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import StandbyView from "./views/StandbyView.vue";
@@ -54,6 +55,7 @@ onUnmounted(() => {
 
     <VinylPlayerModal />
     <VoiceOverlay />
+    <VolumeHud />
     <SleepShield />
   </div>
 </template>

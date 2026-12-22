@@ -1,5 +1,31 @@
 @import "tailwindcss";
 
+@theme {
+  /* ThinkSmart View 8" 1280x800 far-field readability: +20% larger typography scale */
+  --text-xs: 1.0625rem;
+  --text-xs--line-height: 1.35;
+  --text-sm: 1.1875rem;
+  --text-sm--line-height: 1.45;
+  --text-base: 1.375rem;
+  --text-base--line-height: 1.5;
+  --text-lg: 1.5rem;
+  --text-lg--line-height: 1.45;
+  --text-xl: 1.625rem;
+  --text-xl--line-height: 1.4;
+  --text-2xl: 1.9375rem;
+  --text-2xl--line-height: 1.25;
+  --text-3xl: 2.375rem;
+  --text-3xl--line-height: 1.2;
+  --text-4xl: 2.875rem;
+  --text-4xl--line-height: 1.15;
+  --text-5xl: 3.75rem;
+  --text-5xl--line-height: 1;
+  --text-6xl: 4.625rem;
+  --text-6xl--line-height: 1;
+  --text-7xl: 5.5rem;
+  --text-7xl--line-height: 1;
+}
+
 :root {
   /* Apple macOS / Apple Music Neutral Graphite Dark Base (zero cold blue cast) */
   --bg-base: #111113;
@@ -59,10 +85,14 @@ body,
   overflow: hidden;
   background-color: var(--bg-base);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
+}
+
+body {
+  font-size: 22px;
 }
 
 /* Apple Music–inspired warm, organic multi-point mesh ambient glow (zero navy/cyan bias) */

@@ -7,10 +7,12 @@ import {
   apiPut,
   clonePlain,
   getWsUrl,
+  requireOperationSuccess,
   type AppConfig,
   type DeepPartial,
   type HaEntity,
   type MusicState,
+  type OperationResult,
   type NetEasePlaylist,
   type PlayMode,
   type SystemInfo,
@@ -39,10 +41,10 @@ const PLAY_MODES: PlayMode[] = ["list", "single", "shuffle"];
 const DEFAULT_CONFIG: AppConfig = {
   server: { host: "0.0.0.0", port: 8765, lan_pin: "" },
   ui: { orientation: "landscape", theme_mode: "ambient", day_start_hour: 7, night_start_hour: 19 },
-  weather: { city: "Shanghai", latitude: 31.2304, longitude: 121.4737 },
+  weather: { city: "上海", latitude: 31.2304, longitude: 121.4737 },
   screen: { brightness: 70, auto_sleep_seconds: 300, proximity_wake: true, proximity_threshold: 35, auto_brightness: false },
   home_assistant: { enabled: false, url: "", token: "", entities: [] },
-  music: { mpv_socket: "/tmp/thinksmart-mpv.sock", duck_volume: 20, audio_device: "pipewire/thinksmart_aec_sink" },
+  music: { mpv_socket: "/tmp/thinksmart-mpv.sock", duck_volume: 20, audio_device: "pipewire" },
   voice: {
     enabled: true,
     kws_enabled: true,
@@ -51,7 +53,7 @@ const DEFAULT_CONFIG: AppConfig = {
     kws_threshold: 0.25,
     kws_input_mode: "dual_channel",
     beamforming_enabled: true,
-    mic_distance_m: 0.16,
+    mic_distance_m: 0.07,
     enc_enabled: true,
     barge_in_enabled: true,
     vad_threshold: 0.45,
@@ -117,12 +119,32 @@ export const useAppStore = defineStore("app", () => {
   const ambientPrimary = ref<string>(DEMO_TRACKS[0].accentPrimary);
   const ambientSecondary = ref<string>(DEMO_TRACKS[0].accentSecondary);
   const voice = ref<VoiceState>({ visible: false, state: "idle", text: "", reply: "", actions: [] });
+  const volumeHud = ref<{ visible: boolean; volume: number; muted: boolean }>({
+    visible: false,
+    volume: 65,
+    muted: false,
+  });
+  let volumeHudTimer: number | null = null;
+
+  function showVolumeHud(volume: number, muted: boolean) {
+    volumeHud.value = { visible: true, volume, muted };
+    if (systemInfo.value) {
+      systemInfo.value = { ...systemInfo.value, volume, muted };
+    }
+    if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
+    volumeHudTimer = window.setTimeout(() => {
+      volumeHud.value = { ...volumeHud.value, visible: false };
+      volumeHudTimer = null;
+    }, 1800);
+  }
 
   let ws: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let clockTimer: number | null = null;
   let weatherTimer: number | null = null;
-  let sleepTimer: number | null = null;
+  let lastActivitySent = 0;
+  let haTimer: number | null = null;
+  let lifecycleRunning = false;
   let voiceHideTimer: number | null = null;
 
   const isDaytime = computed(() => {
@@ -169,8 +191,17 @@ export const useAppStore = defineStore("app", () => {
     return Boolean(trackId && likedTracks.value.some((t) => t.id === trackId));
   }
 
-  function toggleLike(track?: Track | null) {
+  async function toggleLike(track?: Track | null) {
     if (!track) return;
+    if (!isDemoMusic.value) {
+      try {
+        const res = await apiPost<MusicState>("/api/music/favorite", { track, liked: !isLiked(track.id) });
+        likedTracks.value = res.liked_tracks || [];
+      } catch (err) {
+        playError.value = err instanceof Error ? err.message : "收藏更新失败";
+      }
+      return;
+    }
     likedTracks.value = isLiked(track.id)
       ? likedTracks.value.filter((t) => t.id !== track.id)
       : [track, ...likedTracks.value];
@@ -197,33 +228,31 @@ export const useAppStore = defineStore("app", () => {
       apiGet<{ lyric: string }>(`/api/music/lyric?id=${track.id}`),
       apiGet<{ songs: Track[] }>(`/api/music/similar?id=${track.id}`),
     ]);
+    if (music.value.track?.id !== track.id) return;
     currentLyrics.value = lyricRes.status === "fulfilled" && lyricRes.value.lyric ? parseLrc(lyricRes.value.lyric) : [];
     const sim = simRes.status === "fulfilled" ? simRes.value.songs || [] : [];
-    similarTracks.value = sim.length ? sim : DEMO_TRACKS.filter((t) => t.id !== track.id);
+    similarTracks.value = sim;
   }
 
   function updateAmbientFromTrack(track: Track | null) {
     resolveTrackAmbientPalette(track, (primary, secondary) => {
+      if (music.value.track?.id !== track?.id) return;
       ambientPrimary.value = primary;
       ambientSecondary.value = secondary;
     });
   }
 
-  function resetAutoSleepTimer() {
-    if (sleepTimer !== null) {
-      window.clearTimeout(sleepTimer);
-      sleepTimer = null;
-    }
-    const seconds = config.value.screen.auto_sleep_seconds;
-    if (seconds > 0 && screenOn.value) {
-      sleepTimer = window.setTimeout(() => void sleepScreen(), seconds * 1000);
-    }
+  function reportDeviceActivity() {
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname)) return;
+    const now = Date.now();
+    if (now - lastActivitySent < 1000) return;
+    lastActivitySent = now;
+    void apiPost("/api/system/screen/activity").catch(() => {});
   }
 
   async function refreshConfig() {
     try {
       config.value = await apiGet<AppConfig>("/api/system/config");
-      resetAutoSleepTimer();
     } catch {
       // keep defaults when backend offline
     }
@@ -231,13 +260,11 @@ export const useAppStore = defineStore("app", () => {
 
   async function saveConfig(updated: AppConfig) {
     config.value = await apiPut<AppConfig>("/api/system/config", updated);
-    resetAutoSleepTimer();
     await Promise.all([refreshWeather(), refreshHa()]);
   }
 
   async function patchConfig(partial: DeepPartial<AppConfig>) {
     config.value = await apiPatch<AppConfig>("/api/system/config", partial);
-    resetAutoSleepTimer();
     const tasks: Array<Promise<unknown>> = [];
     if (partial.weather) tasks.push(refreshWeather());
     if (partial.home_assistant) tasks.push(refreshHa());
@@ -287,47 +314,62 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function refreshNetEaseLibrary() {
+    const accountId = music.value.logged_in ? music.value.user?.user_id : undefined;
+    if (accountId === undefined) {
+      dailySongs.value = [];
+      userPlaylists.value = [];
+    }
     try {
       const rec = await apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/recommend");
       recommendPlaylists.value = rec.playlists || [];
     } catch {
       // ignore
     }
-    if (music.value.logged_in) {
+    if (accountId !== undefined && music.value.logged_in && music.value.user?.user_id === accountId) {
       try {
         const [daily, pls] = await Promise.all([
           apiGet<{ songs: Track[] }>("/api/music/daily"),
           apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/playlists"),
         ]);
-        dailySongs.value = daily.songs || [];
-        userPlaylists.value = pls.playlists || [];
+        if (music.value.logged_in && music.value.user?.user_id === accountId) {
+          dailySongs.value = daily.songs || [];
+          userPlaylists.value = pls.playlists || [];
+        }
       } catch {
         // ignore
       }
-    } else {
-      dailySongs.value = [];
-      userPlaylists.value = [];
     }
   }
 
   async function refreshMusic() {
     try {
       const res = await apiGet<MusicState>("/api/music/status");
-      if (res.netease_available) {
-        isDemoMusic.value = false;
-        const prevTrackId = music.value.track?.id;
-        music.value = {
-          ...res,
-          track: res.track ?? music.value.track,
-          queue: res.queue.length ? res.queue : music.value.queue,
-        };
-        browserAudio.sync(res);
-        if (res.track && res.track.id !== prevTrackId) {
-          updateAmbientFromTrack(res.track);
-          await loadLyricsAndSimilar(res.track);
+      isDemoMusic.value = false;
+      const prevTrackId = music.value.track?.id;
+      music.value = res;
+      browserAudio.sync(music.value);
+      if (res.liked_tracks) {
+        likedTracks.value = res.liked_tracks;
+        const raw = localStorage.getItem(LIKED_STORAGE_KEY);
+        if (raw) {
+          try {
+            const previous = (JSON.parse(raw) as Track[]).filter((t) => !findDemoTrack(t.id));
+            if (previous.length) {
+              const imported = await apiPost<MusicState>("/api/music/favorites/import", previous);
+              likedTracks.value = imported.liked_tracks || [];
+              music.value.liked_tracks = likedTracks.value;
+            }
+            localStorage.removeItem(LIKED_STORAGE_KEY);
+          } catch {
+            // Preserve the original local data for retry.
+          }
         }
-        await refreshNetEaseLibrary();
       }
+      if (music.value.track?.id !== prevTrackId) {
+        updateAmbientFromTrack(music.value.track);
+        await loadLyricsAndSimilar(music.value.track);
+      }
+      await refreshNetEaseLibrary();
     } catch {
       // Keep local preview playlist when backend offline
     }
@@ -351,14 +393,13 @@ export const useAppStore = defineStore("app", () => {
 
     if (!findDemoTrack(targetTrack.id)) {
       try {
-        const res = await apiPost<MusicState & { ok?: boolean; error?: string }>("/api/music/play", targetTrack);
-        if (res.ok === false) {
-          playError.value = res.error || "无法播放该歌曲";
-          return;
+        const res = await apiPost<MusicState & OperationResult>("/api/music/play", targetTrack);
+        if (Array.isArray(res.queue)) {
+          music.value = { ...music.value, ...res };
+          browserAudio.sync(music.value);
         }
+        requireOperationSuccess(res, "无法播放该歌曲");
         isDemoMusic.value = false;
-        music.value = { ...music.value, ...res };
-        browserAudio.sync(music.value);
         updateAmbientFromTrack(targetTrack);
         await loadLyricsAndSimilar(targetTrack);
         if (openVinyl) vinylPlayerOpen.value = true;
@@ -369,7 +410,10 @@ export const useAppStore = defineStore("app", () => {
       }
     }
 
-    isDemoMusic.value = true;
+    if (!isDemoMusic.value) {
+      playError.value = "该曲目没有可用音源";
+      return;
+    }
     const queue = [...music.value.queue];
     let idx = queue.findIndex((t) => t.id === track.id);
     if (idx === -1) {
@@ -391,6 +435,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function togglePlayPause() {
+    playError.value = "";
     if (!music.value.mpv_available) browserAudio.ensure();
     if (music.value.track && findDemoTrack(music.value.track.id) && music.value.netease_available && !music.value.is_playing) {
       await playTrack(music.value.track, false);
@@ -398,12 +443,14 @@ export const useAppStore = defineStore("app", () => {
     }
     if (!isDemoMusic.value) {
       try {
-        const res = await apiPost<MusicState>("/api/music/toggle");
+        const res = await apiPost<MusicState & OperationResult>("/api/music/toggle");
         music.value = { ...music.value, ...res };
         browserAudio.sync(music.value);
+        requireOperationSuccess(res, "播放状态更新失败");
         return;
-      } catch {
-        // fallback to local toggle
+      } catch (err) {
+        playError.value = err instanceof Error ? err.message : "播放状态更新失败";
+        return;
       }
     }
     music.value.is_playing = !music.value.is_playing;
@@ -417,24 +464,27 @@ export const useAppStore = defineStore("app", () => {
         const res = await apiPost<MusicState>("/api/music/mode", { mode: next });
         music.value = { ...music.value, ...res };
       } catch {
-        // keep optimistic local mode
+        await refreshMusic();
       }
     }
   }
 
   async function stepTrack(direction: 1 | -1, autoAdvance = false) {
+    playError.value = "";
     if (!isDemoMusic.value) {
       try {
-        const res = await apiPost<MusicState>(direction === 1 ? "/api/music/next" : "/api/music/prev");
+        const res = await apiPost<MusicState & OperationResult>(direction === 1 ? "/api/music/next" : "/api/music/prev");
         music.value = { ...music.value, ...res };
         browserAudio.sync(music.value);
+        requireOperationSuccess(res, "切歌失败");
         if (music.value.track) {
           updateAmbientFromTrack(music.value.track);
           await loadLyricsAndSimilar(music.value.track);
         }
         return;
-      } catch {
-        // fallback to local queue
+      } catch (err) {
+        playError.value = err instanceof Error ? err.message : "切歌失败";
+        return;
       }
     }
     const len = music.value.queue.length;
@@ -454,31 +504,38 @@ export const useAppStore = defineStore("app", () => {
   const nextTrack = (autoAdvance = false) => stepTrack(1, autoAdvance);
   const prevTrack = () => stepTrack(-1, false);
 
-  function seekPosition(seconds: number) {
+  async function seekPosition(seconds: number) {
     const target = Math.max(0, Math.min(music.value.duration || 1, seconds));
-    music.value.position = target;
-    if (!isDemoMusic.value) {
-      browserAudio.seek(target);
-      void apiPost("/api/music/seek", { seconds: target }).catch(() => {});
+    if (isDemoMusic.value) {
+      music.value.position = target;
+      return;
+    }
+    try {
+      const res = await apiPost<MusicState & OperationResult>("/api/music/seek", { seconds: target });
+      music.value = { ...music.value, ...res };
+      requireOperationSuccess(res, "播放进度调整失败");
+      browserAudio.seek(res.position);
+      playError.value = "";
+    } catch (err) {
+      playError.value = err instanceof Error ? err.message : "播放进度调整失败";
     }
   }
 
   async function sleepScreen() {
-    screenOn.value = false;
     try {
-      await apiPost("/api/system/screen/sleep");
+      const result = await apiPost<{ screen_on: boolean }>("/api/system/screen/sleep");
+      screenOn.value = result.screen_on;
     } catch {
-      // allow local preview of sleep shield
+      // Keep the last confirmed hardware state.
     }
   }
 
   async function wakeScreen() {
-    screenOn.value = true;
-    resetAutoSleepTimer();
     try {
-      await apiPost("/api/system/screen/wake");
+      const result = await apiPost<{ screen_on: boolean }>("/api/system/screen/wake");
+      screenOn.value = result.screen_on;
     } catch {
-      // ignore
+      // Keep the last confirmed hardware state.
     }
   }
 
@@ -528,15 +585,21 @@ export const useAppStore = defineStore("app", () => {
     setVoiceState({ state: "thinking", text: trimmed });
     try {
       const res = await apiPost<{
+        ok?: boolean;
+        error?: string;
+        tts_error?: string;
+        interrupted?: boolean;
         silent_dismiss?: boolean;
         reply: string;
         actions: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
       }>("/api/voice/command", { text: trimmed });
+      if (res.interrupted) return;
       if (res.silent_dismiss) {
         closeVoiceOverlay();
         return;
       }
-      setVoiceState({ state: "done", text: trimmed, reply: res.reply, actions: res.actions || [] });
+      const reply = res.reply || res.error || "";
+      setVoiceState({ state: "done", text: trimmed, reply: res.tts_error ? `${reply}（${res.tts_error}）` : reply, actions: res.actions || [] });
       await refreshSystemInfo();
     } catch (err) {
       setVoiceState({
@@ -551,10 +614,13 @@ export const useAppStore = defineStore("app", () => {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     try {
       ws = new WebSocket(getWsUrl());
-      ws.onopen = () => (wsConnected.value = true);
+      ws.onopen = () => {
+        wsConnected.value = true;
+        void Promise.all([refreshConfig(), refreshSystemInfo(), refreshWeather(), refreshHa(), refreshMusic()]);
+      };
       ws.onclose = () => {
         wsConnected.value = false;
-        reconnectTimer = window.setTimeout(connectWebSocket, 3000);
+        if (lifecycleRunning) reconnectTimer = window.setTimeout(connectWebSocket, 3000);
       };
       ws.onmessage = (event) => {
         try {
@@ -562,13 +628,18 @@ export const useAppStore = defineStore("app", () => {
           if (msg.type === "screen") {
             const on = Boolean(msg.payload.screen_on);
             screenOn.value = on;
-            if (typeof msg.payload.brightness === "number") config.value.screen.brightness = msg.payload.brightness;
-            if (on) resetAutoSleepTimer();
+            if (systemInfo.value && typeof msg.payload.brightness === "number") {
+              systemInfo.value = { ...systemInfo.value, screen_on: on, brightness: msg.payload.brightness };
+            }
           } else if (msg.type === "music") {
             const prevId = music.value.track?.id;
+            const previousLogin = music.value.logged_in;
             isDemoMusic.value = false;
             music.value = { ...music.value, ...(msg.payload as unknown as MusicState) };
+            if (music.value.liked_tracks) likedTracks.value = music.value.liked_tracks;
             browserAudio.sync(music.value);
+            if (previousLogin !== music.value.logged_in) void refreshNetEaseLibrary();
+            if (typeof msg.payload.error === "string") playError.value = msg.payload.error;
             if (music.value.track?.id !== prevId) {
               updateAmbientFromTrack(music.value.track);
               void loadLyricsAndSimilar(music.value.track);
@@ -577,8 +648,16 @@ export const useAppStore = defineStore("app", () => {
             const p = msg.payload as Partial<VoiceState>;
             setVoiceState({ ...p, state: p.state || "done" });
           } else if (msg.type === "config") {
-            config.value = msg.payload as unknown as AppConfig;
-            resetAutoSleepTimer();
+            const next = msg.payload as unknown as AppConfig;
+            const weatherChanged = JSON.stringify(config.value.weather) !== JSON.stringify(next.weather);
+            const haChanged = JSON.stringify(config.value.home_assistant) !== JSON.stringify(next.home_assistant);
+            config.value = next;
+            if (weatherChanged) void refreshWeather();
+            if (haChanged) void refreshHa();
+          } else if (msg.type === "volume") {
+            const vol = typeof msg.payload.volume === "number" ? msg.payload.volume : volumeHud.value.volume;
+            const muted = Boolean(msg.payload.muted);
+            showVolumeHud(vol, muted);
           } else if (msg.type === "ui") {
             const p = msg.payload as { tab?: TabKey; settings_section?: SettingsSectionKey; vinyl_open?: boolean };
             if (p.tab) activeTab.value = p.tab;
@@ -609,6 +688,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   function startLifecycle() {
+    lifecycleRunning = true;
     void Promise.all([refreshConfig(), refreshSystemInfo(), refreshWeather(), refreshHa(), refreshMusic()]);
     connectWebSocket();
 
@@ -624,18 +704,22 @@ export const useAppStore = defineStore("app", () => {
     }, 1000);
 
     weatherTimer = window.setInterval(() => void refreshWeather(), 15 * 60 * 1000);
-    window.addEventListener("pointerdown", resetAutoSleepTimer, { passive: true });
-    resetAutoSleepTimer();
+    haTimer = window.setInterval(() => { void refreshHa(); void refreshSystemInfo(); }, 15000);
+    window.addEventListener("pointerdown", reportDeviceActivity, { passive: true });
   }
 
   function stopLifecycle() {
+    lifecycleRunning = false;
     if (clockTimer !== null) window.clearInterval(clockTimer);
     if (weatherTimer !== null) window.clearInterval(weatherTimer);
-    if (sleepTimer !== null) window.clearTimeout(sleepTimer);
+    if (haTimer !== null) window.clearInterval(haTimer);
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
     clearVoiceHideTimer();
-    window.removeEventListener("pointerdown", resetAutoSleepTimer);
+    window.removeEventListener("pointerdown", reportDeviceActivity);
+    if (ws) ws.onclose = null;
     ws?.close();
+    ws = null;
   }
 
   return {
@@ -662,6 +746,7 @@ export const useAppStore = defineStore("app", () => {
     screenOn,
     wsConnected,
     voice,
+    volumeHud,
     isDaytime,
     resolvedTheme,
     isLiked,

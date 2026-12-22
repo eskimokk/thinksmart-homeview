@@ -32,6 +32,7 @@ const voiceStatus = ref<{
     kws_input_mode: string;
     barge_in_enabled: boolean;
     barge_in_active?: boolean;
+    quiet_barge_in_active?: boolean;
     barge_in_suppressed_reason?: string;
   };
 } | null>(null);
@@ -74,7 +75,6 @@ async function regenerateAck(kind: "wake" | "asr") {
         dashscope_host: vc.dashscope_host,
         llm_base_url: vc.llm_base_url,
         tts_voice: vc.tts_voice,
-        ...(kind === "wake" ? { wake_ack_text: phrase } : { asr_ack_text: phrase }),
       },
     });
     const res = await apiPost<{ ok: boolean; voice?: string; error?: string }>(endpoint, {
@@ -83,9 +83,9 @@ async function regenerateAck(kind: "wake" | "asr") {
     });
     emit(
       "notify",
-      res.ok
+      res.ok && !res.error
         ? `已用 ${res.voice} 音色更新${label}「${phrase}」`
-        : `生成失败：${res.error || "请先填写阿里云百炼 API Key"}`,
+        : res.error || "生成失败，请先填写阿里云百炼 API Key",
     );
   } catch (err) {
     emit("notify", err instanceof Error ? err.message : "生成失败");
@@ -177,7 +177,7 @@ onMounted(() => {
             "
           >
             <p class="text-xs font-semibold text-[var(--text-primary)]">{{ m.title }}</p>
-            <p class="mt-0.5 text-[11px] text-[var(--text-secondary)]">{{ m.desc }}</p>
+            <p class="mt-0.5 text-[16px] text-[var(--text-secondary)]">{{ m.desc }}</p>
             <span
               v-if="draft.voice.dashscope_model === m.id"
               class="absolute top-3 right-3 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white"
@@ -195,10 +195,10 @@ onMounted(() => {
         <div>
           <h3 class="font-semibold text-[var(--text-primary)]">2. 远场双麦声学前端与语音打断（Linux 真机 5 米优化）</h3>
           <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            PipeWire 2ch AEC → 唤醒词 DOA 锁定 → 双麦波束成形 + 相干后滤波 → GTCRN 流式 ENC → Silero VAD；思考/播报期间支持唤醒词秒打断。
+            PipeWire 双麦采集 → 唤醒词 DOA 锁定 → 双麦波束成形 + 相干后滤波 → GTCRN 流式 ENC → Silero VAD。无播报的思考阶段可用唤醒词打断；播报时需手动打断或有效 AEC 链路。
           </p>
         </div>
-        <div v-if="voiceStatus?.audio_frontend" class="flex flex-wrap gap-1.5 text-[11px]">
+        <div v-if="voiceStatus?.audio_frontend" class="flex flex-wrap gap-1.5 text-[16px]">
           <span class="glass-card rounded-full px-2.5 py-0.5 text-[var(--text-secondary)]">
             {{ voiceStatus.audio_frontend.input_channels }}ch 采集
           </span>
@@ -216,7 +216,7 @@ onMounted(() => {
             class="glass-card rounded-full px-2.5 py-0.5 text-amber-300"
             :title="voiceStatus.audio_frontend.barge_in_suppressed_reason"
           >
-            打断已自动保护（无 AEC）
+            {{ voiceStatus.audio_frontend.quiet_barge_in_active ? "思考期可打断 · 播报期保护" : "播报期打断保护（无 AEC）" }}
           </span>
         </div>
       </div>
@@ -232,7 +232,7 @@ onMounted(() => {
         </label>
         <label class="flex cursor-pointer items-center gap-2">
           <input v-model="draft.voice.barge_in_enabled" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
-          <span>允许语音打断（播报/思考期喊唤醒词立刻切入）</span>
+          <span>允许语音打断（思考期可唤醒，播报期需有效 AEC）</span>
         </label>
       </div>
 
@@ -249,7 +249,7 @@ onMounted(() => {
           </select>
         </label>
         <label class="space-y-1">
-          <span class="text-xs text-[var(--text-secondary)]">双麦物理间距（米）</span>
+          <span class="text-xs text-[var(--text-secondary)]">双麦物理间距（米，默认 0.07）</span>
           <input
             v-model.number="draft.voice.mic_distance_m"
             type="number"
@@ -344,7 +344,7 @@ onMounted(() => {
           "
         >
           <p class="text-xs font-semibold text-[var(--text-primary)]">{{ v.label }}</p>
-          <p class="mt-0.5 text-[11px] text-[var(--text-secondary)]">{{ v.desc }}</p>
+          <p class="mt-0.5 text-[16px] text-[var(--text-secondary)]">{{ v.desc }}</p>
         </button>
       </div>
 
@@ -411,10 +411,10 @@ onMounted(() => {
         >
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-[var(--text-primary)]">{{ cap.title }}</span>
-            <span class="font-mono text-[10px] text-[var(--text-muted)]">{{ cap.id }}</span>
+            <span class="font-mono text-[14px] text-[var(--text-muted)]">{{ cap.id }}</span>
           </div>
-          <p v-if="cap.ui_sync" class="mt-0.5 text-[11px] text-[var(--text-muted)]">对应界面：{{ cap.ui_sync }}</p>
-          <p v-if="cap.examples.length" class="mt-1 text-[11px] text-[var(--text-secondary)]">
+          <p v-if="cap.ui_sync" class="mt-0.5 text-[16px] text-[var(--text-muted)]">对应界面：{{ cap.ui_sync }}</p>
+          <p v-if="cap.examples.length" class="mt-1 text-[16px] text-[var(--text-secondary)]">
             示例：“{{ cap.examples.slice(0, 2).join("” / “") }}”
           </p>
         </div>

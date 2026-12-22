@@ -102,12 +102,12 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         np.testing.assert_allclose(snap[:, 1], np.arange(500, 1500, dtype=np.float32) * 2.0)
 
     def test_02_gcc_phat_doa_estimation_accuracy(self) -> None:
-        bf = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=0.16)
+        bf = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=0.07)
         speech = _synth_speech_like_signal(SAMPLE_RATE, seed=7)  # 1.0s wake-word snapshot
         rng = np.random.default_rng(123)
 
         for target_deg in (35.0, 0.0, -45.0):
-            true_delay = (0.16 * math.sin(math.radians(target_deg)) / SPEED_OF_SOUND) * SAMPLE_RATE
+            true_delay = (0.07 * math.sin(math.radians(target_deg)) / SPEED_OF_SOUND) * SAMPLE_RATE
             # Simulate 6 dB SNR uncorrelated noise on each mic
             noise_scale = float(np.std(speech)) * 0.5
             ch0 = speech + rng.normal(0.0, noise_scale, size=speech.shape).astype(np.float32)
@@ -124,10 +124,10 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
             )
 
     def test_03_wake_word_doa_lock_and_beamformer_snr_gain(self) -> None:
-        bf = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=0.16)
+        bf = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=0.07)
         rng = np.random.default_rng(99)
         target_deg = 30.0
-        true_delay = (0.16 * math.sin(math.radians(target_deg)) / SPEED_OF_SOUND) * SAMPLE_RATE
+        true_delay = (0.07 * math.sin(math.radians(target_deg)) / SPEED_OF_SOUND) * SAMPLE_RATE
 
         # 1) Wake-word snapshot locks speaker DOA
         wake_sig = _synth_speech_like_signal(SAMPLE_RATE, seed=11)
@@ -213,7 +213,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         if not WAKE_ACK_WAV.exists():
             self.skipTest("wake_ack.wav not present")
 
-        frontend = AudioFrontend(mic_distance_m=0.16, vad_threshold=0.40)
+        frontend = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.40)
         self.assertEqual(frontend.vad.backend_name, "silero_vad")
 
         # 1) HVAC low-freq hum + white noise -> Silero VAD MUST NOT trigger
@@ -233,7 +233,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         real_speech = _load_wav_16k(WAKE_ACK_WAV)
         real_speech = real_speech / (float(np.sqrt(np.mean(real_speech**2))) + 1e-8) * 0.006
         padded = np.concatenate((np.zeros(3200, dtype=np.float32), real_speech, np.zeros(3200, dtype=np.float32)))
-        speech_2ch = np.column_stack((padded, _fractional_delay(padded, 2.5)))
+        speech_2ch = np.column_stack((padded, _fractional_delay(padded, 1.8)))
         frontend.ring_buffer.push(speech_2ch[:SAMPLE_RATE])
         frontend.start_asr_session(beamforming_enabled=True)
 
@@ -244,8 +244,20 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 speech_hits += 1
         self.assertGreater(speech_hits, 0, "Silero VAD failed to detect 5m-attenuated real speech through AudioFrontend!")
 
+        # A very quiet command may begin immediately after the wake acknowledgement.
+        immediate = _load_wav_16k(WAKE_ACK_WAV)
+        immediate = immediate / (float(np.sqrt(np.mean(immediate**2))) + 1e-8) * 0.001
+        immediate = np.concatenate((immediate, np.zeros(SAMPLE_RATE, dtype=np.float32)))
+        frontend.start_asr_session(beamforming_enabled=True, lock_from_wake=False)
+        weak_hits = 0
+        for i in range(0, len(immediate), 1600):
+            chunk = immediate[i : i + 1600]
+            _, detected = frontend.process_asr_frame(np.column_stack((chunk, chunk)))
+            weak_hits += int(detected)
+        self.assertGreater(weak_hits, 0, "Quiet speech at the start of capture was missed")
+
     def test_07_kws_vs_asr_split_modes(self) -> None:
-        fe = AudioFrontend(mic_distance_m=0.16, vad_threshold=0.45)
+        fe = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.45)
         frame = np.column_stack((np.ones(1600, dtype=np.float32) * 0.01, np.ones(1600, dtype=np.float32) * 0.02))
         self.assertEqual(len(fe.prepare_kws_streams(frame, mode="dual_channel")), 2)
         self.assertEqual(len(fe.prepare_kws_streams(frame, mode="mono")), 1)
@@ -458,7 +470,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
     def test_12_audio_frontend_thread_safe_hot_configure(self) -> None:
         import concurrent.futures
 
-        fe = AudioFrontend(mic_distance_m=0.16, vad_threshold=0.45)
+        fe = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.45)
         frame = np.column_stack((_synth_speech_like_signal(1600), _synth_speech_like_signal(1600)))
         errors: list[Exception] = []
 
@@ -472,7 +484,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         def _worker_reconfig() -> None:
             try:
                 for i in range(6):
-                    fe.configure(mic_distance_m=0.14 + (i % 3) * 0.02, vad_threshold=0.40 + (i % 2) * 0.10)
+                    fe.configure(mic_distance_m=0.06 + (i % 3) * 0.01, vad_threshold=0.40 + (i % 2) * 0.10)
             except Exception as exc:
                 errors.append(exc)
 
@@ -486,10 +498,10 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
     def test_13_manual_click_skips_noise_doa_lock_and_aec_guards_barge_in(self) -> None:
         from app.config import config_store
 
-        fe = AudioFrontend(mic_distance_m=0.16, vad_threshold=0.45)
+        fe = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.45)
         # Fill ring buffer with directional +40° noise
         noise = _synth_speech_like_signal(SAMPLE_RATE, seed=31)
-        delay = (0.16 * math.sin(math.radians(40.0)) / SPEED_OF_SOUND) * SAMPLE_RATE
+        delay = (0.07 * math.sin(math.radians(40.0)) / SPEED_OF_SOUND) * SAMPLE_RATE
         fe.prepare_kws_streams(np.column_stack((noise, _fractional_delay(noise, delay))))
 
         # Manual trigger (lock_from_wake=False) MUST reset to broadside 0° instead of locking onto noise!
@@ -530,7 +542,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         from app.services.capability_registry import capability_registry
 
         caps = capability_registry.list_capabilities()
-        self.assertEqual(len(caps), 21)
+        self.assertEqual(len(caps), 22)
         self.assertEqual(capability_registry.match_fast_path("开启背景降噪"), ("voice_set_audio_options", {"enc_enabled": True}))
         self.assertEqual(capability_registry.match_fast_path("关闭语音打断"), ("voice_set_audio_options", {"barge_in_enabled": False}))
 
@@ -593,6 +605,8 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
             with (
                 patch("app.config.CONFIG_PATH", tmp_cfg_path),
                 patch("app.services.hardware.IS_LINUX", False),
+                patch("app.services.mpv_player.HAS_MPV", False),
+                patch.object(mpv_player, "_proc", None),
             ):
                 client = TestClient(app)
                 try:
@@ -610,13 +624,13 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                     self.assertEqual(patched["weather"]["city"], "Hangzhou")
                     self.assertEqual(patched["music"]["audio_device"], bt_audio_dev)
 
-                    # 3) Disconnect Bluetooth -> cleanly restores built-in AEC sink
+                    # 3) Disconnect Bluetooth -> cleanly restores the PipeWire speaker
                     disc_res = client.post("/api/system/bluetooth/disconnect", json={"mac": "AA:BB:CC:11:22:33"}).json()
                     self.assertTrue(disc_res["ok"])
-                    self.assertEqual(config_store.config.music.audio_device, "pipewire/thinksmart_aec_sink")
+                    self.assertEqual(config_store.config.music.audio_device, "pipewire")
                 finally:
                     hardware_service._mock_bt_connected.clear()
-                    hardware_service._mock_active_sink = "thinksmart_aec_sink"
+                    hardware_service._mock_active_sink = "builtin"
                     config_store.config = orig_cfg
 
     def test_17_ha_concurrent_ttl_cache_avoids_serial_prompt_blocking(self) -> None:
@@ -841,7 +855,10 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 patch.object(listener, "_run_transcript_pipeline", side_effect=_slow_pipeline),
             ):
                 listen_call = asyncio.create_task(listener.start_local_listen())
-                await asyncio.sleep(0.05)
+                for _ in range(40):
+                    if listener._response_task is not None:
+                        break
+                    await asyncio.sleep(0.05)
                 self.assertIsNotNone(listener._response_task)
                 await listener.stop_listening()
                 res = await asyncio.wait_for(listen_call, timeout=1.0)

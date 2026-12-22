@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { Disc3, LogOut, QrCode } from "lucide-vue-next";
-import { apiPost, type AppConfig } from "../../api/client";
+import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
 import NetEaseQrPanel from "../NetEaseQrPanel.vue";
 import { useAppStore } from "../../stores/app";
 
@@ -11,9 +11,13 @@ const store = useAppStore();
 const showInlineQr = ref(false);
 
 async function logoutNetEase() {
-  await apiPost("/api/music/logout");
-  await store.refreshMusic();
-  emit("notify", "已退出网易云音乐登录");
+  try {
+    requireOperationSuccess(await apiPost<OperationResult>("/api/music/logout"), "退出登录失败");
+    await store.refreshMusic();
+    emit("notify", "已退出网易云音乐登录");
+  } catch (err) {
+    emit("notify", err instanceof Error ? err.message : "退出登录失败");
+  }
 }
 </script>
 
@@ -104,7 +108,7 @@ async function logoutNetEase() {
           <span class="text-xs text-[var(--text-secondary)]">mpv 默认音频输出设备（Linux）</span>
           <input
             v-model="draft.music.audio_device"
-            placeholder="pipewire/thinksmart_aec_sink"
+            placeholder="pipewire"
             class="glass-card h-11 w-full rounded-xl px-3 font-mono text-xs outline-none"
           />
         </label>

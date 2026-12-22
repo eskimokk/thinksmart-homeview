@@ -1,7 +1,9 @@
 backend/.venv/
 backend/models/
+backend/vendor/
 backend/config.yaml
 backend/.netease_session
+backend/.music_state.json
 backend/**/__pycache__/
 *.pyc
 *.egg-info/

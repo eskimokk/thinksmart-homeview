@@ -5,6 +5,7 @@ import { Delete, X } from "lucide-vue-next";
 const props = defineProps<{
   visible: boolean;
   title?: string;
+  confirmLabel?: string;
   modelValue: string;
 }>();
 
@@ -27,7 +28,7 @@ const alphaRows = [
 const symbolRows = [
   ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"],
   ["-", "_", "=", "+", "[", "]", "{", "}", "|", "\\"],
-  [";", ":", "'", '"', ",", ".", "/", "?", "~", "`"],
+  [";", ":", "'", '"', ",", ".", "/", "?", "~", "`", "<", ">"],
 ];
 
 function tapKey(ch: string) {
@@ -51,7 +52,7 @@ function backspace() {
         <div class="flex-1">
           <p class="text-xs text-slate-400">{{ title || "屏幕触控键盘" }}</p>
           <div
-            class="mt-1 flex h-12 items-center rounded-xl border border-white/15 bg-black/40 px-4 font-mono text-base tracking-wide"
+            class="mt-1 flex h-13 items-center rounded-xl border border-white/15 bg-black/40 px-4 font-mono text-base tracking-wide"
           >
             {{ modelValue || "请输入内容…" }}
           </div>
@@ -59,9 +60,9 @@ function backspace() {
         <button
           type="button"
           @click="emit('close')"
-          class="flex h-12 w-12 items-center justify-center rounded-xl bg-white/10 text-slate-300"
+          class="flex h-13 w-13 items-center justify-center rounded-xl bg-white/10 text-slate-300"
         >
-          <X :size="20" />
+          <X :size="22" />
         </button>
       </div>
 
@@ -76,7 +77,7 @@ function backspace() {
             :key="k"
             type="button"
             @click="tapKey(k)"
-            class="flex h-12 min-w-[54px] flex-1 items-center justify-center rounded-xl bg-white/10 text-lg font-medium active:bg-sky-500 active:text-slate-950"
+            class="flex h-13 min-w-[44px] flex-1 items-center justify-center rounded-xl bg-white/10 text-lg font-medium active:bg-sky-500 active:text-slate-950"
           >
             {{ !symbols && shift ? k.toUpperCase() : k }}
           </button>
@@ -86,7 +87,7 @@ function backspace() {
           <button
             type="button"
             @click="shift = !shift"
-            class="h-12 w-24 rounded-xl text-sm font-medium"
+            class="h-13 w-28 rounded-xl text-sm font-medium"
             :class="shift ? 'bg-sky-500 text-slate-950' : 'bg-white/10 text-slate-200'"
           >
             大小写
@@ -94,7 +95,7 @@ function backspace() {
           <button
             type="button"
             @click="symbols = !symbols"
-            class="h-12 w-24 rounded-xl text-sm font-medium"
+            class="h-13 w-28 rounded-xl text-sm font-medium"
             :class="symbols ? 'bg-sky-500 text-slate-950' : 'bg-white/10 text-slate-200'"
           >
             {{ symbols ? "字母" : "符号" }}
@@ -102,23 +103,23 @@ function backspace() {
           <button
             type="button"
             @click="tapKey(' ')"
-            class="h-12 flex-1 rounded-xl bg-white/10 text-sm text-slate-300 active:bg-white/20"
+            class="h-13 flex-1 rounded-xl bg-white/10 text-sm text-slate-300 active:bg-white/20"
           >
             空格
           </button>
           <button
             type="button"
             @click="backspace()"
-            class="flex h-12 w-24 items-center justify-center rounded-xl bg-white/10 text-slate-200 active:bg-rose-500/30"
+            class="flex h-13 w-28 items-center justify-center rounded-xl bg-white/10 text-slate-200 active:bg-rose-500/30"
           >
-            <Delete :size="20" />
+            <Delete :size="22" />
           </button>
           <button
             type="button"
             @click="emit('confirm', modelValue)"
-            class="h-12 w-28 rounded-xl bg-sky-500 text-sm font-semibold text-slate-950 active:scale-95"
+            class="h-13 w-32 rounded-xl bg-sky-500 text-sm font-semibold text-slate-950 active:scale-95"
           >
-            确认
+            {{ confirmLabel || "确认" }}
           </button>
         </div>
       </div>

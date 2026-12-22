@@ -12,16 +12,19 @@ class WebSocketHub:
 
     def __init__(self) -> None:
         self._clients: set[WebSocket] = set()
+        self._send_locks: dict[WebSocket, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
         async with self._lock:
             self._clients.add(ws)
+            self._send_locks[ws] = asyncio.Lock()
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
             self._clients.discard(ws)
+            self._send_locks.pop(ws, None)
 
     @staticmethod
     def _is_authorized(ws: WebSocket, required_pin: str) -> bool:
@@ -50,17 +53,23 @@ class WebSocketHub:
 
         async with self._lock:
             clients = list(self._clients)
-        stale: list[WebSocket] = []
-        for ws in clients:
+        async def send(ws: WebSocket) -> None:
+            lock = self._send_locks.get(ws)
+            if lock is None:
+                return
             try:
                 msg = authed_msg if (masked_msg is authed_msg or self._is_authorized(ws, required_pin)) else masked_msg
-                await ws.send_json(msg)
+                async with asyncio.timeout(0.35):
+                    async with lock:
+                        await ws.send_json(msg)
             except Exception:
-                stale.append(ws)
-        if stale:
-            async with self._lock:
-                for ws in stale:
-                    self._clients.discard(ws)
+                await self.disconnect(ws)
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=0.1)
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(send(ws) for ws in clients))
 
 
 ws_hub = WebSocketHub()

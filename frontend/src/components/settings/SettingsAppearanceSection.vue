@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check, Sparkles, SunMoon } from "lucide-vue-next";
-import { apiPost, type AppConfig } from "../../api/client";
+import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
 import { useAppStore } from "../../stores/app";
 
 const props = defineProps<{ draft: AppConfig }>();
@@ -14,7 +14,14 @@ async function selectThemeMode(mode: "ambient" | "auto_day_night") {
 }
 
 async function applyBrightness() {
-  await apiPost("/api/system/brightness", { percent: props.draft.screen.brightness });
+  try {
+    const res = await apiPost<OperationResult>("/api/system/brightness", { percent: props.draft.screen.brightness });
+    requireOperationSuccess(res, "亮度调整失败");
+  } catch (err) {
+    await store.refreshConfig();
+    props.draft.screen.brightness = store.config.screen.brightness;
+    emit("notify", err instanceof Error ? err.message : "亮度调整失败");
+  }
 }
 </script>
 
@@ -39,7 +46,7 @@ async function applyBrightness() {
             <p class="mt-1 text-xs text-[var(--text-secondary)]">
               自动提取当前播放歌曲的专辑封面主色调，渲染成整屏柔和渐变氛围光（切歌时会跟着换色）。
             </p>
-            <div class="mt-2.5 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+            <div class="mt-2.5 flex items-center gap-2 text-[16px] text-[var(--text-muted)]">
               <span
                 class="h-3.5 w-10 rounded-full border border-white/20"
                 style="

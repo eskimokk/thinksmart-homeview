@@ -43,6 +43,7 @@ class VoiceAgent:
             "music_prev": self._tool_music_prev,
             "music_stop": self._tool_music_stop,
             "music_set_play_mode": self._tool_music_set_play_mode,
+            "music_set_favorite": self._tool_music_set_favorite,
             "ha_call_service": self._tool_ha_call_service,
             "system_get_info": self._tool_system_get_info,
             "voice_set_ack_phrase": self._tool_voice_set_ack_phrase,
@@ -105,20 +106,22 @@ class VoiceAgent:
             res = await hardware_service.adjust_brightness_async(int(args["delta"]))
         else:
             res = await hardware_service.set_brightness_async(int(args.get("percent", 70)))
-        return {**res, "spoken": f"亮度已调至 {res['brightness']}%。"}
+        return {**res, "spoken": "亮度调整失败。" if res.get("error") else f"亮度已调至 {res['brightness']}%。"}
 
     async def _tool_display_sleep(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await hardware_service.sleep_screen()), "spoken": "已关闭屏幕。"}
+        res = await hardware_service.sleep_screen()
+        return {**res, "spoken": "关闭屏幕失败。" if res.get("error") else "已关闭屏幕。"}
 
     async def _tool_display_wake(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await hardware_service.wake_screen()), "spoken": "屏幕已点亮。"}
+        res = await hardware_service.wake_screen()
+        return {**res, "spoken": "点亮屏幕失败。" if res.get("error") else "屏幕已点亮。"}
 
     async def _tool_audio_set_volume(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("delta") is not None:
             res = await hardware_service.adjust_volume_async(int(args["delta"]))
         else:
             res = await hardware_service.set_volume_async(int(args.get("percent", 50)))
-        return {**res, "spoken": f"音量已调至 {res['volume']}%。"}
+        return {**res, "spoken": "音量调整失败。" if res.get("error") else f"音量已调至 {res['volume']}%。"}
 
     async def _tool_audio_switch_output(self, args: dict[str, Any]) -> dict[str, Any]:
         return await hardware_service.switch_audio_output(str(args.get("target", "bluetooth")))
@@ -143,25 +146,37 @@ class VoiceAgent:
                 "spoken": "找到这首歌了，但暂时无法获取音源。",
             }
         res = await mpv_player.play_url(url, songs[0])
-        return {**res, "spoken": f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
+        return {**res, "spoken": "这首歌暂时无法播放。" if res.get("ok") is False else f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
 
     async def _tool_music_toggle_pause(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await mpv_player.toggle_pause()), "spoken": "已切换播放状态。"}
+        res = await mpv_player.toggle_pause()
+        return {**res, "spoken": "切换播放状态失败。" if res.get("ok") is False else "已切换播放状态。"}
 
     async def _tool_music_next(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await mpv_player.next_track()), "spoken": "已切到下一首。"}
+        res = await mpv_player.next_track()
+        return {**res, "spoken": "切换下一首失败。" if res.get("ok") is False else "已切到下一首。"}
 
     async def _tool_music_prev(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await mpv_player.prev_track()), "spoken": "已切到上一首。"}
+        res = await mpv_player.prev_track()
+        return {**res, "spoken": "切换上一首失败。" if res.get("ok") is False else "已切到上一首。"}
 
     async def _tool_music_stop(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return {**(await mpv_player.stop()), "spoken": "已停止播放。"}
+        res = await mpv_player.stop()
+        return {**res, "spoken": "停止播放失败。" if res.get("ok") is False else "已停止播放。"}
 
     async def _tool_music_set_play_mode(self, args: dict[str, Any]) -> dict[str, Any]:
         mode = str(args.get("mode", "")).strip()
         res = await (mpv_player.set_play_mode(mode) if mode in PLAY_MODE_LABELS else mpv_player.cycle_play_mode())
         label = PLAY_MODE_LABELS.get(res.get("play_mode", "list"), "列表循环")
         return {**res, "spoken": f"已切换为{label}。"}
+
+    async def _tool_music_set_favorite(self, args: dict[str, Any]) -> dict[str, Any]:
+        track = mpv_player.current_track
+        if not track:
+            return {"ok": False, "spoken": "当前没有播放曲目。"}
+        liked = bool(args.get("liked", True))
+        await mpv_player.set_favorite(track, liked)
+        return {"ok": True, "spoken": "已收藏当前歌曲。" if liked else "已取消收藏当前歌曲。"}
 
     async def _tool_ha_call_service(self, args: dict[str, Any]) -> dict[str, Any]:
         return await ha_client.call_service(args["domain"], args["service"], args["entity_id"])
@@ -174,9 +189,7 @@ class VoiceAgent:
         phrase = str(args.get("text", "")).strip()
         if not phrase:
             return {"ok": False, "error": "应答词不能为空"}
-        field = "wake_ack_text" if kind == "wake" else "asr_ack_text"
-        await config_store.patch({"voice": {field: phrase}})
-        res = await tts_service.regenerate_ack(kind, text=phrase)
+        res = await tts_service.regenerate_ack(kind, text=phrase, preview=False)
         label = "唤醒应答词" if kind == "wake" else "识别后应答词"
         return {**res, "spoken": f"已把{label}更新为{phrase}。"}
 

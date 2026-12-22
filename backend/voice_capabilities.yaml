@@ -167,7 +167,7 @@ capabilities:
   - id: display_wake
     module: appearance
     title: "点亮屏幕"
-    ui_sync: "VCNL4200 接近亮屏 / 轻触唤醒"
+    ui_sync: "VCNL4200 接近亮屏 / 轻触唤醒 / 唤醒词亮屏"
     enabled_when: always
     description: "恢复屏幕背光点亮显示。"
     examples:
@@ -211,7 +211,7 @@ capabilities:
     title: "切换蓝牙音箱 / 本机扬声器"
     ui_sync: "设置 → 声音与蓝牙 → 音频输出设备 & 蓝牙音箱连接"
     enabled_when: always
-    description: "连接并切换到已配对的蓝牙音箱播放（自动绕过 AEC），或切回本机内置扬声器（恢复 AEC 闭环）。"
+    description: "连接并切换到指定蓝牙音箱 A2DP 输出，或切回本机 PipeWire S16LE 扬声器。"
     examples:
       - "切换到蓝牙音箱播放"
       - "连上 Marshall 音箱"
@@ -353,6 +353,28 @@ capabilities:
   # ----------------------------------------------------------------------------
   # 5. 智能家居（Home Assistant，按需自动启用）
   # ----------------------------------------------------------------------------
+  - id: music_set_favorite
+    module: music
+    title: "收藏或取消收藏当前歌曲"
+    ui_sync: "音乐 → 播放栏红心 / 我喜欢的音乐"
+    enabled_when: always
+    description: "更新设备本地收藏列表，所有客户端实时同步。"
+    examples:
+      - "收藏这首歌"
+      - "取消收藏这首歌"
+    parameters:
+      type: object
+      properties:
+        liked:
+          type: boolean
+          description: "true 为收藏，false 为取消收藏"
+      required: [liked]
+    fast_path:
+      - pattern: "^(收藏这首歌|喜欢这首歌)$"
+        args: { liked: true }
+      - pattern: "^(取消收藏这首歌|取消喜欢这首歌)$"
+        args: { liked: false }
+
   - id: ha_call_service
     module: home_assistant
     title: "控制 Home Assistant 智能家居设备"
@@ -418,7 +440,7 @@ capabilities:
     title: "开关背景降噪、双麦波束成形或语音打断"
     ui_sync: "设置 → 语音与大模型 → 远场双麦声学前端与语音打断"
     enabled_when: always
-    description: "开启或关闭远场语音前端的用户开关：enc_enabled（GTCRN 背景降噪）、barge_in_enabled（播报期语音打断）、beamforming_enabled（双麦阵列波束成形）。"
+    description: "开启或关闭远场语音前端的用户开关：enc_enabled（GTCRN 背景降噪）、barge_in_enabled（无播报时关键词打断，有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
     examples:
       - "开启背景降噪"
       - "关闭语音打断"
@@ -431,7 +453,7 @@ capabilities:
           description: "是否开启 GTCRN 流式神经背景降噪"
         barge_in_enabled:
           type: boolean
-          description: "是否开启播报/思考期唤醒词打断"
+          description: "是否开启思考期唤醒词打断；播报期打断需有效 AEC"
         beamforming_enabled:
           type: boolean
           description: "是否开启双麦阵列波束成形"

@@ -10,7 +10,7 @@ ui:
   night_start_hour: 19
 
 weather:
-  city: "Shanghai"
+  city: "上海"
   latitude: 31.2304
   longitude: 121.4737
 
@@ -30,7 +30,7 @@ home_assistant:
 music:
   mpv_socket: "/tmp/thinksmart-mpv.sock"
   duck_volume: 20
-  audio_device: "pipewire/thinksmart_aec_sink"
+  audio_device: "pipewire"
 
 voice:
   enabled: true
@@ -40,7 +40,7 @@ voice:
   kws_threshold: 0.25
   kws_input_mode: "dual_channel" # "dual_channel" (推荐，双麦并行零盲区) | "mono" | "broadside"
   beamforming_enabled: true # 唤醒词 GCC-PHAT 锁方向 + 定向 Delay-and-Sum + 相干后滤波
-  mic_distance_m: 0.16 # ThinkSmart View 横屏双 DMIC 物理间距（米）
+  mic_distance_m: 0.07 # ThinkSmart View 横屏双 DMIC 实测物理间距（70mm = 0.07m）
   enc_enabled: true # 唤醒后 ASR 收音阶段启用 GTCRN 流式神经降噪（需 models/gtcrn_simple.onnx）
   barge_in_enabled: true # 思考或 TTS 播报期间允许唤醒词打断
   vad_threshold: 0.45 # Silero VAD 语音检测阈值（5 米远场推荐 0.35-0.50）

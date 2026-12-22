@@ -24,7 +24,8 @@ def verify_lan_pin(request: Request) -> None:
 
 class WifiConnectPayload(BaseModel):
     ssid: str
-    password: str
+    password: str = ""
+    hidden: bool = False
 
 
 class AudioOutputPayload(BaseModel):
@@ -64,9 +65,25 @@ async def set_brightness(percent: int = Body(..., embed=True)):
     return await hardware_service.set_brightness_async(percent)
 
 
+class VolumeStepPayload(BaseModel):
+    delta: int = 0
+    toggle_mute: bool = False
+
+
 @router.post("/volume", dependencies=[Depends(verify_lan_pin)])
 async def set_volume(percent: int = Body(..., embed=True)):
     return await hardware_service.set_volume_async(percent)
+
+
+@router.post("/volume/step", dependencies=[Depends(verify_lan_pin)])
+async def step_volume(
+    delta: int | None = None,
+    toggle_mute: bool | None = None,
+    body: VolumeStepPayload | None = Body(default=None),
+):
+    final_delta = delta if delta is not None else (body.delta if body else 0)
+    final_toggle = toggle_mute if toggle_mute is not None else (body.toggle_mute if body else False)
+    return await hardware_service.step_volume_async(delta=final_delta, toggle_mute=final_toggle)
 
 
 @router.post("/screen/sleep", dependencies=[Depends(verify_lan_pin)])
@@ -79,14 +96,24 @@ async def wake_screen():
     return await hardware_service.wake_screen()
 
 
+@router.post("/screen/activity", dependencies=[Depends(verify_lan_pin)])
+async def screen_activity(request: Request):
+    if _is_loopback(request):
+        hardware_service.note_activity()
+    return {"ok": True}
+
+
 @router.get("/wifi")
-async def list_wifi():
-    return {"networks": await hardware_service.list_wifi_async()}
+async def list_wifi(rescan: bool = False):
+    try:
+        return {"networks": await hardware_service.list_wifi_async(rescan=rescan)}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/wifi/connect", dependencies=[Depends(verify_lan_pin)])
 async def connect_wifi(body: WifiConnectPayload):
-    return await hardware_service.connect_wifi_async(body.ssid, body.password)
+    return await hardware_service.connect_wifi_async(body.ssid, body.password, hidden=body.hidden)
 
 
 @router.get("/bluetooth/devices")

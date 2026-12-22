@@ -36,6 +36,12 @@ async function triggerHalt() {
         <p class="mt-2 text-xs text-[var(--text-muted)]">
           平台：{{ store.systemInfo?.platform || "Unknown" }} · 传感器：{{ store.systemInfo?.proximity_backend || "-" }}
         </p>
+        <p class="mt-2 text-xs text-[var(--text-secondary)]">
+          接近值 {{ store.systemInfo?.proximity_raw ?? "待测" }} · 环境光 {{ store.systemInfo?.illuminance_raw ?? "待测" }} lx
+        </p>
+        <p v-if="store.systemInfo?.sensor_error" class="mt-1 text-xs text-amber-400">
+          {{ store.systemInfo.sensor_error }}
+        </p>
       </div>
 
       <div class="glass-card rounded-2xl p-4">

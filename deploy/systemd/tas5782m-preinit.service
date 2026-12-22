@@ -1,0 +1,17 @@
+[Unit]
+Description=TAS5782M silent chip warm-up (one-shot, pre-initializes DSP at login)
+After=wireplumber.service pipewire-pulse.service pipewire.service
+Requires=wireplumber.service pipewire.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+# Wait briefly for WirePlumber to finish binding the S16LE HiFi sink
+ExecStartPre=/bin/sleep 3
+# Stream 1.0s of pure silence (48kHz * 2ch * 2B = 192000 bytes) in S16LE so
+# TAS5782M exits standby (~546ms warmup) and stays in PLAY mode via
+# node.pause-on-idle=false, without playing audible "Front Left" speech at boot.
+ExecStart=/bin/bash -c 'dd if=/dev/zero bs=192000 count=1 status=none | paplay --raw --rate=48000 --channels=2 --format=s16le 2>/dev/null || true'
+
+[Install]
+WantedBy=default.target

@@ -82,6 +82,8 @@ export interface MusicState {
   duration: number;
   queue: Track[];
   queue_index: number;
+  liked_tracks?: Track[];
+  recent_tracks?: Track[];
 }
 
 export interface WeatherState {
@@ -131,10 +133,12 @@ export interface SystemInfo {
   platform: string;
   brightness: number;
   volume: number;
+  muted?: boolean;
   screen_on: boolean;
   proximity_backend: string;
   proximity_raw: number | null;
   illuminance_raw: number | null;
+  sensor_error?: string;
   storage: { total_mb: number; used_mb: number; free_mb: number };
 }
 
@@ -189,6 +193,18 @@ export const apiGet = <T>(path: string) => request<T>("GET", path);
 export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body);
 export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
+
+export interface OperationResult {
+  ok?: boolean;
+  error?: string | null;
+  stderr?: string;
+}
+
+export function requireOperationSuccess(result: OperationResult, fallback: string): void {
+  if (result.ok === false || result.error) {
+    throw new Error(result.error || result.stderr || fallback);
+  }
+}
 
 export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
   const resp = await fetch(path, { method: "POST", headers: buildAuthHeaders(), body: form });

@@ -197,7 +197,12 @@ async function triggerDeviceMic() {
   recordingMode.value = "device";
   store.setVoiceState({ state: "listening", text: "本机麦克风聆听中（支持流式实时出字）…" });
   try {
-    await apiPost("/api/voice/listen/start");
+    const res = await apiPost<{ ok?: boolean; error?: string; interrupted?: boolean; silent_dismiss?: boolean }>("/api/voice/listen/start");
+    if (res.ok === false && res.error && !res.interrupted && !res.silent_dismiss) {
+      store.setVoiceState({ state: "done", reply: res.error });
+    }
+  } catch (err) {
+    store.setVoiceState({ state: "done", reply: err instanceof Error ? err.message : "录音失败" });
   } finally {
     recordingMode.value = "none";
   }
@@ -213,7 +218,7 @@ async function submitCommand(text?: string) {
 function handleClose() {
   if (recordingMode.value === "browser") {
     void finishBrowserRecording(false);
-  } else if (recordingMode.value === "device") {
+  } else {
     void apiPost("/api/voice/listen/stop").catch(() => {});
     recordingMode.value = "none";
   }
