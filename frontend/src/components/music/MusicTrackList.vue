@@ -1,0 +1,103 @@
+<script setup lang="ts">
+import { Heart, Play } from "lucide-vue-next";
+import type { Track } from "../../api/client";
+import { usePlayerControls } from "../../composables/usePlayerControls";
+import { findDemoTrack } from "../../data/musicPreview";
+import { useMusicStore } from "../../stores/music";
+
+defineProps<{
+  title: string;
+  subtitle?: string;
+  tracks: Track[];
+  loading: boolean;
+}>();
+
+const musicStore = useMusicStore();
+const { formatClockDuration } = usePlayerControls();
+</script>
+
+<template>
+  <div class="space-y-4 pt-1">
+    <div class="flex items-center justify-between">
+      <div>
+        <h2 class="text-xl font-bold text-[var(--text-primary)]">{{ title }}</h2>
+        <p v-if="subtitle" class="mt-1 text-xs text-[var(--text-muted)]">{{ subtitle }}</p>
+      </div>
+
+      <button
+        v-if="tracks.length"
+        type="button"
+        @click="musicStore.playTrack(tracks[0], false)"
+        class="flex h-10 items-center gap-1.5 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white active:scale-95"
+      >
+        <Play :size="14" class="fill-current" />
+        <span>播放全部</span>
+      </button>
+    </div>
+
+    <div class="space-y-1.5">
+      <div
+        v-for="(song, idx) in tracks"
+        :key="song.id"
+        @click="musicStore.playTrack(song, false)"
+        class="flex cursor-pointer items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 transition-colors hover:bg-white/5"
+        :class="musicStore.music.track?.id === song.id ? 'glass-card-strong' : ''"
+      >
+        <div class="flex min-w-0 flex-1 items-center gap-3.5">
+          <span class="tabular-clock w-6 text-center text-xs text-[var(--text-muted)]">
+            {{ String(idx + 1).padStart(2, "0") }}
+          </span>
+          <div
+            class="h-11 w-11 shrink-0 overflow-hidden rounded-xl"
+            :style="
+              song.cover
+                ? {}
+                : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#fc3d49,#fb923c)' }
+            "
+          >
+            <img v-if="song.cover" :src="song.cover" alt="" class="h-full w-full object-cover" />
+          </div>
+          <div class="min-w-0">
+            <p
+              class="truncate text-sm font-medium"
+              :class="musicStore.music.track?.id === song.id ? 'text-[#fc3d49]' : 'text-[var(--text-primary)]'"
+            >
+              {{ song.name }}
+            </p>
+            <p class="truncate text-xs text-[var(--text-secondary)]">
+              {{ song.artists }} <span v-if="song.album">· {{ song.album }}</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-3">
+          <button
+            type="button"
+            @click.stop="musicStore.toggleLike(song)"
+            class="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10"
+          >
+            <Heart :size="16" :class="musicStore.isLiked(song.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
+          </button>
+          <span class="tabular-clock hidden w-12 text-right text-xs text-[var(--text-muted)] sm:inline">
+            {{ formatClockDuration(song.duration || findDemoTrack(song.id)?.duration, "--:--") }}
+          </span>
+          <button
+            type="button"
+            @click.stop="musicStore.playTrack(song, false)"
+            class="flex h-9 w-9 items-center justify-center rounded-full bg-[#fc3d49]/15 text-[#fc3d49]"
+            title="播放"
+          >
+            <Play :size="15" class="translate-x-0.5 fill-current" />
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="!tracks.length"
+        class="flex h-48 items-center justify-center text-sm text-[var(--text-muted)]"
+      >
+        {{ loading ? "加载中…" : "输入关键词按回车搜索歌曲" }}
+      </div>
+    </div>
+  </div>
+</template>

@@ -1,32 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import {
-  Bluetooth,
-  Calendar,
-  ChevronRight,
-  Clock3,
-  Compass,
-  Disc3,
-  Headphones,
-  Heart,
-  Home,
-  ListMusic,
-  Mic,
-  Pause,
-  Play,
-  QrCode,
-  RefreshCw,
-  Repeat,
-  Repeat1,
-  Search,
-  Shuffle,
-  SkipBack,
-  SkipForward,
-  Volume2,
-} from "lucide-vue-next";
+import { Calendar, ChevronRight, Headphones, Mic, Play, QrCode, RefreshCw, Search } from "lucide-vue-next";
 import { apiGet, type NetEasePlaylist, type Track } from "../api/client";
 import NetEaseQrPanel from "../components/NetEaseQrPanel.vue";
-import VinylDisc from "../components/VinylDisc.vue";
+import MusicDock from "../components/music/MusicDock.vue";
+import MusicSidebar, { type MusicSubView } from "../components/music/MusicSidebar.vue";
+import MusicTrackList from "../components/music/MusicTrackList.vue";
 import { usePlayerControls } from "../composables/usePlayerControls";
 import {
   DEMO_TRACKS,
@@ -36,16 +15,16 @@ import {
   type PlaylistCardItem,
 } from "../data/musicPreview";
 import { useAppStore } from "../stores/app";
+import { useMusicStore } from "../stores/music";
 
-const store = useAppStore();
-const { progressPct, playModeLabel, handleProgressBarSeek, formatClockDuration, formatPlayCount } = usePlayerControls();
+const appStore = useAppStore();
+const musicStore = useMusicStore();
+const { formatPlayCount } = usePlayerControls();
 
-type MusicSubView = "discover" | "search" | "daily" | "liked" | "recent" | "playlist" | "qr";
 const subView = ref<MusicSubView>("discover");
 const activePlaylistTitle = ref<string>("");
 const activePlaylistSongs = ref<Track[]>([]);
 const playlistLoading = ref(false);
-const showQueueDrawer = ref(false);
 
 const query = ref("");
 const searching = ref(false);
@@ -55,11 +34,19 @@ const searchNote = ref("");
 const featureCards = FEATURE_CARDS;
 
 const displayTrackList = computed<Track[]>(() => {
-  if (subView.value === "daily") return store.isDemoMusic ? DEMO_TRACKS : store.dailySongs;
-  if (subView.value === "liked") return store.likedTracks;
-  if (subView.value === "recent") return store.isDemoMusic ? store.music.queue : store.music.recent_tracks || [];
+  if (subView.value === "daily") return musicStore.isDemoMusic ? DEMO_TRACKS : musicStore.dailySongs;
+  if (subView.value === "liked") return musicStore.likedTracks;
+  if (subView.value === "recent") return musicStore.isDemoMusic ? musicStore.music.queue : musicStore.music.recent_tracks || [];
   if (subView.value === "playlist") return activePlaylistSongs.value;
   return searchResults.value;
+});
+
+const trackListTitle = computed(() => {
+  if (subView.value === "daily") return "每日歌曲推荐";
+  if (subView.value === "liked") return "我喜欢的音乐";
+  if (subView.value === "recent") return "最近播放";
+  if (subView.value === "playlist") return activePlaylistTitle.value || "精选歌单";
+  return "搜索结果";
 });
 
 async function doSearch() {
@@ -70,13 +57,13 @@ async function doSearch() {
   searchNote.value = "";
   try {
     const res = await apiGet<{ songs: Track[] }>(`/api/music/search?q=${encodeURIComponent(q)}`);
-    if (!store.isDemoMusic || res.songs?.length) {
+    if (!musicStore.isDemoMusic || res.songs?.length) {
       searchResults.value = res.songs || [];
       searchNote.value = searchResults.value.length ? "" : "没有找到匹配的歌曲";
       return;
     }
   } catch {
-    if (!store.isDemoMusic) {
+    if (!musicStore.isDemoMusic) {
       searchResults.value = [];
       searchNote.value = "搜索失败，请检查网络后重试";
       return;
@@ -97,16 +84,18 @@ async function doSearch() {
 }
 
 async function openFeatureCard(cardId: string, trackId: number) {
-  if (!store.isDemoMusic) {
+  if (!musicStore.isDemoMusic) {
     if (cardId === "daily") {
       subView.value = "daily";
     } else if (cardId === "heartbeat") {
       activePlaylistTitle.value = "心动模式";
-      activePlaylistSongs.value = [...new Map([...store.likedTracks, ...store.similarTracks].map((track) => [track.id, track])).values()];
+      activePlaylistSongs.value = [
+        ...new Map([...musicStore.likedTracks, ...musicStore.similarTracks].map((track) => [track.id, track])).values(),
+      ];
       subView.value = "playlist";
     } else if (cardId === "similar") {
       activePlaylistTitle.value = "相似歌曲";
-      activePlaylistSongs.value = store.similarTracks;
+      activePlaylistSongs.value = musicStore.similarTracks;
       subView.value = "playlist";
     } else if (cardId === "roam" || cardId === "radar") {
       activePlaylistTitle.value = cardId === "roam" ? "私人漫游" : "私人雷达";
@@ -126,7 +115,7 @@ async function openFeatureCard(cardId: string, trackId: number) {
     return;
   }
   const track = findDemoTrack(trackId);
-  if (track) void store.playTrack(track, false);
+  if (track) void musicStore.playTrack(track, false);
 }
 
 async function openRealPlaylist(pl: NetEasePlaylist) {
@@ -155,154 +144,17 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
   <section class="relative flex h-full w-full flex-col overflow-hidden">
     <!-- Upper Area: NetEase Left Sidebar + Main Scrollable Discovery/List Canvas -->
     <div class="flex min-h-0 flex-1 overflow-hidden">
-      <!-- NetEase-style Left Secondary Sidebar -->
-      <aside
-        class="hidden w-[252px] shrink-0 flex-col justify-between border-r border-[var(--border-subtle)] px-4 py-5 md:flex"
-        style="background: var(--music-sidebar)"
-      >
-        <div class="space-y-5 overflow-y-auto">
-          <!-- Brand Mark -->
-          <div class="flex items-center gap-3 px-2">
-            <div class="flex h-9 w-9 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-sm">
-              <Disc3 :size="20" />
-            </div>
-            <span class="text-base font-bold tracking-tight text-[var(--text-primary)]">网易云音乐</span>
-          </div>
-
-          <!-- Primary Nav -->
-          <div class="space-y-1.5">
-            <button
-              v-for="item in [
-                { key: 'discover', label: '推荐', icon: Home },
-                { key: 'search', label: '搜索发现', icon: Compass },
-              ]"
-              :key="item.key"
-              type="button"
-              @click="subView = item.key as MusicSubView"
-              class="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium transition-all"
-              :class="
-                subView === item.key
-                  ? 'bg-gradient-to-r from-[#fc3d49] to-[#ff546b] text-white shadow-sm'
-                  : 'text-[var(--text-secondary)] hover:bg-black/5 dark:hover:bg-white/5'
-              "
-            >
-              <component :is="item.icon" :size="20" />
-              <span>{{ item.label }}</span>
-            </button>
-          </div>
-
-          <!-- My Library -->
-          <div class="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">
-            <p class="px-3 pb-1 text-[16px] font-medium text-[var(--text-muted)]">我的</p>
-            <button
-              v-if="store.dailySongs.length"
-              type="button"
-              @click="subView = 'daily'"
-              class="flex h-11 w-full items-center gap-3 rounded-xl px-3 text-sm transition-colors"
-              :class="
-                subView === 'daily'
-                  ? 'bg-[var(--netease-red-soft)] font-semibold text-[#fc3d49]'
-                  : 'text-[var(--text-secondary)] hover:bg-white/5'
-              "
-            >
-              <Calendar :size="18" />
-              <span class="truncate">每日推荐</span>
-            </button>
-
-            <button
-              type="button"
-              @click="subView = 'liked'"
-              class="flex h-11 w-full items-center gap-3 rounded-xl px-3 text-sm transition-colors"
-              :class="
-                subView === 'liked'
-                  ? 'bg-[var(--netease-red-soft)] font-semibold text-[#fc3d49]'
-                  : 'text-[var(--text-secondary)] hover:bg-white/5'
-              "
-            >
-              <Heart :size="18" />
-              <span class="truncate">我喜欢的音乐</span>
-            </button>
-
-            <button
-              type="button"
-              @click="subView = 'recent'"
-              class="flex h-11 w-full items-center gap-3 rounded-xl px-3 text-sm transition-colors"
-              :class="
-                subView === 'recent'
-                  ? 'bg-[var(--netease-red-soft)] font-semibold text-[#fc3d49]'
-                  : 'text-[var(--text-secondary)] hover:bg-white/5'
-              "
-            >
-              <Clock3 :size="18" />
-              <span class="truncate">最近播放</span>
-            </button>
-          </div>
-
-          <!-- User Playlists (Real when logged in, fallback otherwise) -->
-          <div class="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">
-            <p class="px-3 pb-1 text-[16px] font-medium text-[var(--text-muted)]">
-              {{ store.userPlaylists.length ? "我的歌单" : "推荐歌单" }}
-            </p>
-            <template v-if="store.userPlaylists.length">
-              <button
-                v-for="pl in store.userPlaylists.slice(0, 6)"
-                :key="pl.id"
-                type="button"
-                @click="openRealPlaylist(pl)"
-                class="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs transition-colors"
-                :class="
-                  subView === 'playlist' && activePlaylistTitle === pl.name
-                    ? 'bg-[var(--netease-red-soft)] font-medium text-[#fc3d49]'
-                    : 'text-[var(--text-secondary)] hover:bg-white/5'
-                "
-              >
-                <img v-if="pl.cover" :src="pl.cover" alt="" class="h-8 w-8 shrink-0 rounded-lg object-cover" />
-                <span class="line-clamp-1">{{ pl.name }}</span>
-              </button>
-            </template>
-            <template v-else-if="store.isDemoMusic">
-              <button
-                v-for="pl in RECOMMEND_PLAYLISTS.slice(0, 3)"
-                :key="pl.id"
-                type="button"
-                @click="openDemoPlaylist(pl)"
-                class="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs transition-colors"
-                :class="
-                  subView === 'playlist' && activePlaylistTitle === pl.title
-                    ? 'bg-[var(--netease-red-soft)] font-medium text-[#fc3d49]'
-                    : 'text-[var(--text-secondary)] hover:bg-white/5'
-                "
-              >
-                <div class="h-8 w-8 shrink-0 rounded-lg" :style="{ background: pl.coverGradient }" />
-                <span class="line-clamp-1">{{ pl.title }}</span>
-              </button>
-            </template>
-          </div>
-        </div>
-
-        <!-- Bottom Account / QR Login Entry -->
-        <button
-          type="button"
-          @click="subView = 'qr'"
-          class="glass-card mt-3 flex h-11 items-center justify-center gap-2 rounded-xl px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-          :class="subView === 'qr' ? 'border-[#fc3d49]/50 text-[#fc3d49]' : ''"
-        >
-          <img
-            v-if="store.music.logged_in && store.music.user?.avatar_url"
-            :src="store.music.user.avatar_url"
-            alt=""
-            class="h-6 w-6 rounded-full object-cover"
-          />
-          <QrCode v-else :size="15" />
-          <span class="truncate">
-            {{ store.music.logged_in && store.music.user ? store.music.user.nickname : "扫码登录网易云" }}
-          </span>
-        </button>
-      </aside>
+      <MusicSidebar
+        :sub-view="subView"
+        :active-playlist-title="activePlaylistTitle"
+        @update:sub-view="subView = $event"
+        @open-real-playlist="openRealPlaylist"
+        @open-demo-playlist="openDemoPlaylist"
+      />
 
       <!-- Main Right Canvas -->
       <div class="flex min-w-0 flex-1 flex-col overflow-hidden" style="background: var(--music-canvas)">
-        <!-- Top Search & Account Bar -->
+        <!-- Top Search & Mobile Account Bar -->
         <header class="flex shrink-0 items-center justify-between gap-3 px-6 pt-5 pb-3">
           <form class="flex max-w-md flex-1 items-center gap-2" @submit.prevent="doSearch">
             <div class="glass-card flex h-10 flex-1 items-center gap-2 rounded-full px-3.5">
@@ -316,7 +168,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
             </div>
             <button
               type="button"
-              @click="store.openVoiceOverlay()"
+              @click="appStore.openVoiceOverlay()"
               class="glass-card flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] active:scale-95"
               title="语音点歌"
             >
@@ -324,29 +176,28 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
             </button>
           </form>
 
-          <!-- Compact mobile-only account button (sidebar is hidden below md) -->
           <button
             type="button"
             @click="subView = 'qr'"
             class="glass-card flex h-9 items-center gap-2 rounded-full px-3 text-xs text-[var(--text-secondary)] md:hidden"
           >
             <img
-              v-if="store.music.logged_in && store.music.user?.avatar_url"
-              :src="store.music.user.avatar_url"
+              v-if="musicStore.music.logged_in && musicStore.music.user?.avatar_url"
+              :src="musicStore.music.user.avatar_url"
               alt=""
               class="h-5 w-5 rounded-full object-cover"
             />
             <QrCode v-else :size="14" />
-            <span>{{ store.music.logged_in && store.music.user ? store.music.user.nickname : "扫码登录" }}</span>
+            <span>{{ musicStore.music.logged_in && musicStore.music.user ? musicStore.music.user.nickname : "扫码登录" }}</span>
           </button>
         </header>
 
         <!-- Error Toast -->
         <div
-          v-if="store.playError"
+          v-if="musicStore.playError"
           class="mx-6 mb-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-300"
         >
-          {{ store.playError }}
+          {{ musicStore.playError }}
         </div>
 
         <!-- Scrollable Content Body -->
@@ -374,9 +225,9 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                     :class="card.id === 'daily' ? 'text-slate-700' : 'text-white/95'"
                   >
                     {{
-                      card.id === "daily" && store.dailySongs.length
-                        ? store.dailySongs[0].artists
-                        : store.isDemoMusic ? card.title : card.badge
+                      card.id === "daily" && musicStore.dailySongs.length
+                        ? musicStore.dailySongs[0].artists
+                        : musicStore.isDemoMusic ? card.title : card.badge
                     }}
                   </p>
                 </div>
@@ -384,16 +235,26 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                 <div class="relative px-3 py-2.5 text-white" :style="{ background: card.footerBg }">
                   <p class="line-clamp-2 text-[16px] leading-relaxed font-medium text-white/95">
                     {{
-                      card.id === "daily" && store.dailySongs.length
-                        ? `每日推荐 | 从「${store.dailySongs[0].name}」听起`
-                        : store.isDemoMusic ? card.subtitle : card.id === "heartbeat" ? "我喜欢的音乐" : card.id === "similar" ? "根据当前歌曲推荐" : card.id === "roam" ? "登录后获取私人 FM" : card.id === "radar" ? "登录后获取雷达歌单" : "登录后获取每日推荐"
+                      card.id === "daily" && musicStore.dailySongs.length
+                        ? `每日推荐 | 从「${musicStore.dailySongs[0].name}」听起`
+                        : musicStore.isDemoMusic
+                          ? card.subtitle
+                          : card.id === "heartbeat"
+                            ? "我喜欢的音乐"
+                            : card.id === "similar"
+                              ? "根据当前歌曲推荐"
+                              : card.id === "roam"
+                                ? "登录后获取私人 FM"
+                                : card.id === "radar"
+                                  ? "登录后获取雷达歌单"
+                                  : "登录后获取每日推荐"
                     }}
                   </p>
                 </div>
               </button>
             </div>
 
-            <!-- Row 2: 推荐歌单 > (Real NetEase playlists when available, fallback demo otherwise) -->
+            <!-- Row 2: 推荐歌单 > -->
             <div>
               <div class="mb-3.5 flex items-center justify-between">
                 <span class="flex items-center gap-1 text-lg font-bold text-[var(--text-primary)]">
@@ -402,7 +263,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                 </span>
                 <button
                   type="button"
-                  @click="store.refreshMusic()"
+                  @click="musicStore.refreshMusic()"
                   class="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10"
                   title="刷新推荐"
                 >
@@ -410,13 +271,12 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                 </button>
               </div>
 
-              <!-- Real NetEase Recommended Playlists -->
               <div
-                v-if="store.recommendPlaylists.length"
+                v-if="musicStore.recommendPlaylists.length"
                 class="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5"
               >
                 <button
-                  v-for="pl in store.recommendPlaylists.slice(0, 10)"
+                  v-for="pl in musicStore.recommendPlaylists.slice(0, 10)"
                   :key="pl.id"
                   type="button"
                   @click="openRealPlaylist(pl)"
@@ -443,8 +303,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                 </button>
               </div>
 
-              <!-- Fallback Demo Playlists -->
-              <div v-else-if="store.isDemoMusic" class="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
+              <div v-else-if="musicStore.isDemoMusic" class="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
                 <button
                   v-for="pl in RECOMMEND_PLAYLISTS"
                   :key="pl.id"
@@ -486,262 +345,18 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
             <NetEaseQrPanel @done="subView = 'discover'" />
           </div>
 
-          <!-- 3. Track List View (Search / Daily / Liked / Recent / Playlist Detail) -->
-          <div v-else class="space-y-4 pt-1">
-            <div class="flex items-center justify-between">
-              <div>
-                <h2 class="text-xl font-bold text-[var(--text-primary)]">
-                  <span v-if="subView === 'daily'">每日歌曲推荐</span>
-                  <span v-else-if="subView === 'liked'">我喜欢的音乐</span>
-                  <span v-else-if="subView === 'recent'">最近播放</span>
-                  <span v-else-if="subView === 'playlist'">{{ activePlaylistTitle || "精选歌单" }}</span>
-                  <span v-else>搜索结果</span>
-                </h2>
-                <p v-if="searchNote && subView === 'search'" class="mt-1 text-xs text-[var(--text-muted)]">
-                  {{ searchNote }}
-                </p>
-              </div>
-
-              <button
-                v-if="displayTrackList.length"
-                type="button"
-                @click="store.playTrack(displayTrackList[0], false)"
-                class="flex h-10 items-center gap-1.5 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white active:scale-95"
-              >
-                <Play :size="14" class="fill-current" />
-                <span>播放全部</span>
-              </button>
-            </div>
-
-            <div class="space-y-1.5">
-              <div
-                v-for="(song, idx) in displayTrackList"
-                :key="song.id"
-                @click="store.playTrack(song, false)"
-                class="flex cursor-pointer items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 transition-colors hover:bg-white/5"
-                :class="store.music.track?.id === song.id ? 'glass-card-strong' : ''"
-              >
-                <div class="flex min-w-0 flex-1 items-center gap-3.5">
-                  <span class="tabular-clock w-6 text-center text-xs text-[var(--text-muted)]">
-                    {{ String(idx + 1).padStart(2, "0") }}
-                  </span>
-                  <div
-                    class="h-11 w-11 shrink-0 overflow-hidden rounded-xl"
-                    :style="
-                      song.cover
-                        ? {}
-                        : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#fc3d49,#fb923c)' }
-                    "
-                  >
-                    <img v-if="song.cover" :src="song.cover" alt="" class="h-full w-full object-cover" />
-                  </div>
-                  <div class="min-w-0">
-                    <p
-                      class="truncate text-sm font-medium"
-                      :class="store.music.track?.id === song.id ? 'text-[#fc3d49]' : 'text-[var(--text-primary)]'"
-                    >
-                      {{ song.name }}
-                    </p>
-                    <p class="truncate text-xs text-[var(--text-secondary)]">
-                      {{ song.artists }} <span v-if="song.album">· {{ song.album }}</span>
-                    </p>
-                  </div>
-                </div>
-
-                <div class="flex shrink-0 items-center gap-3">
-                  <button
-                    type="button"
-                    @click.stop="store.toggleLike(song)"
-                    class="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10"
-                  >
-                    <Heart :size="16" :class="store.isLiked(song.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
-                  </button>
-                  <span class="tabular-clock hidden w-12 text-right text-xs text-[var(--text-muted)] sm:inline">
-                    {{ formatClockDuration(song.duration || findDemoTrack(song.id)?.duration, "--:--") }}
-                  </span>
-                  <button
-                    type="button"
-                    @click.stop="store.playTrack(song, false)"
-                    class="flex h-9 w-9 items-center justify-center rounded-full bg-[#fc3d49]/15 text-[#fc3d49]"
-                    title="播放"
-                  >
-                    <Play :size="15" class="translate-x-0.5 fill-current" />
-                  </button>
-                </div>
-              </div>
-
-              <div
-                v-if="!displayTrackList.length"
-                class="flex h-48 items-center justify-center text-sm text-[var(--text-muted)]"
-              >
-                {{ searching || playlistLoading ? "加载中…" : "输入关键词按回车搜索歌曲" }}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Bottom Persistent NetEase Player Dock (Clicking bar switches to Vinyl Turntable view) -->
-    <footer
-      @click="store.vinylPlayerOpen = true"
-      class="relative z-20 flex h-[96px] shrink-0 cursor-pointer items-center justify-between border-t border-[var(--border-subtle)] px-5"
-      style="background: var(--music-dock)"
-      title="点击播放条展开黑胶唱盘与歌词"
-    >
-      <div
-        @click.stop="handleProgressBarSeek"
-        class="absolute inset-x-0 top-0 h-1.5 cursor-pointer bg-black/10 dark:bg-white/10"
-      >
-        <div
-          class="h-full bg-[#fc3d49] transition-all duration-300"
-          :style="{ width: `${progressPct}%` }"
-        />
-      </div>
-
-      <!-- Left: Rotating Mini Vinyl Disc + Track Title + Heart -->
-      <div class="flex min-w-0 flex-1 items-center gap-3.5">
-        <div class="group flex min-w-0 items-center gap-3.5 text-left">
-          <VinylDisc
-            :cover="store.music.track?.cover"
-            :gradient="store.currentTrackCoverGradient"
-            :playing="store.music.is_playing"
-            class="transition-transform group-hover:scale-105"
+          <!-- 3. Track List View -->
+          <MusicTrackList
+            v-else
+            :title="trackListTitle"
+            :subtitle="subView === 'search' ? searchNote : ''"
+            :tracks="displayTrackList"
+            :loading="searching || playlistLoading"
           />
-
-          <div class="min-w-0">
-            <div class="flex items-center gap-1.5">
-              <p class="truncate text-sm font-semibold text-[var(--text-primary)]">
-                {{ store.music.track?.name || "暂无播放" }}
-              </p>
-              <span
-                class="shrink-0 rounded border border-[#fc3d49]/40 px-1 text-[13px] font-semibold text-[#fc3d49]"
-              >
-                SQ
-              </span>
-            </div>
-            <p class="truncate text-xs text-[var(--text-secondary)]">
-              {{ store.music.track?.artists || "点击上方卡片开始播放" }}
-            </p>
-          </div>
         </div>
-
-        <button
-          type="button"
-          @click.stop="store.toggleLike(store.music.track)"
-          class="hidden h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10 sm:flex"
-        >
-          <Heart :size="20" :class="store.isLiked(store.music.track?.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''" />
-        </button>
-      </div>
-
-      <!-- Center: Transport Controls -->
-      <div class="flex shrink-0 items-center gap-4" @click.stop>
-        <button
-          type="button"
-          @click="store.cyclePlayMode()"
-          class="hidden h-10 w-10 items-center justify-center rounded-full hover:bg-white/10 active:scale-95 sm:flex"
-          :class="store.playMode === 'list' ? 'text-[var(--text-muted)]' : 'text-[#fc3d49]'"
-          :title="`播放模式：${playModeLabel}（点击切换）`"
-        >
-          <Repeat1 v-if="store.playMode === 'single'" :size="18" />
-          <Shuffle v-else-if="store.playMode === 'shuffle'" :size="18" />
-          <Repeat v-else :size="18" />
-        </button>
-
-        <button
-          type="button"
-          @click="store.prevTrack()"
-          class="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] active:scale-95"
-        >
-          <SkipBack :size="20" class="fill-current" />
-        </button>
-
-        <button
-          type="button"
-          @click="store.togglePlayPause()"
-          class="flex h-12 w-12 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-md shadow-[#fc3d49]/30 transition-transform active:scale-95"
-        >
-          <Pause v-if="store.music.is_playing" :size="20" />
-          <Play v-else :size="20" class="translate-x-0.5 fill-current" />
-        </button>
-
-        <button
-          type="button"
-          @click="store.nextTrack()"
-          class="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] active:scale-95"
-        >
-          <SkipForward :size="20" class="fill-current" />
-        </button>
-      </div>
-
-      <!-- Right: Lyrics ("词"), Queue Drawer, Bluetooth, Volume -->
-      <div class="flex flex-1 items-center justify-end gap-2">
-        <button
-          type="button"
-          @click.stop="store.vinylPlayerOpen = true"
-          class="flex h-9 w-9 items-center justify-center rounded-xl text-sm font-semibold text-[var(--text-secondary)] hover:bg-white/10 hover:text-[#fc3d49]"
-          title="黑胶与歌词"
-        >
-          词
-        </button>
-
-        <button
-          type="button"
-          @click.stop="showQueueDrawer = !showQueueDrawer"
-          class="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10"
-          :class="showQueueDrawer ? 'text-[#fc3d49]' : ''"
-          title="播放队列"
-        >
-          <ListMusic :size="18" />
-        </button>
-
-        <button
-          type="button"
-          @click.stop="store.settingsSection = 'audio'; store.activeTab = 'settings'"
-          class="hidden h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10 hover:text-[var(--accent)] sm:flex"
-          title="蓝牙音箱与音频输出"
-        >
-          <Bluetooth :size="17" />
-        </button>
-
-        <button
-          type="button"
-          @click.stop="store.settingsSection = 'audio'; store.activeTab = 'settings'"
-          class="hidden h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10 sm:flex"
-          title="音量设置"
-        >
-          <Volume2 :size="18" />
-        </button>
-      </div>
-    </footer>
-
-    <!-- Compact Floating Queue Drawer -->
-    <div
-      v-if="showQueueDrawer"
-      class="glass-card-strong absolute right-5 bottom-[88px] z-30 w-80 rounded-3xl p-4 shadow-2xl"
-    >
-      <div class="mb-3 flex items-center justify-between">
-        <h4 class="text-sm font-semibold text-[var(--text-primary)]">
-          播放队列 ({{ store.music.queue.length }})
-        </h4>
-        <button type="button" @click="showQueueDrawer = false" class="text-xs text-[var(--text-muted)]">
-          关闭
-        </button>
-      </div>
-      <div class="max-h-64 space-y-1.5 overflow-y-auto">
-        <button
-          v-for="(song, idx) in store.music.queue"
-          :key="song.id"
-          type="button"
-          @click="store.playTrack(song)"
-          class="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-white/10"
-          :class="idx === store.music.queue_index ? 'bg-[var(--netease-red-soft)] text-[#fc3d49]' : 'text-[var(--text-primary)]'"
-        >
-          <span class="truncate font-medium">{{ song.name }}</span>
-          <span class="ml-2 shrink-0 text-[var(--text-muted)]">{{ song.artists }}</span>
-        </button>
       </div>
     </div>
+
+    <MusicDock />
   </section>
 </template>

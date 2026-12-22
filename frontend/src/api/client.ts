@@ -7,6 +7,12 @@ export interface AppConfig {
     theme_mode: "ambient" | "auto_day_night";
     day_start_hour: number;
     night_start_hour: number;
+    standby_mode: "clock" | "photo_frame";
+    photo_interval_seconds: number;
+    photo_order: "shuffle" | "sequential";
+    photo_fit: "cover" | "contain";
+    photo_show_clock: boolean;
+    photo_show_weather: boolean;
   };
   weather: { city: string; latitude: number; longitude: number };
   screen: {
@@ -118,6 +124,22 @@ export interface BluetoothDevice {
   trusted: boolean;
 }
 
+export interface PhotoItem {
+  id: string;
+  filename: string;
+  url: string;
+  size_bytes: number;
+  mtime: number;
+}
+
+export interface PhotoGalleryState {
+  photos: PhotoItem[];
+  count: number;
+  total_bytes: number;
+  max_photos: number;
+  max_total_bytes: number;
+}
+
 export interface AudioSink {
   id: string;
   name: string;
@@ -179,7 +201,7 @@ export function getWsUrl(): string {
   return `${protocol}//${window.location.host}/ws${qs}`;
 }
 
-async function request<T>(method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown): Promise<T> {
+async function request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
   const resp = await fetch(path, {
     method,
     headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
@@ -193,6 +215,7 @@ export const apiGet = <T>(path: string) => request<T>("GET", path);
 export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body);
 export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
+export const apiDelete = <T>(path: string) => request<T>("DELETE", path);
 
 export interface OperationResult {
   ok?: boolean;

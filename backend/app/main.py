@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.http_client import close_http_client
-from app.routers import ha, music, system, voice, weather
+from app.routers import ha, music, photos, system, voice, weather
 from app.services.asr_client import asr_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
@@ -50,6 +50,7 @@ app.add_middleware(
 
 app.include_router(system.router, prefix="/api/system", tags=["system"])
 app.include_router(weather.router, prefix="/api/weather", tags=["weather"])
+app.include_router(photos.router, prefix="/api/photos", tags=["photos"])
 app.include_router(ha.router, prefix="/api/ha", tags=["home_assistant"])
 app.include_router(music.router, prefix="/api/music", tags=["music"])
 app.include_router(voice.router, prefix="/api/voice", tags=["voice"])

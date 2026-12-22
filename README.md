@@ -23,7 +23,7 @@ agent/
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 基础依赖含 NumPy，music / voice / hardware 可选组
 │   ├── config.example.yaml                # 默认配置模板（首次保存配置时生成 config.yaml）
-│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，22 项能力）
+│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，24 项能力）
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
@@ -36,7 +36,7 @@ agent/
 │       ├── config.py                      # Pydantic 配置模型、原子 PATCH 合并与订阅广播
 │       ├── http_client.py                 # 全局循环感知的共享 httpx.AsyncClient 连接池
 │       ├── ws_hub.py                      # WebSocket 实时事件广播中心
-│       ├── routers/                       # system / weather / ha / music / voice 路由
+│       ├── routers/                       # system / weather / photos / ha / music / voice 路由
 │       └── services/
 │           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
@@ -47,18 +47,22 @@ agent/
 │           ├── netease.py                 # 网易云音乐 pyncm 封装、SVG 二维码与会话持久化
 │           ├── mpv_player.py              # mpv 常驻 Unix Socket IPC 与引用计数 Audio Ducking
 │           ├── weather_service.py         # Open-Meteo 实时天气与免费城市地理编码
+│           ├── photo_service.py           # 电子相框本地相册管理（EXIF 纠偏、缩放压缩、原子落盘与路径隔离）
 │           ├── vcnl4200.py              # VCNL4200 芯片校验、PS/ALS 控制与 IIO 兼容
-│           ├── hardware.py                # 背光 / VCNL4200 / Wi-Fi / 蓝牙与音频输出统一协调 / 安全关机
+│           ├── hardware.py                # 硬件门面（背光 / VCNL4200 / 安全关机）与服务聚合
+│           ├── wifi_service.py            # NetworkManager Wi-Fi 扫描、原子切换回滚与系统级持久化
+│           ├── audio_routing.py           # PipeWire 音量、蓝牙 A2DP 音箱路由、双麦与 DMIC 增益守护
 │           └── ha_client.py               # 可选 Home Assistant REST 桥接（并发拉取 + TTL 缓存）
 ├── frontend/                              # Vue 3 + TypeScript + Vite + Tailwind CSS v4 + Pinia
 │   ├── package.json / vite.config.ts / tsconfig.json
 │   └── src/
 │       ├── api/client.ts                  # 同源 REST (GET/POST/PUT/PATCH/Upload) / WS 客户端
-│       ├── stores/app.ts                  # 精简全局状态树、双主题联动与局部配置同步
+│       ├── stores/                        # app.ts（系统底座/WS） / music.ts（播放与歌单） / photos.ts（相框相册）
 │       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
 │       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退引擎)
-│       ├── components/                    # NavRail / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
-│       │   └── settings/                  # 8 个职责单一的独立设置分栏子组件
+│       ├── components/                    # NavRail / PhotoFrameCanvas / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
+│       │   ├── music/                     # MusicSidebar / MusicTrackList / MusicDock 子组件
+│       │   └── settings/                  # 9 个职责单一的独立设置分栏子组件
 │       ├── views/                         # StandbyView / MusicView / SettingsView（增量脏分栏 PATCH 壳层）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
 └── deploy/                                # ThinkSmart View 真机部署模板（已真机验证）

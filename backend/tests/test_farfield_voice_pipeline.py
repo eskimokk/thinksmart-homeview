@@ -542,7 +542,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         from app.services.capability_registry import capability_registry
 
         caps = capability_registry.list_capabilities()
-        self.assertEqual(len(caps), 22)
+        self.assertEqual(len(caps), 24)
         self.assertEqual(capability_registry.match_fast_path("开启背景降噪"), ("voice_set_audio_options", {"enc_enabled": True}))
         self.assertEqual(capability_registry.match_fast_path("关闭语音打断"), ("voice_set_audio_options", {"barge_in_enabled": False}))
 

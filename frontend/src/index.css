@@ -27,6 +27,7 @@
 }
 
 :root {
+  color-scheme: dark;
   /* Apple macOS / Apple Music Neutral Graphite Dark Base (zero cold blue cast) */
   --bg-base: #111113;
   --surface: rgba(32, 32, 36, 0.54);
@@ -46,6 +47,7 @@
 }
 
 [data-theme="day"] {
+  color-scheme: light;
   /* Apple signature warm alabaster light mode (#f5f5f7) */
   --bg-base: #f5f5f7;
   --surface: rgba(255, 255, 255, 0.84);
@@ -61,6 +63,7 @@
 }
 
 [data-theme="night"] {
+  color-scheme: dark;
   /* Pure neutral low-glare dark mode (zero blue tint, bed-side friendly) */
   --bg-base: #0b0b0d;
   --surface: rgba(28, 28, 30, 0.78);
@@ -203,4 +206,21 @@ body {
 input,
 textarea {
   user-select: text;
+}
+
+/* Ensure native <select> and <option> always keep legible contrast on WebKitGTK & mobile browsers */
+select {
+  color: var(--text-primary);
+  background-color: #1c1c20;
+}
+
+select option {
+  color: #f5f5f7;
+  background-color: #1c1c20;
+}
+
+[data-theme="day"] select,
+[data-theme="day"] select option {
+  color: #1d1d1f;
+  background-color: #ffffff;
 }

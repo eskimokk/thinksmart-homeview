@@ -1,4 +1,4 @@
-import { defineStore } from "pinia";
+import { defineStore, storeToRefs } from "pinia";
 import { computed, ref, watch } from "vue";
 import {
   apiGet,
@@ -7,26 +7,21 @@ import {
   apiPut,
   clonePlain,
   getWsUrl,
-  requireOperationSuccess,
   type AppConfig,
   type DeepPartial,
   type HaEntity,
-  type MusicState,
-  type OperationResult,
-  type NetEasePlaylist,
-  type PlayMode,
+  type PhotoGalleryState,
   type SystemInfo,
-  type Track,
   type VoiceState,
   type WeatherState,
 } from "../api/client";
-import { DEMO_TRACKS, findDemoTrack, parseLrc, type DemoTrack, type LyricLine } from "../data/musicPreview";
-import { resolveTrackAmbientPalette } from "../utils/ambientPalette";
-import { BrowserAudioFallback } from "../utils/browserAudio";
+import { useMusicStore } from "./music";
+import { usePhotoStore } from "./photos";
 
 export type TabKey = "standby" | "music" | "settings";
 export type SettingsSectionKey =
   | "appearance"
+  | "standby"
   | "network"
   | "audio"
   | "netease"
@@ -35,14 +30,28 @@ export type SettingsSectionKey =
   | "voice"
   | "system";
 
-const LIKED_STORAGE_KEY = "thinksmart_liked_tracks";
-const PLAY_MODES: PlayMode[] = ["list", "single", "shuffle"];
-
 const DEFAULT_CONFIG: AppConfig = {
   server: { host: "0.0.0.0", port: 8765, lan_pin: "" },
-  ui: { orientation: "landscape", theme_mode: "ambient", day_start_hour: 7, night_start_hour: 19 },
+  ui: {
+    orientation: "landscape",
+    theme_mode: "ambient",
+    day_start_hour: 7,
+    night_start_hour: 19,
+    standby_mode: "clock",
+    photo_interval_seconds: 30,
+    photo_order: "shuffle",
+    photo_fit: "cover",
+    photo_show_clock: true,
+    photo_show_weather: true,
+  },
   weather: { city: "上海", latitude: 31.2304, longitude: 121.4737 },
-  screen: { brightness: 70, auto_sleep_seconds: 300, proximity_wake: true, proximity_threshold: 35, auto_brightness: false },
+  screen: {
+    brightness: 70,
+    auto_sleep_seconds: 300,
+    proximity_wake: true,
+    proximity_threshold: 35,
+    auto_brightness: false,
+  },
   home_assistant: { enabled: false, url: "", token: "", entities: [] },
   music: { mpv_socket: "/tmp/thinksmart-mpv.sock", duck_volume: 20, audio_device: "pipewire" },
   voice: {
@@ -72,20 +81,12 @@ const DEFAULT_CONFIG: AppConfig = {
   },
 };
 
-function loadInitialLikedTracks(): Track[] {
-  try {
-    const raw = localStorage.getItem(LIKED_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed as Track[];
-    }
-  } catch {
-    // ignore storage parse error
-  }
-  return DEMO_TRACKS.filter((t) => [1001, 1002, 1004].includes(t.id));
-}
-
 export const useAppStore = defineStore("app", () => {
+  const musicStore = useMusicStore();
+  const photoStore = usePhotoStore();
+  const musicRefs = storeToRefs(musicStore);
+  const photoRefs = storeToRefs(photoStore);
+
   const activeTab = ref<TabKey>("standby");
   const settingsSection = ref<SettingsSectionKey>("appearance");
   const now = ref<Date>(new Date());
@@ -94,56 +95,23 @@ export const useAppStore = defineStore("app", () => {
   const weather = ref<WeatherState | null>(null);
   const haEnabled = ref<boolean>(false);
   const haEntities = ref<HaEntity[]>([]);
-  const music = ref<MusicState>({
-    netease_available: false,
-    is_playing: false,
-    play_mode: "list",
-    track: DEMO_TRACKS[0],
-    position: 21,
-    duration: DEMO_TRACKS[0].duration,
-    queue: [...DEMO_TRACKS],
-    queue_index: 0,
-  });
-  const isDemoMusic = ref<boolean>(true);
-  const vinylPlayerOpen = ref<boolean>(false);
-  const likedTracks = ref<Track[]>(loadInitialLikedTracks());
-  const similarTracks = ref<Track[]>(DEMO_TRACKS.filter((t) => t.id !== DEMO_TRACKS[0].id));
-  const currentLyrics = ref<LyricLine[]>(parseLrc(DEMO_TRACKS[0].lyric));
-  const dailySongs = ref<Track[]>([]);
-  const userPlaylists = ref<NetEasePlaylist[]>([]);
-  const recommendPlaylists = ref<NetEasePlaylist[]>([]);
-  const playError = ref<string>("");
 
   const screenOn = ref<boolean>(true);
   const wsConnected = ref<boolean>(false);
-  const ambientPrimary = ref<string>(DEMO_TRACKS[0].accentPrimary);
-  const ambientSecondary = ref<string>(DEMO_TRACKS[0].accentSecondary);
   const voice = ref<VoiceState>({ visible: false, state: "idle", text: "", reply: "", actions: [] });
   const volumeHud = ref<{ visible: boolean; volume: number; muted: boolean }>({
     visible: false,
     volume: 65,
     muted: false,
   });
+
   let volumeHudTimer: number | null = null;
-
-  function showVolumeHud(volume: number, muted: boolean) {
-    volumeHud.value = { visible: true, volume, muted };
-    if (systemInfo.value) {
-      systemInfo.value = { ...systemInfo.value, volume, muted };
-    }
-    if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
-    volumeHudTimer = window.setTimeout(() => {
-      volumeHud.value = { ...volumeHud.value, visible: false };
-      volumeHudTimer = null;
-    }, 1800);
-  }
-
   let ws: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let clockTimer: number | null = null;
   let weatherTimer: number | null = null;
-  let lastActivitySent = 0;
   let haTimer: number | null = null;
+  let lastActivitySent = 0;
   let lifecycleRunning = false;
   let voiceHideTimer: number | null = null;
 
@@ -157,27 +125,8 @@ export const useAppStore = defineStore("app", () => {
     config.value.ui.theme_mode === "auto_day_night" ? (isDaytime.value ? "day" : "night") : "ambient",
   );
 
-  const playMode = computed<PlayMode>(() => music.value.play_mode || "list");
-
-  const browserAudio = new BrowserAudioFallback({
-    getMpvAvailable: () => Boolean(music.value.mpv_available),
-    getPlayMode: () => playMode.value,
-    onProgress: (pos, dur) => {
-      music.value.position = pos;
-      if (dur !== undefined) music.value.duration = dur;
-    },
-    onAdvance: () => void nextTrack(true),
-    onError: (msg) => (playError.value = msg),
-  });
-
-  const currentTrackCoverGradient = computed(() => {
-    const t = music.value.track;
-    if (!t) return "linear-gradient(135deg, #334155 0%, #0f172a 100%)";
-    return findDemoTrack(t.id)?.coverGradient || "linear-gradient(135deg, #38bdf8 0%, #f43f5e 100%)";
-  });
-
   watch(
-    [resolvedTheme, ambientPrimary, ambientSecondary],
+    [resolvedTheme, musicRefs.ambientPrimary, musicRefs.ambientSecondary],
     ([theme, primary, secondary]) => {
       const root = document.documentElement;
       root.dataset.theme = theme;
@@ -187,66 +136,23 @@ export const useAppStore = defineStore("app", () => {
     { immediate: true },
   );
 
-  function isLiked(trackId?: number): boolean {
-    return Boolean(trackId && likedTracks.value.some((t) => t.id === trackId));
-  }
-
-  async function toggleLike(track?: Track | null) {
-    if (!track) return;
-    if (!isDemoMusic.value) {
-      try {
-        const res = await apiPost<MusicState>("/api/music/favorite", { track, liked: !isLiked(track.id) });
-        likedTracks.value = res.liked_tracks || [];
-      } catch (err) {
-        playError.value = err instanceof Error ? err.message : "收藏更新失败";
-      }
-      return;
+  function showVolumeHud(volume: number, muted: boolean) {
+    volumeHud.value = { visible: true, volume, muted };
+    if (systemInfo.value) {
+      systemInfo.value = { ...systemInfo.value, volume, muted };
     }
-    likedTracks.value = isLiked(track.id)
-      ? likedTracks.value.filter((t) => t.id !== track.id)
-      : [track, ...likedTracks.value];
-    try {
-      localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(likedTracks.value));
-    } catch {
-      // ignore quota error
-    }
-  }
-
-  async function loadLyricsAndSimilar(track: Track | null) {
-    if (!track) {
-      currentLyrics.value = [];
-      similarTracks.value = [];
-      return;
-    }
-    const demo = findDemoTrack(track.id);
-    if (demo) {
-      currentLyrics.value = parseLrc(demo.lyric);
-      similarTracks.value = DEMO_TRACKS.filter((t) => t.id !== track.id);
-      return;
-    }
-    const [lyricRes, simRes] = await Promise.allSettled([
-      apiGet<{ lyric: string }>(`/api/music/lyric?id=${track.id}`),
-      apiGet<{ songs: Track[] }>(`/api/music/similar?id=${track.id}`),
-    ]);
-    if (music.value.track?.id !== track.id) return;
-    currentLyrics.value = lyricRes.status === "fulfilled" && lyricRes.value.lyric ? parseLrc(lyricRes.value.lyric) : [];
-    const sim = simRes.status === "fulfilled" ? simRes.value.songs || [] : [];
-    similarTracks.value = sim;
-  }
-
-  function updateAmbientFromTrack(track: Track | null) {
-    resolveTrackAmbientPalette(track, (primary, secondary) => {
-      if (music.value.track?.id !== track?.id) return;
-      ambientPrimary.value = primary;
-      ambientSecondary.value = secondary;
-    });
+    if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
+    volumeHudTimer = window.setTimeout(() => {
+      volumeHud.value = { ...volumeHud.value, visible: false };
+      volumeHudTimer = null;
+    }, 1800);
   }
 
   function reportDeviceActivity() {
     if (!["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname)) return;
-    const now = Date.now();
-    if (now - lastActivitySent < 1000) return;
-    lastActivitySent = now;
+    const ts = Date.now();
+    if (ts - lastActivitySent < 1000) return;
+    lastActivitySent = ts;
     void apiPost("/api/system/screen/activity").catch(() => {});
   }
 
@@ -284,6 +190,19 @@ export const useAppStore = defineStore("app", () => {
     await setThemeMode(config.value.ui.theme_mode === "ambient" ? "auto_day_night" : "ambient");
   }
 
+  async function setStandbyMode(mode: "clock" | "photo_frame") {
+    config.value.ui.standby_mode = mode;
+    try {
+      await patchConfig({ ui: { standby_mode: mode } });
+    } catch {
+      // local preview still updates even if backend is offline
+    }
+  }
+
+  async function toggleStandbyMode() {
+    await setStandbyMode(config.value.ui.standby_mode === "photo_frame" ? "clock" : "photo_frame");
+  }
+
   async function refreshSystemInfo() {
     try {
       const info = await apiGet<SystemInfo>("/api/system/info");
@@ -310,214 +229,6 @@ export const useAppStore = defineStore("app", () => {
     } catch {
       haEnabled.value = false;
       haEntities.value = [];
-    }
-  }
-
-  async function refreshNetEaseLibrary() {
-    const accountId = music.value.logged_in ? music.value.user?.user_id : undefined;
-    if (accountId === undefined) {
-      dailySongs.value = [];
-      userPlaylists.value = [];
-    }
-    try {
-      const rec = await apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/recommend");
-      recommendPlaylists.value = rec.playlists || [];
-    } catch {
-      // ignore
-    }
-    if (accountId !== undefined && music.value.logged_in && music.value.user?.user_id === accountId) {
-      try {
-        const [daily, pls] = await Promise.all([
-          apiGet<{ songs: Track[] }>("/api/music/daily"),
-          apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/playlists"),
-        ]);
-        if (music.value.logged_in && music.value.user?.user_id === accountId) {
-          dailySongs.value = daily.songs || [];
-          userPlaylists.value = pls.playlists || [];
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  async function refreshMusic() {
-    try {
-      const res = await apiGet<MusicState>("/api/music/status");
-      isDemoMusic.value = false;
-      const prevTrackId = music.value.track?.id;
-      music.value = res;
-      browserAudio.sync(music.value);
-      if (res.liked_tracks) {
-        likedTracks.value = res.liked_tracks;
-        const raw = localStorage.getItem(LIKED_STORAGE_KEY);
-        if (raw) {
-          try {
-            const previous = (JSON.parse(raw) as Track[]).filter((t) => !findDemoTrack(t.id));
-            if (previous.length) {
-              const imported = await apiPost<MusicState>("/api/music/favorites/import", previous);
-              likedTracks.value = imported.liked_tracks || [];
-              music.value.liked_tracks = likedTracks.value;
-            }
-            localStorage.removeItem(LIKED_STORAGE_KEY);
-          } catch {
-            // Preserve the original local data for retry.
-          }
-        }
-      }
-      if (music.value.track?.id !== prevTrackId) {
-        updateAmbientFromTrack(music.value.track);
-        await loadLyricsAndSimilar(music.value.track);
-      }
-      await refreshNetEaseLibrary();
-    } catch {
-      // Keep local preview playlist when backend offline
-    }
-  }
-
-  async function playTrack(track: Track | DemoTrack, openVinyl = false) {
-    playError.value = "";
-    if (!music.value.mpv_available) browserAudio.ensure();
-
-    let targetTrack: Track = track;
-    const demo = findDemoTrack(track.id);
-    if (demo && music.value.netease_available) {
-      try {
-        const q = `${track.name} ${track.artists}`.trim();
-        const searchRes = await apiGet<{ songs: Track[] }>(`/api/music/search?q=${encodeURIComponent(q)}`);
-        if (searchRes.songs?.length) targetTrack = searchRes.songs[0];
-      } catch {
-        // fallback to demo preview below
-      }
-    }
-
-    if (!findDemoTrack(targetTrack.id)) {
-      try {
-        const res = await apiPost<MusicState & OperationResult>("/api/music/play", targetTrack);
-        if (Array.isArray(res.queue)) {
-          music.value = { ...music.value, ...res };
-          browserAudio.sync(music.value);
-        }
-        requireOperationSuccess(res, "无法播放该歌曲");
-        isDemoMusic.value = false;
-        updateAmbientFromTrack(targetTrack);
-        await loadLyricsAndSimilar(targetTrack);
-        if (openVinyl) vinylPlayerOpen.value = true;
-        return;
-      } catch (err) {
-        playError.value = err instanceof Error ? err.message : "播放请求失败";
-        return;
-      }
-    }
-
-    if (!isDemoMusic.value) {
-      playError.value = "该曲目没有可用音源";
-      return;
-    }
-    const queue = [...music.value.queue];
-    let idx = queue.findIndex((t) => t.id === track.id);
-    if (idx === -1) {
-      queue.push(track);
-      idx = queue.length - 1;
-    }
-    music.value = {
-      ...music.value,
-      is_playing: true,
-      track,
-      position: demo && track.id === 1001 ? 21 : 0,
-      duration: demo?.duration ?? 210,
-      queue,
-      queue_index: idx,
-    };
-    updateAmbientFromTrack(track);
-    await loadLyricsAndSimilar(track);
-    if (openVinyl) vinylPlayerOpen.value = true;
-  }
-
-  async function togglePlayPause() {
-    playError.value = "";
-    if (!music.value.mpv_available) browserAudio.ensure();
-    if (music.value.track && findDemoTrack(music.value.track.id) && music.value.netease_available && !music.value.is_playing) {
-      await playTrack(music.value.track, false);
-      return;
-    }
-    if (!isDemoMusic.value) {
-      try {
-        const res = await apiPost<MusicState & OperationResult>("/api/music/toggle");
-        music.value = { ...music.value, ...res };
-        browserAudio.sync(music.value);
-        requireOperationSuccess(res, "播放状态更新失败");
-        return;
-      } catch (err) {
-        playError.value = err instanceof Error ? err.message : "播放状态更新失败";
-        return;
-      }
-    }
-    music.value.is_playing = !music.value.is_playing;
-  }
-
-  async function cyclePlayMode() {
-    const next = PLAY_MODES[(PLAY_MODES.indexOf(playMode.value) + 1) % PLAY_MODES.length];
-    music.value.play_mode = next;
-    if (!isDemoMusic.value) {
-      try {
-        const res = await apiPost<MusicState>("/api/music/mode", { mode: next });
-        music.value = { ...music.value, ...res };
-      } catch {
-        await refreshMusic();
-      }
-    }
-  }
-
-  async function stepTrack(direction: 1 | -1, autoAdvance = false) {
-    playError.value = "";
-    if (!isDemoMusic.value) {
-      try {
-        const res = await apiPost<MusicState & OperationResult>(direction === 1 ? "/api/music/next" : "/api/music/prev");
-        music.value = { ...music.value, ...res };
-        browserAudio.sync(music.value);
-        requireOperationSuccess(res, "切歌失败");
-        if (music.value.track) {
-          updateAmbientFromTrack(music.value.track);
-          await loadLyricsAndSimilar(music.value.track);
-        }
-        return;
-      } catch (err) {
-        playError.value = err instanceof Error ? err.message : "切歌失败";
-        return;
-      }
-    }
-    const len = music.value.queue.length;
-    if (!len) return;
-    let nextIdx: number;
-    if (autoAdvance && playMode.value === "single") {
-      nextIdx = Math.max(0, music.value.queue_index);
-    } else if (playMode.value === "shuffle" && len > 1) {
-      const candidates = music.value.queue.map((_, i) => i).filter((i) => i !== music.value.queue_index);
-      nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-    } else {
-      nextIdx = (music.value.queue_index + direction + len) % len;
-    }
-    await playTrack(music.value.queue[nextIdx]);
-  }
-
-  const nextTrack = (autoAdvance = false) => stepTrack(1, autoAdvance);
-  const prevTrack = () => stepTrack(-1, false);
-
-  async function seekPosition(seconds: number) {
-    const target = Math.max(0, Math.min(music.value.duration || 1, seconds));
-    if (isDemoMusic.value) {
-      music.value.position = target;
-      return;
-    }
-    try {
-      const res = await apiPost<MusicState & OperationResult>("/api/music/seek", { seconds: target });
-      music.value = { ...music.value, ...res };
-      requireOperationSuccess(res, "播放进度调整失败");
-      browserAudio.seek(res.position);
-      playError.value = "";
-    } catch (err) {
-      playError.value = err instanceof Error ? err.message : "播放进度调整失败";
     }
   }
 
@@ -599,7 +310,12 @@ export const useAppStore = defineStore("app", () => {
         return;
       }
       const reply = res.reply || res.error || "";
-      setVoiceState({ state: "done", text: trimmed, reply: res.tts_error ? `${reply}（${res.tts_error}）` : reply, actions: res.actions || [] });
+      setVoiceState({
+        state: "done",
+        text: trimmed,
+        reply: res.tts_error ? `${reply}（${res.tts_error}）` : reply,
+        actions: res.actions || [],
+      });
       await refreshSystemInfo();
     } catch (err) {
       setVoiceState({
@@ -616,7 +332,14 @@ export const useAppStore = defineStore("app", () => {
       ws = new WebSocket(getWsUrl());
       ws.onopen = () => {
         wsConnected.value = true;
-        void Promise.all([refreshConfig(), refreshSystemInfo(), refreshWeather(), refreshHa(), refreshMusic()]);
+        void Promise.all([
+          refreshConfig(),
+          refreshSystemInfo(),
+          refreshWeather(),
+          refreshHa(),
+          musicStore.refreshMusic(),
+          photoStore.refreshPhotos(),
+        ]);
       };
       ws.onclose = () => {
         wsConnected.value = false;
@@ -632,18 +355,7 @@ export const useAppStore = defineStore("app", () => {
               systemInfo.value = { ...systemInfo.value, screen_on: on, brightness: msg.payload.brightness };
             }
           } else if (msg.type === "music") {
-            const prevId = music.value.track?.id;
-            const previousLogin = music.value.logged_in;
-            isDemoMusic.value = false;
-            music.value = { ...music.value, ...(msg.payload as unknown as MusicState) };
-            if (music.value.liked_tracks) likedTracks.value = music.value.liked_tracks;
-            browserAudio.sync(music.value);
-            if (previousLogin !== music.value.logged_in) void refreshNetEaseLibrary();
-            if (typeof msg.payload.error === "string") playError.value = msg.payload.error;
-            if (music.value.track?.id !== prevId) {
-              updateAmbientFromTrack(music.value.track);
-              void loadLyricsAndSimilar(music.value.track);
-            }
+            musicStore.applyMusicEvent(msg.payload);
           } else if (msg.type === "voice") {
             const p = msg.payload as Partial<VoiceState>;
             setVoiceState({ ...p, state: p.state || "done" });
@@ -662,7 +374,13 @@ export const useAppStore = defineStore("app", () => {
             const p = msg.payload as { tab?: TabKey; settings_section?: SettingsSectionKey; vinyl_open?: boolean };
             if (p.tab) activeTab.value = p.tab;
             if (p.settings_section) settingsSection.value = p.settings_section;
-            if (typeof p.vinyl_open === "boolean") vinylPlayerOpen.value = p.vinyl_open;
+            if (typeof p.vinyl_open === "boolean") musicStore.vinylPlayerOpen = p.vinyl_open;
+          } else if (msg.type === "photos") {
+            photoStore.applyPhotoGallery(msg.payload as unknown as PhotoGalleryState);
+          } else if (msg.type === "photo_control") {
+            photoStore.handlePhotoControl(
+              msg.payload as { action?: "next" | "prev" | "select"; photo_id?: string },
+            );
           }
         } catch {
           // ignore malformed event
@@ -689,22 +407,26 @@ export const useAppStore = defineStore("app", () => {
 
   function startLifecycle() {
     lifecycleRunning = true;
-    void Promise.all([refreshConfig(), refreshSystemInfo(), refreshWeather(), refreshHa(), refreshMusic()]);
+    void Promise.all([
+      refreshConfig(),
+      refreshSystemInfo(),
+      refreshWeather(),
+      refreshHa(),
+      musicStore.refreshMusic(),
+      photoStore.refreshPhotos(),
+    ]);
     connectWebSocket();
 
     clockTimer = window.setInterval(() => {
       now.value = new Date();
-      if (isDemoMusic.value && music.value.is_playing && music.value.duration > 0) {
-        if (music.value.position + 1 >= music.value.duration) {
-          void nextTrack(true);
-        } else {
-          music.value.position = Number((music.value.position + 1).toFixed(1));
-        }
-      }
+      musicStore.tickDemoPlayback();
     }, 1000);
 
     weatherTimer = window.setInterval(() => void refreshWeather(), 15 * 60 * 1000);
-    haTimer = window.setInterval(() => { void refreshHa(); void refreshSystemInfo(); }, 15000);
+    haTimer = window.setInterval(() => {
+      void refreshHa();
+      void refreshSystemInfo();
+    }, 15000);
     window.addEventListener("pointerdown", reportDeviceActivity, { passive: true });
   }
 
@@ -731,26 +453,29 @@ export const useAppStore = defineStore("app", () => {
     weather,
     haEnabled,
     haEntities,
-    music,
-    playMode,
-    isDemoMusic,
-    vinylPlayerOpen,
-    likedTracks,
-    similarTracks,
-    currentLyrics,
-    dailySongs,
-    userPlaylists,
-    recommendPlaylists,
-    playError,
-    currentTrackCoverGradient,
     screenOn,
     wsConnected,
     voice,
     volumeHud,
     isDaytime,
     resolvedTheme,
-    isLiked,
-    toggleLike,
+    // Re-exported domain refs/actions from music & photo stores for seamless backward compatibility
+    ...musicRefs,
+    ...photoRefs,
+    isLiked: musicStore.isLiked,
+    toggleLike: musicStore.toggleLike,
+    refreshMusic: musicStore.refreshMusic,
+    refreshNetEaseLibrary: musicStore.refreshNetEaseLibrary,
+    playTrack: musicStore.playTrack,
+    togglePlayPause: musicStore.togglePlayPause,
+    cyclePlayMode: musicStore.cyclePlayMode,
+    nextTrack: musicStore.nextTrack,
+    prevTrack: musicStore.prevTrack,
+    seekPosition: musicStore.seekPosition,
+    updateAmbientFromTrack: musicStore.updateAmbientFromTrack,
+    applyPhotoGallery: photoStore.applyPhotoGallery,
+    refreshPhotos: photoStore.refreshPhotos,
+    // System actions
     startLifecycle,
     stopLifecycle,
     reconnectWebSocket,
@@ -759,17 +484,11 @@ export const useAppStore = defineStore("app", () => {
     patchConfig,
     setThemeMode,
     toggleThemeMode,
+    setStandbyMode,
+    toggleStandbyMode,
     refreshSystemInfo,
     refreshWeather,
     refreshHa,
-    refreshMusic,
-    refreshNetEaseLibrary,
-    playTrack,
-    togglePlayPause,
-    cyclePlayMode,
-    nextTrack,
-    prevTrack,
-    seekPosition,
     sleepScreen,
     wakeScreen,
     toggleHaEntity,
@@ -777,6 +496,5 @@ export const useAppStore = defineStore("app", () => {
     openVoiceOverlay,
     closeVoiceOverlay,
     sendVoiceText,
-    updateAmbientFromTrack,
   };
 });

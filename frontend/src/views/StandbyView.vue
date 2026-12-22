@@ -10,6 +10,7 @@ import {
   Thermometer,
 } from "lucide-vue-next";
 import VinylDisc from "../components/VinylDisc.vue";
+import PhotoFrameCanvas from "../components/PhotoFrameCanvas.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -38,7 +39,8 @@ async function toggleMusic(event: Event) {
 </script>
 
 <template>
-  <section class="flex h-full w-full flex-col justify-between p-6 md:p-10">
+  <PhotoFrameCanvas v-if="store.config.ui.standby_mode === 'photo_frame'" />
+  <section v-else class="flex h-full w-full flex-col justify-between p-6 md:p-10">
     <!-- Top subtle status bar -->
     <header class="flex items-center justify-end text-xs text-[var(--text-secondary)]">
       <div class="flex items-center gap-2">

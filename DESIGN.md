@@ -137,6 +137,7 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 * **REST 路由**：
   * **系统与硬件**：`GET/PUT/PATCH /api/system/config`（`PATCH` 支持原子局部合并并自动同步所有端与运行时订阅者）、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/volume/step`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`POST /api/system/screen/activity`（本机触控活动）、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
   * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询）
+  * **电子相框相册**：`GET /api/photos`、`POST /api/photos/upload`（支持多图上传，Pillow 自动 EXIF 纠偏并缩放至长边 `≤1600px` JPEG 85%，上限 200 张 / 150 MB）、`DELETE /api/photos/{photo_id}`、`DELETE /api/photos`、`POST /api/photos/control`（`next` / `prev` / `select`）、`GET /api/photos/file/{filename}`（带 `immutable` 缓存头）
   * **Home Assistant**：`GET /api/ha/status`、`POST /api/ha/call`
   * **网易云音乐**：`GET /api/music/status`、`GET /api/music/qr/new`、`GET /api/music/qr/check`、`POST /api/music/logout`、`GET /api/music/search`、`GET /api/music/lyric`、`GET /api/music/similar`、`GET /api/music/daily`、`GET /api/music/personal-fm`、`GET /api/music/radar`、`GET /api/music/playlists`、`GET /api/music/playlist/{id}`、`GET /api/music/recommend`、`POST /api/music/play`、`POST /api/music/queue/add`、`POST /api/music/favorite`、`POST /api/music/favorites/import`、`POST /api/music/seek`、`POST /api/music/mode`、`POST /api/music/next`、`POST /api/music/prev`、`POST /api/music/toggle`、`POST /api/music/stop`
   * **语音与 TTS**：`GET /api/voice/status`、`GET /api/voice/tools`、`GET /api/voice/capabilities`、`POST /api/voice/command`、`POST /api/voice/listen/start`、`POST /api/voice/listen/stop`、`POST /api/voice/audio`、`POST /api/voice/wake-ack/regenerate`、`POST /api/voice/asr-ack/regenerate`
@@ -147,6 +148,8 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
   * `volume`：`{"volume", "muted"}`（物理音量键与设置页同步触发顶部 Apple 风格音量胶囊 HUD）
   * `config`：完整最新 `AppConfig`
   * `ui`：`{"tab", "settings_section", "vinyl_open"}`（语音控制界面导航）
+  * `photos`：`{"photos", "count", "total_bytes", "max_photos", "max_total_bytes"}`（相册增删后全端实时同步）
+  * `photo_control`：`{"action": "next|prev|select", "photo_id"}`（语音或手机远程切图控制）
 
 ---
 
@@ -156,5 +159,5 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 | :--- | :---: | :--- |
 | **M1 — 底座与 Apple 风横屏 UI** | ✅ 已完成 | Vue 3 + FastAPI 同源托管、Apple 风格双主题、8 分栏独立设置页、Open-Meteo 天气与常用城市即时切换、WebSocket 同步。 |
 | **M2 — 网易云与智能家居闭环** | ✅ 已完成 | 网易云主界面 + 全屏黑胶唱盘与同步歌词、矢量二维码登录与会话持久化、蓝牙音箱/音频输出 API 与 UI、HA 桥接。 |
-| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 22 项元数据驱动。 |
+| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 24 项元数据驱动。 |
 | **M4 — ThinkSmart View 真机上机与调优** | 🔄 进行中 | 干净刷回 `rickx/ubuntu-thinksmart` → 卸载 KDE 释放 eMMC + 开 1 GB zram → 部署 `deploy/` 模板 → 跑 `m0-smoke-test.sh` 验证 `greetd+sway+WebKitGTK 6.0`、VCNL4200 用户态控制或 IIO、S16LE 双麦音频、蓝牙音箱与 24 小时稳定性。 |

@@ -31,6 +31,8 @@ class VoiceAgent:
             "system_get_time": self._tool_system_get_time,
             "ui_navigate": self._tool_ui_navigate,
             "ui_set_theme_mode": self._tool_ui_set_theme_mode,
+            "ui_set_standby_mode": self._tool_ui_set_standby_mode,
+            "photo_frame_control": self._tool_photo_frame_control,
             "display_set_brightness": self._tool_display_set_brightness,
             "display_sleep": self._tool_display_sleep,
             "display_wake": self._tool_display_wake,
@@ -100,6 +102,23 @@ class VoiceAgent:
         await config_store.patch({"ui": {"theme_mode": mode}})
         label = "专辑封面氛围光" if mode == "ambient" else "日夜自动切换"
         return {"ok": True, "theme_mode": mode, "spoken": f"已切换为{label}模式。"}
+
+    async def _tool_ui_set_standby_mode(self, args: dict[str, Any]) -> dict[str, Any]:
+        mode = str(args.get("mode", "photo_frame"))
+        if mode not in ("clock", "photo_frame"):
+            return {"ok": False, "error": f"不支持的待机模式: {mode}"}
+        await config_store.patch({"ui": {"standby_mode": mode}})
+        await ws_hub.broadcast("ui", {"tab": "standby"})
+        label = "电子相框" if mode == "photo_frame" else "时钟与天气"
+        return {"ok": True, "standby_mode": mode, "spoken": f"已切换为{label}待机模式。"}
+
+    async def _tool_photo_frame_control(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "next"))
+        if action not in ("next", "prev"):
+            return {"ok": False, "error": f"不支持的相框操作: {action}"}
+        await ws_hub.broadcast("photo_control", {"action": action, "photo_id": ""})
+        spoken = "已切换到下一张照片。" if action == "next" else "已切换到上一张照片。"
+        return {"ok": True, "action": action, "spoken": spoken}
 
     async def _tool_display_set_brightness(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("delta") is not None:

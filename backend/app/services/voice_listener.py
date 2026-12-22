@@ -52,29 +52,18 @@ def _kws_signature(cfg: AppConfig) -> tuple[Any, ...]:
     return (vc.enabled, vc.kws_enabled, vc.wake_word, vc.wake_word_pinyin, vc.kws_threshold, vc.kws_model_dir)
 
 
-def _default_pipewire_source_is_aec() -> bool:
-    """Checks whether PipeWire's current default source is `thinksmart_aec_mic`."""
-    import subprocess
-
-    for cmd in (["pactl", "get-default-source"], ["wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@"]):
-        try:
-            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=1.5)
-            if "thinksmart_aec_mic" in out:
-                return True
-        except Exception:
-            continue
-    return False
-
-
 def _select_input_device_and_channels() -> tuple[int | None, int, bool]:
-    """Returns (device_idx, channels, using_aec_mic). Prefers 2ch PipeWire `thinksmart_aec_mic` on Linux."""
+    """Returns (device_idx, channels, using_aec_mic). Prefers 2ch PipeWire ALSA bridge on Linux.
+
+    PipeWire echo-cancel is intentionally disabled on ThinkSmart View (Qualcomm q6asm-dai),
+    so using_aec_mic stays False unless explicitly overridden in tests or future AEC hardware.
+    """
     if not HAS_SOUNDDEVICE:
         return None, 1, False
     try:
         devices = sd.query_devices()
         if platform.system() == "Linux":
             # PipeWire-ALSA preserves the UCM HiFi routing and resamples to 16 kHz.
-            pw_is_aec = _default_pipewire_source_is_aec()
             for preferred in ("pipewire", "pulse", "default"):
                 for idx, dev in enumerate(devices):
                     max_ch = int(dev.get("max_input_channels", 0))
@@ -84,7 +73,7 @@ def _select_input_device_and_channels() -> tuple[int | None, int, bool]:
                                 continue
                             try:
                                 sd.check_input_settings(device=idx, channels=channels, samplerate=SAMPLE_RATE, dtype="float32")
-                                return idx, channels, pw_is_aec
+                                return idx, channels, False
                             except Exception:
                                 continue
 

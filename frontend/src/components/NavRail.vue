@@ -1,15 +1,31 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Clock, Disc3, Mic, Moon, Settings, Sparkles, Sun, SunMoon } from "lucide-vue-next";
+import { Clock, Disc3, Image, Mic, Moon, Settings, Sparkles, Sun, SunMoon } from "lucide-vue-next";
 import { useAppStore, type TabKey } from "../stores/app";
 
 const store = useAppStore();
 
-const navItems: Array<{ key: TabKey; label: string; icon: typeof Clock }> = [
-  { key: "standby", label: "待机", icon: Clock },
+const navItems = computed<Array<{ key: TabKey; label: string; icon: typeof Clock; title?: string }>>(() => [
+  {
+    key: "standby",
+    label: store.config.ui.standby_mode === "photo_frame" ? "相框" : "待机",
+    icon: store.config.ui.standby_mode === "photo_frame" ? Image : Clock,
+    title:
+      store.activeTab === "standby"
+        ? "再次点击可快速切换 时钟 ↔ 电子相框"
+        : "回到待机主屏",
+  },
   { key: "music", label: "音乐", icon: Disc3 },
   { key: "settings", label: "设置", icon: Settings },
-];
+]);
+
+function handleNavClick(key: TabKey) {
+  if (key === "standby" && store.activeTab === "standby") {
+    void store.toggleStandbyMode();
+    return;
+  }
+  store.activeTab = key;
+}
 
 const themeMeta = computed(() => {
   if (store.config.ui.theme_mode === "ambient") {
@@ -47,7 +63,8 @@ const themeMeta = computed(() => {
         v-for="item in navItems"
         :key="item.key"
         type="button"
-        @click="store.activeTab = item.key"
+        :title="item.title"
+        @click="handleNavClick(item.key)"
         class="flex h-16 w-[80px] flex-col items-center justify-center gap-1.5 rounded-2xl transition-colors md:h-[82px] md:w-[84px]"
         :class="
           store.activeTab === item.key

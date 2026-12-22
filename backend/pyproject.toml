@@ -16,6 +16,7 @@ dependencies = [
     "python-multipart>=0.0.12",
     "websockets>=13.0",
     "numpy>=1.26.0",
+    "pillow>=10.4.0",
 ]
 
 [project.optional-dependencies]

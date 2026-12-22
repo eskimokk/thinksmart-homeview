@@ -8,6 +8,12 @@ ui:
   theme_mode: "ambient" # "ambient" | "auto_day_night"
   day_start_hour: 7
   night_start_hour: 19
+  standby_mode: "clock" # "clock" | "photo_frame"
+  photo_interval_seconds: 30 # 电子相框轮播间隔（秒，0 表示手动固定）
+  photo_order: "shuffle" # "shuffle" | "sequential"
+  photo_fit: "cover" # "cover"（铺满屏幕）| "contain"（完整显示）
+  photo_show_clock: true
+  photo_show_weather: true
 
 weather:
   city: "上海"

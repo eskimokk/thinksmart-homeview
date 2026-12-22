@@ -23,11 +23,39 @@ watch(
 
 let mediaStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
-let processor: ScriptProcessorNode | null = null;
+let workletNode: AudioWorkletNode | null = null;
+let silentGain: GainNode | null = null;
 let pcmChunks: Float32Array[] = [];
 let speechDetected = false;
 let silenceMs = 0;
 let elapsedMs = 0;
+
+const PCM_WORKLET_SOURCE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buf = new Float32Array(2048);
+    this._offset = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    let idx = 0;
+    while (idx < ch.length) {
+      const take = Math.min(ch.length - idx, this._buf.length - this._offset);
+      this._buf.set(ch.subarray(idx, idx + take), this._offset);
+      this._offset += take;
+      idx += take;
+      if (this._offset >= this._buf.length) {
+        this.port.postMessage(this._buf.slice());
+        this._offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("thinksmart-pcm-capture", PcmCaptureProcessor);
+`;
 
 function encodeWav16k(samples: Float32Array, inputSampleRate: number): Blob {
   const targetRate = 16000;
@@ -67,8 +95,13 @@ function encodeWav16k(samples: Float32Array, inputSampleRate: number): Blob {
 }
 
 function cleanupBrowserMic() {
-  processor?.disconnect();
-  processor = null;
+  if (workletNode) {
+    workletNode.port.onmessage = null;
+    workletNode.disconnect();
+    workletNode = null;
+  }
+  silentGain?.disconnect();
+  silentGain = null;
   void audioCtx?.close();
   audioCtx = null;
   mediaStream?.getTracks().forEach((t) => t.stop());
@@ -138,8 +171,21 @@ async function toggleBrowserMic() {
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioCtx = new AudioContext();
+    if (!audioCtx.audioWorklet) {
+      throw new Error("当前浏览器不支持 AudioWorklet 录音");
+    }
+    const workletUrl = URL.createObjectURL(new Blob([PCM_WORKLET_SOURCE], { type: "application/javascript" }));
+    try {
+      await audioCtx.audioWorklet.addModule(workletUrl);
+    } finally {
+      URL.revokeObjectURL(workletUrl);
+    }
+
     const source = audioCtx.createMediaStreamSource(mediaStream);
-    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    workletNode = new AudioWorkletNode(audioCtx, "thinksmart-pcm-capture");
+    silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+
     pcmChunks = [];
     speechDetected = false;
     silenceMs = 0;
@@ -148,16 +194,18 @@ async function toggleBrowserMic() {
 
     store.setVoiceState({ state: "listening", text: "请说话（说完自动停顿识别）…" });
 
-    const chunkMs = (4096 / audioCtx.sampleRate) * 1000;
-    processor.onaudioprocess = (ev) => {
+    const sampleRate = audioCtx.sampleRate;
+    workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
       if (recordingMode.value !== "browser") return;
-      const data = ev.inputBuffer.getChannelData(0);
-      pcmChunks.push(new Float32Array(data));
+      const data = ev.data;
+      if (!data || !data.length) return;
+      pcmChunks.push(data);
 
       let sum = 0;
       for (let i = 0; i < data.length; i += 1) sum += data[i] * data[i];
       const rms = Math.sqrt(sum / data.length);
       audioLevel.value = Math.min(1, rms * 8);
+      const chunkMs = (data.length / sampleRate) * 1000;
       elapsedMs += chunkMs;
 
       if (rms > 0.018) {
@@ -172,8 +220,9 @@ async function toggleBrowserMic() {
       }
     };
 
-    source.connect(processor);
-    processor.connect(audioCtx.destination);
+    source.connect(workletNode);
+    workletNode.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
   } catch (err) {
     cleanupBrowserMic();
     recordingMode.value = "none";

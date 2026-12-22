@@ -93,7 +93,7 @@ capabilities:
           description: "目标主页面"
         settings_section:
           type: string
-          enum: ["appearance", "network", "audio", "netease", "weather", "home_assistant", "voice", "system"]
+          enum: ["appearance", "standby", "network", "audio", "netease", "weather", "home_assistant", "voice", "system"]
           description: "当 tab 为 settings 时可选指定设置子栏"
         vinyl_open:
           type: boolean
@@ -120,6 +120,52 @@ capabilities:
           type: string
           enum: ["ambient", "auto_day_night"]
       required: ["mode"]
+
+  - id: ui_set_standby_mode
+    module: appearance
+    title: "切换待机模式（时钟与天气 / 电子相框）"
+    ui_sync: "设置 → 待机与相框 → 待机显示模式 / 左侧栏待机按钮快切"
+    enabled_when: always
+    description: "切换待机主屏显示模式：'photo_frame' 为全屏电子相框轮播模式，'clock' 为超大时钟与天气模式。"
+    examples:
+      - "打开电子相框"
+      - "切换到相框模式"
+      - "切回时钟待机"
+    parameters:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: ["clock", "photo_frame"]
+      required: ["mode"]
+    fast_path_rules:
+      - pattern: "^(打开电子相框|打开相框|开启电子相框|切换到电子相框|切换电子相框|切换到相框模式|相框模式|电子相框)$"
+        args: { mode: "photo_frame" }
+      - pattern: "^(关闭电子相框|退出电子相框|切回时钟|切回时钟待机|时钟模式|退出相框)$"
+        args: { mode: "clock" }
+
+  - id: photo_frame_control
+    module: appearance
+    title: "切换电子相框照片（下一张 / 上一张）"
+    ui_sync: "待机电子相框 → 轻点画面左右切图"
+    enabled_when: always
+    description: "在电子相框模式下立即切换下一张或上一张照片。"
+    examples:
+      - "下一张照片"
+      - "换一张照片"
+      - "上一张照片"
+    parameters:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: ["next", "prev"]
+      required: ["action"]
+    fast_path_rules:
+      - pattern: "^(下一张照片|下一张图|换一张照片|换一张图|切换下一张照片)$"
+        args: { action: "next" }
+      - pattern: "^(上一张照片|上一张图|回上一张照片)$"
+        args: { action: "prev" }
 
   - id: display_set_brightness
     module: appearance

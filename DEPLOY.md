@@ -157,6 +157,7 @@ rsync -avz --delete \
   --exclude '.git/' \
   --exclude 'backend/.venv/' \
   --exclude 'backend/models/' \
+  --exclude 'backend/photos/' \
   --exclude 'backend/config.yaml' \
   --exclude 'backend/.netease_session' \
   --exclude 'backend/.music_state.json' \

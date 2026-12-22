@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { CloudSun, Cpu, Disc3, Home, Mic, Palette, Save, Volume2, Wifi } from "lucide-vue-next";
+import { CloudSun, Cpu, Disc3, Home, Image, Mic, Palette, Save, Volume2, Wifi } from "lucide-vue-next";
 import { clonePlain, getLanPin, setLanPin, type AppConfig, type DeepPartial } from "../api/client";
 import SettingsAppearanceSection from "../components/settings/SettingsAppearanceSection.vue";
 import SettingsAudioSection from "../components/settings/SettingsAudioSection.vue";
 import SettingsHaSection from "../components/settings/SettingsHaSection.vue";
 import SettingsNeteaseSection from "../components/settings/SettingsNeteaseSection.vue";
 import SettingsNetworkSection from "../components/settings/SettingsNetworkSection.vue";
+import SettingsStandbySection from "../components/settings/SettingsStandbySection.vue";
 import SettingsSystemSection from "../components/settings/SettingsSystemSection.vue";
 import SettingsVoiceSection from "../components/settings/SettingsVoiceSection.vue";
 import SettingsWeatherSection from "../components/settings/SettingsWeatherSection.vue";
@@ -16,6 +17,7 @@ const store = useAppStore();
 
 const menuItems: Array<{ key: SettingsSectionKey; label: string; icon: typeof Palette }> = [
   { key: "appearance", label: "外观与显示", icon: Palette },
+  { key: "standby", label: "待机与相框", icon: Image },
   { key: "network", label: "网络", icon: Wifi },
   { key: "audio", label: "声音与蓝牙", icon: Volume2 },
   { key: "netease", label: "网易云音乐", icon: Disc3 },
@@ -177,6 +179,11 @@ onMounted(() => {
       <div class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6">
         <SettingsAppearanceSection
           v-if="store.settingsSection === 'appearance'"
+          :draft="draft"
+          @notify="notice = $event"
+        />
+        <SettingsStandbySection
+          v-else-if="store.settingsSection === 'standby'"
           :draft="draft"
           @notify="notice = $event"
         />

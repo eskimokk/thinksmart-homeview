@@ -24,6 +24,12 @@ class UiConfig(BaseModel):
     theme_mode: Literal["ambient", "auto_day_night"] = "ambient"
     day_start_hour: int = Field(default=7, ge=0, le=23)
     night_start_hour: int = Field(default=19, ge=0, le=23)
+    standby_mode: Literal["clock", "photo_frame"] = "clock"
+    photo_interval_seconds: int = Field(default=30, ge=0, le=3600)
+    photo_order: Literal["shuffle", "sequential"] = "shuffle"
+    photo_fit: Literal["cover", "contain"] = "cover"
+    photo_show_clock: bool = True
+    photo_show_weather: bool = True
 
 
 class WeatherConfig(BaseModel):

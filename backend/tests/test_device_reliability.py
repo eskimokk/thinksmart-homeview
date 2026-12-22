@@ -85,7 +85,7 @@ class DeviceReliabilityTests(unittest.TestCase):
             bluetooth = {"id": "2", "name": "bluez_output.test", "is_default": False, "is_bluetooth": True, "mpv_device": "pipewire/bluez_output.test"}
             with (
                 patch("app.services.hardware.IS_LINUX", True),
-                patch.object(hw, "list_audio_sinks_async", AsyncMock(return_value=[builtin, bluetooth])),
+                patch.object(hw.audio, "list_audio_sinks_async", AsyncMock(return_value=[builtin, bluetooth])),
                 patch("app.services.hardware._run_cmd", AsyncMock(return_value=(0, "", ""))) as command,
                 patch("app.services.hardware.mpv_player.set_audio_device", AsyncMock(return_value={"ok": False, "error": "failed"})),
             ):
@@ -473,8 +473,8 @@ class DeviceReliabilityTests(unittest.TestCase):
 
             with (
                 patch("app.services.hardware.IS_LINUX", True),
-                patch.object(hw, "_saved_wifi_profiles", AsyncMock(return_value=[("Home", "old-uuid", True)])),
-                patch.object(hw, "_active_wifi_uuid", AsyncMock(side_effect=["old-uuid", None])),
+                patch.object(hw.wifi, "_saved_wifi_profiles", AsyncMock(return_value=[("Home", "old-uuid", True)])),
+                patch.object(hw.wifi, "_active_wifi_uuid", AsyncMock(side_effect=["old-uuid", None])),
                 patch("app.services.hardware._run_cmd", side_effect=command),
             ):
                 result = await hw.connect_wifi_async("Home", "bad-password")
@@ -498,9 +498,9 @@ class DeviceReliabilityTests(unittest.TestCase):
 
             with (
                 patch("app.services.hardware.IS_LINUX", True),
-                patch.object(hw, "_saved_wifi_profiles", AsyncMock(side_effect=[previous, connected])),
-                patch.object(hw, "_active_wifi_uuid", AsyncMock(side_effect=[None, "new-uuid"])),
-                patch.object(hw, "_persist_wifi_profile", AsyncMock(return_value="save failed")),
+                patch.object(hw.wifi, "_saved_wifi_profiles", AsyncMock(side_effect=[previous, connected])),
+                patch.object(hw.wifi, "_active_wifi_uuid", AsyncMock(side_effect=[None, "new-uuid"])),
+                patch.object(hw.wifi, "_persist_wifi_profile", AsyncMock(return_value="save failed")),
                 patch("app.services.hardware._run_cmd", side_effect=run) as command,
             ):
                 result = await hw.connect_wifi_async("Home", "password")
@@ -566,3 +566,34 @@ class DeviceReliabilityTests(unittest.TestCase):
             geo = asyncio.run(geocode_city("深圳"))
             self.assertIsNotNone(geo)
             self.assertEqual(geo[0], "深圳")
+
+    def test_photo_service_upload_dedup_path_guard_and_voice_capability(self):
+        from app.services.photo_service import PhotoService
+        from app.services.capability_registry import capability_registry
+
+        # 1x1 valid PNG bytes
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+            b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            svc = PhotoService(Path(root))
+            first = svc.save_uploaded_photo(tiny_png, "family.png")
+            dup = svc.save_uploaded_photo(tiny_png, "family_copy.png")
+            self.assertEqual(first["id"], dup["id"])
+            self.assertEqual(svc.list_photos()["count"], 1)
+            self.assertIsNotNone(svc.resolve_photo_path(first["id"]))
+            self.assertIsNone(svc.resolve_photo_path("../secret.yaml"))
+            self.assertTrue(svc.delete_photo(first["id"]))
+            self.assertEqual(svc.list_photos()["count"], 0)
+
+        # Verify SSOT voice fast-path for photo frame
+        hit_open = capability_registry.match_fast_path("打开电子相框")
+        self.assertIsNotNone(hit_open)
+        self.assertEqual(hit_open[0], "ui_set_standby_mode")
+        self.assertEqual(hit_open[1]["mode"], "photo_frame")
+        hit_next = capability_registry.match_fast_path("下一张照片")
+        self.assertIsNotNone(hit_next)
+        self.assertEqual(hit_next[0], "photo_frame_control")
+        self.assertEqual(hit_next[1]["action"], "next")

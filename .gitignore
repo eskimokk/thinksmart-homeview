@@ -2,6 +2,7 @@ backend/.venv/
 backend/models/
 backend/vendor/
 backend/config.yaml
+backend/photos/
 backend/.netease_session
 backend/.music_state.json
 backend/**/__pycache__/
