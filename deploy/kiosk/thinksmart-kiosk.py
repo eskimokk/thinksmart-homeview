@@ -78,7 +78,7 @@ class KioskApp(Gtk.Application):
 
     def do_activate(self) -> None:
         win = Gtk.ApplicationWindow(application=self)
-        win.set_title("ThinkSmart Desktop")
+        win.set_title("ThinkSmart HomeView")
         win.set_decorated(False)
         win.set_default_size(1280, 800)
         win.fullscreen()

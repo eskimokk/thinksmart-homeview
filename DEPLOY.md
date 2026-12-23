@@ -1,4 +1,4 @@
-# ThinkSmart View（CD-18781Y）本机部署指南（国内无 GitHub 专版）
+# ThinkSmart HomeView（ThinkSmart View CD-18781Y）本机部署指南（国内无 GitHub 专版）
 
 本指南面向 **Lenovo ThinkSmart View（APQ8053 ARM64 / 2 GB RAM / 8 GB eMMC / Ubuntu 24.04 ARM64）**，全程按**目标设备无法直连 `github.com`** 的前提设计：
 

@@ -39,7 +39,7 @@ async def lifespan(_app: FastAPI):
         await close_http_client()
 
 
-app = FastAPI(title="ThinkSmart Desktop Backend", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="ThinkSmart HomeView Backend", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -83,7 +83,7 @@ async def serve_spa(full_path: str):
     index_file = FRONTEND_DIST / "index.html"
     if not index_file.exists():
         return {
-            "service": "ThinkSmart Desktop Backend",
+            "service": "ThinkSmart HomeView Backend",
             "hint": "Frontend not built yet. Run `cd frontend && npm install && npm run build`, or use `npm run dev` on port 5173.",
         }
     candidate = (FRONTEND_DIST / full_path).resolve()

@@ -2,7 +2,7 @@
 trigger: always_on
 ---
 
-# ThinkSmart Desktop 文档与语音元数据强制同步规范
+# ThinkSmart HomeView 文档与语音元数据强制同步规范
 
 本项目采用 **单一事实源（Single Source of Truth）** 工程纪律：所有文档与语音交互元数据必须与代码和需求保持严格一致。
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# ThinkSmart Desktop
+# ThinkSmart HomeView
 
 **把闲置的 Lenovo ThinkSmart View（CD-18781Y）重塑为 Apple 风格极简个人智能桌面终端**
 
@@ -21,7 +21,7 @@
   <a href="#文档导航">文档导航</a>
 </p>
 
-<img src="./docs/assets/hero-thinksmart-desk.jpg" alt="ThinkSmart Desktop 真机桌面效果" width="100%" />
+<img src="./docs/assets/hero-thinksmart-desk.jpg" alt="ThinkSmart HomeView 真机桌面效果" width="100%" />
 
 </div>
 
@@ -31,7 +31,7 @@
 
 **Lenovo ThinkSmart View（CD-18781Y）** 拥有 8 英寸 `1280×800` IPS 触控屏、10W 扬声器、双数字麦克风阵列、红外接近/环境光传感器与双频 Wi-Fi + 蓝牙，在二手市场性价比极高；但它仅配备 **2 GB RAM / 8 GB eMMC**，原厂 Teams 系统已停服，刷入完整 Android 或 KDE/GNOME 桌面又会卡顿且撑爆存储。
 
-**ThinkSmart Desktop** 专为这块硬件从零裁剪打造：抛弃重型桌面环境、Electron 与 Rust 壳，采用 **`greetd` + `sway` + `WebKitGTK 6.0` + Vue 3 SPA + Python FastAPI** 的极简同源架构，在 2 GB 内存上实现了 **Apple Music / macOS 质感**的流畅横屏体验，集成了**网易云音乐（全屏黑胶唱盘与同步歌词）**、**远场双麦语音助手**、**电子相框**、**走近自动亮屏**与**可选 Home Assistant 控制**。
+**ThinkSmart HomeView** 专为这块硬件从零裁剪打造：抛弃重型桌面环境、Electron 与 Rust 壳，采用 **`greetd` + `sway` + `WebKitGTK 6.0` + Vue 3 SPA + Python FastAPI** 的极简同源架构，在 2 GB 内存上实现了 **Apple Music / macOS 质感**的流畅横屏体验，集成了**网易云音乐（全屏黑胶唱盘与同步歌词）**、**远场双麦语音助手**、**电子相框**、**走近自动亮屏**与**可选 Home Assistant 控制**。
 
 ---
 
@@ -278,7 +278,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 <summary>展开查看完整项目目录结构</summary>
 
 ```text
-agent/
+thinksmart-homeview/
 ├── README.md                              # 项目首页（特性、架构、本地运行与真机部署速查）
 ├── LICENSE                                # MIT 开源协议
 ├── DEPLOY.md                              # ThinkSmart View 真机完整部署手册（国内零 GitHub 专版）

@@ -1,4 +1,4 @@
-# ThinkSmart View 轻量级智能桌面 — 系统概要设计文档（交接版）
+# ThinkSmart HomeView — 系统概要设计文档（交接版）
 
 > **配套文档**：产品功能与交互边界见 `REQUIREMENTS.md`；本地运行与真机部署速查见 `README.md`；语音能力唯一事实源见 `backend/voice_capabilities.yaml`。
 

@@ -1,4 +1,4 @@
-# ThinkSmart View 轻量级智能桌面 — 产品需求文档（PRD）
+# ThinkSmart HomeView — 产品需求文档（PRD）
 
 > **文档状态**：定稿交接版（所有已废弃或变更的早期设想已彻底清除，本文档与 `DESIGN.md`、`backend/voice_capabilities.yaml` 保持严格一致）。
 
