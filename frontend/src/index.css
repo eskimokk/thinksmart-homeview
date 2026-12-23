@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* Only apply hover styles for real mouse pointers, preventing sticky :hover
+   highlights after touch taps on Wayland/WebKitGTK and mobile screens. */
+@custom-variant hover (html.can-hover &:hover);
+
 @theme {
   /* ThinkSmart View 8" 1280x800 far-field readability: +20% larger typography scale */
   --text-xs: 1.0625rem;
