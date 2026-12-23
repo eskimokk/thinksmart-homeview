@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { coverThumbnail } from "../utils/coverThumbnail";
+
 defineProps<{
   cover?: string;
   gradient: string;
@@ -14,14 +16,14 @@ defineProps<{
 <template>
   <div
     class="vinyl-disc vinyl-spinning flex shrink-0 items-center justify-center rounded-full"
-    :class="[sizeClass || 'h-12 w-12', paddingClass || 'p-2', { 'vinyl-paused': !playing }]"
+    :class="[sizeClass || 'h-12 w-12', paddingClass || 'p-2', { 'vinyl-paused': !playing, 'vinyl-large': showSpindle }]"
   >
     <div
       class="relative flex h-full w-full items-center justify-center overflow-hidden rounded-full"
       :class="showSpindle ? 'border-[3px] border-black/80 shadow-inner' : ''"
       :style="cover ? {} : { background: gradient }"
     >
-      <img v-if="cover" :src="cover" alt="" class="h-full w-full object-cover" />
+      <img v-if="cover" :src="coverThumbnail(cover, showSpindle ? 512 : 128)" alt="" decoding="async" class="h-full w-full object-cover" />
       <div v-else-if="title" class="flex flex-col items-center justify-center gap-7 px-4 text-center text-white">
         <span class="text-lg font-bold tracking-wide drop-shadow">{{ title }}</span>
         <span class="text-xs font-medium text-white/85 drop-shadow">{{ subtitle }}</span>

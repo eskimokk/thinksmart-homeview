@@ -88,7 +88,7 @@ async def serve_spa(full_path: str):
         }
     candidate = (FRONTEND_DIST / full_path).resolve()
     if full_path and candidate.is_file() and FRONTEND_DIST.resolve() in candidate.parents:
-        return FileResponse(candidate)
+        return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
     return FileResponse(
         index_file,
         headers={

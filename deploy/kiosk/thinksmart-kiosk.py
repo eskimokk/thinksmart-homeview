@@ -13,12 +13,20 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
 import sys
 import threading
 import urllib.request
 from urllib.parse import urlparse
 
 import gi
+
+# Direct invocation is the recovery path. The supervised launcher sets the
+# selected GPU environment before importing GTK/WebKit.
+if "THINKSMART_KIOSK_RENDERER" not in os.environ:
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
 
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
@@ -65,6 +73,8 @@ class KioskApp(Gtk.Application):
         self._probing = False
         self._retry_source_id: int | None = None
         self._loaded_main_app = False
+        heartbeat = os.environ.get("THINKSMART_KIOSK_HEARTBEAT")
+        self._heartbeat_file = Path(heartbeat) if heartbeat else None
 
     def do_activate(self) -> None:
         win = Gtk.ApplicationWindow(application=self)
@@ -86,14 +96,19 @@ class KioskApp(Gtk.Application):
         )
 
         webview = WebKit.WebView(network_session=session)
-        # Keep localStorage/cookies in data_dir, but disable HTTP disk cache so local SPA updates
-        # take effect immediately without stale WebKitCache blobs or unnecessary eMMC writes.
-        webview.get_context().set_cache_model(WebKit.CacheModel.DOCUMENT_VIEWER)
+        # Reuse a moderate number of artwork/thumbnail/static resources.
+        # The SPA HTML and API data bypass HTTP caching; Vite assets and photo
+        # URLs are versioned so an update cannot reuse an outdated resource.
+        webview.get_context().set_cache_model(WebKit.CacheModel.DOCUMENT_BROWSER)
         bg = Gdk.RGBA()
         bg.parse("#111113")
         webview.set_background_color(bg)
 
         settings = webview.get_settings()
+        gpu = os.environ.get("THINKSMART_KIOSK_RENDERER") == "gpu"
+        settings.set_hardware_acceleration_policy(
+            WebKit.HardwareAccelerationPolicy.ALWAYS if gpu else WebKit.HardwareAccelerationPolicy.NEVER
+        )
         settings.set_enable_developer_extras(False)
         settings.set_enable_smooth_scrolling(True)
         settings.set_enable_webaudio(True)
@@ -107,12 +122,49 @@ class KioskApp(Gtk.Application):
         webview.connect("web-process-terminated", self._on_web_process_terminated)
 
         self.webview = webview
+        if self._heartbeat_file is not None:
+            manager = webview.get_user_content_manager()
+            manager.register_script_message_handler("kioskHeartbeat", None)
+            manager.connect("script-message-received::kioskHeartbeat", self._on_heartbeat)
+            webview.connect("load-changed", self._on_load_changed)
+            GLib.timeout_add_seconds(5, self._request_heartbeat)
         win.set_child(webview)
         win.connect("destroy", lambda *_args: webview.try_close())
         win.present()
+        renderer = win.get_renderer()
+        print(
+            f"ThinkSmart kiosk: GTK={renderer.__gtype__.name if renderer else 'unknown'} "
+            f"WebKit={settings.get_hardware_acceleration_policy().value_nick}",
+            flush=True,
+        )
 
         webview.load_html(BOOT_SPLASH_HTML, self.url)
         self._schedule_probe(100)
+
+    def _on_heartbeat(self, *_args) -> None:
+        if self._heartbeat_file is not None:
+            self._heartbeat_file.touch()
+
+    def _request_heartbeat(self) -> bool:
+        if self.webview is not None:
+            # A successful load alone cannot detect the FD506 blank-viewport
+            # stall. Wait for two real frame callbacks when the view is visible.
+            self.webview.evaluate_javascript(
+                """(() => {
+                    const ack = () => window.webkit.messageHandlers.kioskHeartbeat.postMessage(1);
+                    if (document.visibilityState === 'hidden') {
+                        ack();
+                    } else {
+                        requestAnimationFrame(() => requestAnimationFrame(ack));
+                    }
+                })()""",
+                -1, None, None, None, None, None,
+            )
+        return True
+
+    def _on_load_changed(self, _webview: WebKit.WebView, event: WebKit.LoadEvent) -> None:
+        if event == WebKit.LoadEvent.FINISHED:
+            self._request_heartbeat()
 
     def _on_permission_request(self, _webview: WebKit.WebView, request: WebKit.PermissionRequest) -> bool:
         host = urlparse(self.url).hostname or ""

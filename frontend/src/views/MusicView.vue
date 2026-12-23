@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onActivated, ref, watch } from "vue";
 import { Calendar, ChevronRight, Headphones, Mic, Play, QrCode, RefreshCw, Search } from "lucide-vue-next";
 import { apiGet, type NetEasePlaylist, type Track } from "../api/client";
 import NetEaseQrPanel from "../components/NetEaseQrPanel.vue";
@@ -16,6 +16,7 @@ import {
 } from "../data/musicPreview";
 import { useAppStore } from "../stores/app";
 import { useMusicStore } from "../stores/music";
+import { coverThumbnail } from "../utils/coverThumbnail";
 
 const appStore = useAppStore();
 const musicStore = useMusicStore();
@@ -23,6 +24,7 @@ const { formatPlayCount } = usePlayerControls();
 
 const subView = ref<MusicSubView>("discover");
 const activePlaylistTitle = ref<string>("");
+const activePlaylistKey = ref("");
 const activePlaylistSongs = ref<Track[]>([]);
 const playlistLoading = ref(false);
 
@@ -30,6 +32,78 @@ const query = ref("");
 const searching = ref(false);
 const searchResults = ref<Track[]>([]);
 const searchNote = ref("");
+const lastSearchQuery = ref("");
+let searchGeneration = 0;
+let playlistGeneration = 0;
+
+// One reusable list view plus a bounded cache of data; avoid retaining a DOM
+// tree and decoded album artwork for every playlist/search on a 2 GB device.
+const MAX_CACHED_LISTS = 12;
+const LIST_CACHE_TTL = 5 * 60 * 1000;
+const listCache = new Map<string, { tracks: Track[]; fetchedAt: number }>();
+
+function readCache(key: string) {
+  const entry = listCache.get(key);
+  if (entry) {
+    listCache.delete(key);
+    listCache.set(key, entry);
+  }
+  return entry;
+}
+
+function saveCache(key: string, tracks: Track[]) {
+  listCache.delete(key);
+  listCache.set(key, { tracks, fetchedAt: Date.now() });
+  if (listCache.size > MAX_CACHED_LISTS) {
+    const oldest = listCache.keys().next().value;
+    if (oldest !== undefined) listCache.delete(oldest);
+  }
+}
+
+const scrollPanel = ref<HTMLElement | null>(null);
+const scrollPositions = new Map<string, number>();
+const scrollKey = computed(() => {
+  if (subView.value === "playlist") return activePlaylistKey.value;
+  if (subView.value === "search") return `search:${lastSearchQuery.value}`;
+  return subView.value;
+});
+
+function rememberScroll() {
+  if (appStore.activeTab !== "music" || !scrollPanel.value) return;
+  const key = scrollKey.value;
+  scrollPositions.delete(key);
+  scrollPositions.set(key, scrollPanel.value.scrollTop);
+  if (scrollPositions.size > MAX_CACHED_LISTS * 2) {
+    const oldest = scrollPositions.keys().next().value;
+    if (oldest !== undefined) scrollPositions.delete(oldest);
+  }
+}
+
+async function restoreScroll() {
+  const key = scrollKey.value;
+  await nextTick();
+  if (appStore.activeTab === "music" && scrollKey.value === key && scrollPanel.value) {
+    scrollPanel.value.scrollTop = scrollPositions.get(key) ?? 0;
+  }
+}
+
+watch(scrollKey, restoreScroll);
+onActivated(() => void restoreScroll());
+watch(
+  [() => musicStore.music.logged_in, () => musicStore.music.user?.user_id],
+  () => {
+    listCache.clear();
+    searchGeneration++;
+    playlistGeneration++;
+    searching.value = false;
+    playlistLoading.value = false;
+    searchResults.value = [];
+    activePlaylistSongs.value = [];
+    if (subView.value === "playlist" || subView.value === "search") {
+      subView.value = "discover";
+    }
+  },
+);
 
 const featureCards = FEATURE_CARDS;
 
@@ -52,24 +126,35 @@ const trackListTitle = computed(() => {
 async function doSearch() {
   const q = query.value.trim();
   if (!q) return;
+  const generation = ++searchGeneration;
+  const key = `search:${q}`;
+  lastSearchQuery.value = q;
   subView.value = "search";
-  searching.value = true;
+  const cached = readCache(key);
+  searchResults.value = cached?.tracks ?? [];
   searchNote.value = "";
+  if (cached && Date.now() - cached.fetchedAt < LIST_CACHE_TTL) {
+    searching.value = false;
+    return;
+  }
+  searching.value = true;
   try {
     const res = await apiGet<{ songs: Track[] }>(`/api/music/search?q=${encodeURIComponent(q)}`);
+    if (generation !== searchGeneration) return;
+    if (res.songs?.length) saveCache(key, res.songs);
     if (!musicStore.isDemoMusic || res.songs?.length) {
-      searchResults.value = res.songs || [];
-      searchNote.value = searchResults.value.length ? "" : "没有找到匹配的歌曲";
+      searchResults.value = res.songs?.length ? res.songs : cached?.tracks ?? [];
+      searchNote.value = res.songs?.length ? "" : cached?.tracks.length ? "显示上次搜索结果" : "没有找到匹配的歌曲";
       return;
     }
   } catch {
+    if (generation !== searchGeneration) return;
     if (!musicStore.isDemoMusic) {
-      searchResults.value = [];
-      searchNote.value = "搜索失败，请检查网络后重试";
+      searchNote.value = cached?.tracks.length ? "显示上次搜索结果" : "搜索失败，请检查网络后重试";
       return;
     }
   } finally {
-    searching.value = false;
+    if (generation === searchGeneration) searching.value = false;
   }
 
   const lowered = q.toLowerCase();
@@ -84,20 +169,25 @@ async function doSearch() {
 }
 
 async function openFeatureCard(cardId: string, trackId: number) {
+  const generation = ++playlistGeneration;
+  playlistLoading.value = false;
   if (!musicStore.isDemoMusic) {
     if (cardId === "daily") {
       subView.value = "daily";
     } else if (cardId === "heartbeat") {
+      activePlaylistKey.value = "feature:heartbeat";
       activePlaylistTitle.value = "心动模式";
       activePlaylistSongs.value = [
         ...new Map([...musicStore.likedTracks, ...musicStore.similarTracks].map((track) => [track.id, track])).values(),
       ];
       subView.value = "playlist";
     } else if (cardId === "similar") {
+      activePlaylistKey.value = "feature:similar";
       activePlaylistTitle.value = "相似歌曲";
       activePlaylistSongs.value = musicStore.similarTracks;
       subView.value = "playlist";
     } else if (cardId === "roam" || cardId === "radar") {
+      activePlaylistKey.value = `feature:${cardId}`;
       activePlaylistTitle.value = cardId === "roam" ? "私人漫游" : "私人雷达";
       activePlaylistSongs.value = [];
       subView.value = "playlist";
@@ -105,11 +195,11 @@ async function openFeatureCard(cardId: string, trackId: number) {
       try {
         const path = cardId === "roam" ? "/api/music/personal-fm" : "/api/music/radar";
         const res = await apiGet<{ songs: Track[] }>(path);
-        activePlaylistSongs.value = res.songs || [];
+        if (generation === playlistGeneration) activePlaylistSongs.value = res.songs || [];
       } catch {
-        activePlaylistSongs.value = [];
+        if (generation === playlistGeneration) activePlaylistSongs.value = [];
       } finally {
-        playlistLoading.value = false;
+        if (generation === playlistGeneration) playlistLoading.value = false;
       }
     }
     return;
@@ -119,19 +209,37 @@ async function openFeatureCard(cardId: string, trackId: number) {
 }
 
 async function openRealPlaylist(pl: NetEasePlaylist) {
+  const generation = ++playlistGeneration;
+  const key = `playlist:${pl.id}`;
+  activePlaylistKey.value = key;
   activePlaylistTitle.value = pl.name;
+  const cached = readCache(key);
+  activePlaylistSongs.value = cached?.tracks ?? [];
   subView.value = "playlist";
-  playlistLoading.value = true;
-  activePlaylistSongs.value = [];
-  try {
-    const res = await apiGet<{ songs: Track[] }>(`/api/music/playlist/${pl.id}`);
-    activePlaylistSongs.value = res.songs || [];
-  } finally {
+  if (cached && Date.now() - cached.fetchedAt < LIST_CACHE_TTL) {
     playlistLoading.value = false;
+    return;
+  }
+  playlistLoading.value = true;
+  try {
+    const res = await apiGet<{ playlist: unknown | null; songs: Track[] }>(`/api/music/playlist/${pl.id}`);
+    if (generation !== playlistGeneration) return;
+    if (res.playlist) {
+      const songs = res.songs || [];
+      saveCache(key, songs);
+      activePlaylistSongs.value = songs;
+    }
+  } catch {
+    // Keep the last successful list visible if the network is unavailable.
+  } finally {
+    if (generation === playlistGeneration) playlistLoading.value = false;
   }
 }
 
 function openDemoPlaylist(pl: PlaylistCardItem) {
+  playlistGeneration++;
+  playlistLoading.value = false;
+  activePlaylistKey.value = `demo:${pl.id}`;
   activePlaylistTitle.value = pl.title;
   activePlaylistSongs.value = pl.trackIds
     .map((id) => findDemoTrack(id))
@@ -201,9 +309,9 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
         </div>
 
         <!-- Scrollable Content Body -->
-        <div class="min-h-0 flex-1 overflow-y-auto px-6 pb-6">
+        <div ref="scrollPanel" class="min-h-0 flex-1 overflow-y-auto px-6 pb-6" @scroll.passive="rememberScroll">
           <!-- 1. Discover View -->
-          <div v-if="subView === 'discover'" class="space-y-6 pt-1">
+          <div v-show="subView === 'discover'" class="space-y-6 pt-1">
             <!-- Row 1: 5 Tall Feature Recommendation Cards -->
             <div class="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
               <button
@@ -283,7 +391,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                   class="group text-left transition-transform active:scale-[0.98]"
                 >
                   <div class="relative aspect-square w-full overflow-hidden rounded-2xl bg-black/20 shadow-sm">
-                    <img :src="pl.cover" alt="" class="h-full w-full object-cover" />
+                    <img :src="coverThumbnail(pl.cover, 256)" alt="" loading="lazy" decoding="async" class="h-full w-full object-cover" />
                     <span
                       v-if="pl.play_count"
                       class="absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-full bg-black/45 px-2 py-0.5 text-[14px] font-medium text-white"
@@ -341,18 +449,20 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
           </div>
 
           <!-- 2. QR Login / Account View -->
-          <div v-else-if="subView === 'qr'" class="flex h-full items-center justify-center">
+          <div v-if="subView === 'qr'" class="flex h-full items-center justify-center">
             <NetEaseQrPanel @done="subView = 'discover'" />
           </div>
 
           <!-- 3. Track List View -->
-          <MusicTrackList
-            v-else
-            :title="trackListTitle"
-            :subtitle="subView === 'search' ? searchNote : ''"
-            :tracks="displayTrackList"
-            :loading="searching || playlistLoading"
-          />
+          <KeepAlive>
+            <MusicTrackList
+              v-if="subView !== 'discover' && subView !== 'qr'"
+              :title="trackListTitle"
+              :subtitle="subView === 'search' ? searchNote : ''"
+              :tracks="displayTrackList"
+              :loading="subView === 'search' ? searching : subView === 'playlist' && playlistLoading"
+            />
+          </KeepAlive>
         </div>
       </div>
     </div>

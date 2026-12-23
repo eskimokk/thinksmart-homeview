@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, patch
 import numpy as np
 from fastapi.testclient import TestClient
 
+from app.config import VoiceConfig, config_store
 from app.main import app
 from app.services.audio_frontend import (
     DEFAULT_GTCRN_MODEL,
@@ -259,10 +260,18 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
     def test_07_kws_vs_asr_split_modes(self) -> None:
         fe = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.45)
         frame = np.column_stack((np.ones(1600, dtype=np.float32) * 0.01, np.ones(1600, dtype=np.float32) * 0.02))
+        self.assertEqual(VoiceConfig().kws_input_mode, "mono")
         self.assertEqual(len(fe.prepare_kws_streams(frame, mode="dual_channel")), 2)
         self.assertEqual(len(fe.prepare_kws_streams(frame, mode="mono")), 1)
         self.assertEqual(len(fe.prepare_kws_streams(frame, mode="broadside")), 1)
         self.assertEqual(fe.input_channels, 2)
+        # Selecting the left mic for KWS must still preserve the right
+        # channel in the wake pre-roll for post-wake DOA estimation.
+        fe.reset_kws_context()
+        frame[:, 0] = -0.01
+        left = fe.prepare_kws_streams(frame, mode="mono")
+        self.assertTrue(np.all(left[0] < 0))
+        np.testing.assert_array_equal(fe.ring_buffer.snapshot(), frame)
 
     def test_08_full_duplex_barge_in_cancels_turn1_and_keeps_duck_smooth(self) -> None:
         async def _scenario() -> None:
@@ -378,7 +387,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         self.assertIn("input_channels", af)
         self.assertIn("vad_backend", af)
         self.assertIn("barge_in_active", af)
-        self.assertEqual(af["kws_input_mode"], "dual_channel")
+        self.assertEqual(af["kws_input_mode"], config_store.config.voice.kws_input_mode)
         if DEFAULT_GTCRN_MODEL.exists():
             self.assertTrue(af["enc_model_ready"])
         if DEFAULT_SILERO_VAD_MODEL.exists():
@@ -545,6 +554,8 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         self.assertEqual(len(caps), 24)
         self.assertEqual(capability_registry.match_fast_path("开启背景降噪"), ("voice_set_audio_options", {"enc_enabled": True}))
         self.assertEqual(capability_registry.match_fast_path("关闭语音打断"), ("voice_set_audio_options", {"barge_in_enabled": False}))
+        self.assertEqual(capability_registry.match_fast_path("切换到左麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "mono"}))
+        self.assertEqual(capability_registry.match_fast_path("开启双麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "dual_channel"}))
 
     def test_15_preroll_lazy_asr_skips_cloud_on_silence_and_preserves_onset(self) -> None:
         async def _scenario() -> None:

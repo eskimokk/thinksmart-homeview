@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onDeactivated, ref } from "vue";
 import { HardDrive, Power, RotateCcw } from "lucide-vue-next";
 import { apiPost } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -8,6 +8,7 @@ defineProps<{ lanUrl: string }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 const confirmHalt = ref(false);
+onDeactivated(() => { confirmHalt.value = false; });
 
 const storagePercent = computed(() => {
   const s = store.systemInfo?.storage;

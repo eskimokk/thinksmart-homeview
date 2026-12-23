@@ -44,7 +44,7 @@ voice:
   wake_word: "你好小刘"
   wake_word_pinyin: "n ǐ h ǎo x iǎo l iú"
   kws_threshold: 0.25
-  kws_input_mode: "dual_channel" # "dual_channel" (推荐，双麦并行零盲区) | "mono" | "broadside"
+  kws_input_mode: "mono" # 左麦单路（默认，低 CPU）| "dual_channel" 双路并行 | "broadside" 双麦混合单路
   beamforming_enabled: true # 唤醒词 GCC-PHAT 锁方向 + 定向 Delay-and-Sum + 相干后滤波
   mic_distance_m: 0.07 # ThinkSmart View 横屏双 DMIC 实测物理间距（70mm = 0.07m）
   enc_enabled: true # 唤醒后 ASR 收音阶段启用 GTCRN 流式神经降噪（需 models/gtcrn_simple.onnx）

@@ -98,6 +98,21 @@ body {
   font-size: 22px;
 }
 
+/* Let WebKit dispatch taps without waiting for a second tap. Keep native
+   panning on scrollable lists and immediate pressed feedback on controls. */
+button, a, [role="button"], input[type="range"], select {
+  touch-action: manipulation;
+}
+
+button:not(:disabled):active, [role="button"]:active {
+  opacity: 0.7;
+  transition-duration: 0ms !important;
+}
+
+button, [role="button"] {
+  transition-duration: 90ms !important;
+}
+
 /* Apple Music–inspired warm, organic multi-point mesh ambient glow (zero navy/cyan bias) */
 .theme-bg-ambient {
   background-color: #161417;
@@ -105,8 +120,36 @@ body {
     radial-gradient(68% 82% at 14% 20%, rgba(var(--ambient-primary), 0.56) 0%, rgba(var(--ambient-primary), 0) 70%),
     radial-gradient(64% 76% at 86% 78%, rgba(var(--ambient-secondary), 0.48) 0%, rgba(var(--ambient-secondary), 0) 72%),
     radial-gradient(50% 58% at 52% 46%, rgba(var(--ambient-primary), 0.18) 0%, rgba(var(--ambient-secondary), 0) 75%),
-    linear-gradient(150deg, rgba(28, 25, 29, 0.72) 0%, rgba(16, 15, 18, 0.9) 100%);
-  transition: background-image 700ms ease, background-color 450ms ease;
+    linear-gradient(150deg, #1c191d 0%, #100f12 100%);
+}
+
+/* Pre-diffused low-res canvas cover wash (zero CSS filter:blur to avoid Adreno 506
+   tile artifacts). Soft radial scrim keeps center clock/typography crisp and layered. */
+.ambient-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition: opacity 400ms ease;
+}
+
+.ambient-cover canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  opacity: 0.24;
+}
+
+.ambient-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse 76% 70% at 50% 44%,
+    rgba(20, 18, 22, 0.08) 0%,
+    rgba(14, 13, 16, 0.36) 100%
+  );
 }
 
 .theme-bg-day {
@@ -114,7 +157,6 @@ body {
   background-image:
     radial-gradient(56% 66% at 14% 12%, rgba(255, 224, 198, 0.36) 0%, rgba(255, 224, 198, 0) 70%),
     radial-gradient(52% 62% at 86% 86%, rgba(242, 228, 236, 0.32) 0%, rgba(242, 228, 236, 0) 70%);
-  transition: background-color 400ms ease;
 }
 
 .theme-bg-night {
@@ -122,7 +164,6 @@ body {
   background-image:
     radial-gradient(50% 58% at 20% 18%, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0) 70%),
     radial-gradient(46% 54% at 82% 82%, rgba(255, 236, 220, 0.025) 0%, rgba(255, 236, 220, 0) 70%);
-  transition: background-color 400ms ease;
 }
 
 /* Immersive Vinyl Player Backdrop (Apple Music warm painterly wash) */
@@ -131,8 +172,7 @@ body {
   background-image:
     radial-gradient(66% 78% at 22% 24%, rgba(var(--ambient-primary), 0.62) 0%, rgba(var(--ambient-primary), 0) 72%),
     radial-gradient(60% 72% at 80% 76%, rgba(var(--ambient-secondary), 0.52) 0%, rgba(var(--ambient-secondary), 0) 74%),
-    linear-gradient(155deg, rgba(24, 22, 26, 0.72) 0%, rgba(14, 13, 16, 0.92) 100%);
-  transition: background-image 700ms ease;
+    linear-gradient(155deg, #18161a 0%, #0e0d10 100%);
 }
 
 /* Realistic glossy vinyl grooves without heavy images */
@@ -169,6 +209,15 @@ body {
   animation-play-state: paused;
 }
 
+/* Miniature records are static; reserve continuous animation for the
+   immersive player where the motion is actually visible. */
+.vinyl-disc:not(.vinyl-large) {
+  animation: none;
+  box-shadow:
+    0 3px 10px rgba(0, 0, 0, 0.35),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
 /* Soft top/bottom fade mask for scrolling lyrics */
 .lyric-mask {
   -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 16%, #000 84%, transparent 100%);
@@ -177,24 +226,32 @@ body {
 
 /* Apple-style translucent glass cards with crisp hairline top highlight */
 .glass-card {
-  background: var(--surface);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 45%),
+    var(--surface);
   border: 1px solid var(--border-subtle);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
 
 .glass-card-strong {
-  background: var(--surface-strong);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 50%),
+    var(--surface-strong);
   border: 1px solid var(--border-subtle);
   box-shadow:
-    0 8px 28px rgba(0, 0, 0, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    0 10px 28px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 [data-theme="day"] .glass-card {
+  background: var(--surface);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.035);
 }
 
 [data-theme="day"] .glass-card-strong {
+  background: var(--surface-strong);
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.065);
 }
 

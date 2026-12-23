@@ -4,6 +4,7 @@ import {
   Bluetooth,
   Heart,
   ListMusic,
+  LoaderCircle,
   Pause,
   Play,
   Repeat,
@@ -20,7 +21,7 @@ import { useMusicStore } from "../../stores/music";
 
 const appStore = useAppStore();
 const musicStore = useMusicStore();
-const { progressPct, playModeLabel, handleProgressBarSeek } = usePlayerControls();
+const { progressPct, playModeLabel, positionForDisplay, previewSeek, commitSeek, cancelSeek } = usePlayerControls();
 
 const showQueueDrawer = ref(false);
 
@@ -39,10 +40,17 @@ function openAudioSettings() {
     title="点击播放条展开黑胶唱盘与歌词"
   >
     <div
-      @click.stop="handleProgressBarSeek"
+      @click.stop
       class="absolute inset-x-0 top-0 h-1.5 cursor-pointer bg-black/10 dark:bg-white/10"
     >
-      <div class="h-full bg-[#fc3d49] transition-all duration-300" :style="{ width: `${progressPct}%` }" />
+      <div class="h-full bg-[#fc3d49]" :style="{ width: `${progressPct}%` }" />
+      <input
+        type="range" min="0" :max="musicStore.music.duration || 1" step="0.1"
+        :value="positionForDisplay" :disabled="!musicStore.music.duration"
+        aria-label="播放进度"
+        class="absolute inset-x-0 -top-2 h-6 w-full cursor-pointer opacity-0 touch-none"
+        @input="previewSeek" @change="commitSeek" @pointercancel="cancelSeek"
+      />
     </div>
 
     <!-- Left: Rotating Mini Vinyl Disc + Track Title + Heart -->
@@ -67,7 +75,7 @@ function openAudioSettings() {
             </span>
           </div>
           <p class="truncate text-xs text-[var(--text-secondary)]">
-            {{ musicStore.music.track?.artists || "点击上方卡片开始播放" }}
+            {{ musicStore.playbackPending && musicStore.pendingTrackId !== null ? "正在加载歌曲…" : musicStore.music.track?.artists || "点击上方卡片开始播放" }}
           </p>
         </div>
       </div>
@@ -108,7 +116,8 @@ function openAudioSettings() {
         @click="musicStore.togglePlayPause()"
         class="flex h-12 w-12 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-md shadow-[#fc3d49]/30 transition-transform active:scale-95"
       >
-        <Pause v-if="musicStore.music.is_playing" :size="20" />
+        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="20" class="animate-spin" />
+        <Pause v-else-if="musicStore.displayPlaying" :size="20" />
         <Play v-else :size="20" class="translate-x-0.5 fill-current" />
       </button>
 

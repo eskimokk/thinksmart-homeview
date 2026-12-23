@@ -99,6 +99,7 @@ export interface WeatherState {
   condition?: string;
   temp_max?: number;
   temp_min?: number;
+  stale?: boolean;
   error?: string;
 }
 
@@ -204,11 +205,22 @@ export function getWsUrl(): string {
 async function request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
   const resp = await fetch(path, {
     method,
+    cache: "no-store",
     headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (!resp.ok) throw new Error(`${method} ${path} failed (${resp.status})`);
+  if (!resp.ok) throw await responseError(resp, method, path);
   return resp.json() as Promise<T>;
+}
+
+async function responseError(resp: Response, method: string, path: string): Promise<Error> {
+  const fallback = `${method} ${path} failed (${resp.status})`;
+  try {
+    const data = await resp.json();
+    return new Error(typeof data.detail === "string" ? data.detail : fallback);
+  } catch {
+    return new Error(fallback);
+  }
 }
 
 export const apiGet = <T>(path: string) => request<T>("GET", path);
@@ -231,6 +243,6 @@ export function requireOperationSuccess(result: OperationResult, fallback: strin
 
 export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
   const resp = await fetch(path, { method: "POST", headers: buildAuthHeaders(), body: form });
-  if (!resp.ok) throw new Error(`POST ${path} failed (${resp.status})`);
+  if (!resp.ok) throw await responseError(resp, "POST", path);
   return resp.json() as Promise<T>;
 }

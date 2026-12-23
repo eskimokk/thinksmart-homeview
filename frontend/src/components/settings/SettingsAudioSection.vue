@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { onActivated, onDeactivated, onMounted, ref, watch } from "vue";
 import { Bluetooth, RefreshCw, Speaker, Volume2 } from "lucide-vue-next";
 import { apiGet, apiPost, requireOperationSuccess, type OperationResult, type AudioSink, type BluetoothDevice } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -89,9 +89,16 @@ async function selectAudioSink(sink: AudioSink) {
   }
 }
 
-onMounted(() => {
+function refreshAudioPanel() {
   if (store.systemInfo?.volume != null) volume.value = store.systemInfo.volume;
   void refreshBluetoothAndAudio();
+}
+let needsRefresh = false;
+onMounted(refreshAudioPanel);
+onDeactivated(() => { needsRefresh = true; });
+onActivated(() => {
+  if (needsRefresh) refreshAudioPanel();
+  needsRefresh = false;
 });
 watch(() => store.systemInfo?.volume, (value) => {
   if (value != null) volume.value = value;

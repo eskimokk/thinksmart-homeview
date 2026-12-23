@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+from app.config import config_store
+from app.services.hardware import hardware_service
+from app.ws_hub import ws_hub
 
 try:
     from PIL import Image, ImageOps
@@ -27,30 +35,22 @@ MAX_PHOTOS = 200
 MAX_TOTAL_BYTES = 150 * 1024 * 1024  # 150 MB cap to protect 8 GB eMMC
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per raw photo
 MAX_DIMENSION = 1600  # Crisp on 1280x800 while keeping ~150-250 KB/photo
-
-
-def _detect_raw_ext(data: bytes) -> str | None:
-    if data.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    return None
+MAX_DECODE_PIXELS = 40_000_000
 
 
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp = None
     try:
-        with tmp.open("wb") as f:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".photo-", delete=False) as f:
+            tmp = Path(f.name)
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _process_image_bytes(raw: bytes) -> tuple[bytes, str]:
@@ -60,35 +60,35 @@ def _process_image_bytes(raw: bytes) -> tuple[bytes, str]:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise ValueError("单张图片不能超过 20 MB")
 
-    if HAS_PIL and Image is not None and ImageOps is not None:
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                img = ImageOps.exif_transpose(img)
-                if img.mode not in ("RGB", "L"):
-                    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
-                        rgba = img.convert("RGBA")
-                        bg = Image.new("RGB", rgba.size, (17, 17, 19))
-                        bg.paste(rgba, mask=rgba.split()[-1])
-                        img = bg
-                    else:
-                        img = img.convert("RGB")
-                elif img.mode == "L":
-                    img = img.convert("RGB")
+    if not HAS_PIL or Image is None or ImageOps is None:
+        raise ValueError("图片处理组件 Pillow 未安装")
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format not in ("JPEG", "PNG", "WEBP"):
+                raise ValueError("仅支持 JPG / PNG / WebP 图片格式")
+            if img.format == "JPEG":
+                img.draft("RGB", (MAX_DIMENSION, MAX_DIMENSION))
+            if img.width * img.height > MAX_DECODE_PIXELS:
+                raise ValueError("图片像素过大，请先缩小图片")
+            img = ImageOps.exif_transpose(img)
+            if img.mode == "P":
+                img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+            img.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.Resampling.LANCZOS)
+            if img.mode in ("RGBA", "LA") or "transparency" in img.info:
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (17, 17, 19))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
 
-                w, h = img.size
-                if max(w, h) > MAX_DIMENSION:
-                    img.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.Resampling.LANCZOS)
-
-                out = io.BytesIO()
-                img.save(out, format="JPEG", quality=85, optimize=True, progressive=True)
-                return out.getvalue(), ".jpg"
-        except Exception as exc:
-            raise ValueError(f"无法解析图片文件：{exc}") from exc
-
-    ext = _detect_raw_ext(raw)
-    if not ext:
-        raise ValueError("仅支持 JPG / PNG / WebP 图片格式")
-    return raw, ext
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=85, optimize=True, progressive=True)
+            return out.getvalue(), ".jpg"
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"无法解析图片文件：{exc}") from exc
 
 
 class PhotoService:
@@ -96,6 +96,7 @@ class PhotoService:
 
     def __init__(self, photo_dir: Path | None = None) -> None:
         self._photo_dir = photo_dir
+        self._lock = threading.RLock()
 
     @property
     def photo_dir(self) -> Path:
@@ -107,12 +108,25 @@ class PhotoService:
             return []
         files: list[Path] = []
         for entry in root.iterdir():
-            if entry.is_file() and not entry.name.startswith(".") and entry.suffix.lower() in ALLOWED_EXTS:
+            if entry.is_file() and not entry.is_symlink() and not entry.name.startswith(".") and entry.suffix.lower() in ALLOWED_EXTS:
                 files.append(entry)
-        files.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
         return files
 
     def list_photos(self) -> dict[str, Any]:
+        with self._lock:
+            return self._list_photos()
+
+    @staticmethod
+    def _photo_metadata(path: Path, st: os.stat_result) -> dict[str, Any]:
+        return {
+            "id": path.name,
+            "filename": path.name,
+            "url": f"/api/photos/file/{quote(path.name)}?v={st.st_mtime_ns}",
+            "size_bytes": st.st_size,
+            "mtime": int(st.st_mtime),
+        }
+
+    def _list_photos(self) -> dict[str, Any]:
         files = self._iter_photo_files()
         items: list[dict[str, Any]] = []
         total_bytes = 0
@@ -122,15 +136,8 @@ class PhotoService:
             except OSError:
                 continue
             total_bytes += st.st_size
-            items.append(
-                {
-                    "id": p.name,
-                    "filename": p.name,
-                    "url": f"/api/photos/file/{p.name}",
-                    "size_bytes": st.st_size,
-                    "mtime": int(st.st_mtime),
-                }
-            )
+            items.append(self._photo_metadata(p, st))
+        items.sort(key=lambda item: (item["mtime"], item["filename"]), reverse=True)
         return {
             "photos": items,
             "count": len(items),
@@ -140,33 +147,29 @@ class PhotoService:
         }
 
     def save_uploaded_photo(self, raw: bytes, original_name: str = "") -> dict[str, Any]:
-        current = self.list_photos()
-        if current["count"] >= MAX_PHOTOS:
-            raise ValueError(f"相册数量已达上限（{MAX_PHOTOS} 张），请先删除部分旧照片")
+        with self._lock:
+            return self._save_uploaded_photo(raw, original_name)
 
+    def _save_uploaded_photo(self, raw: bytes, original_name: str) -> dict[str, Any]:
+        current = self._list_photos()
         processed, ext = _process_image_bytes(raw)
-        if current["total_bytes"] + len(processed) > MAX_TOTAL_BYTES:
-            raise ValueError("相册总空间已达 150 MB 上限，请先清理部分照片")
-
         digest = hashlib.sha256(processed).hexdigest()[:12]
         # Avoid storing exact duplicates
         for existing in current["photos"]:
-            if digest in existing["filename"]:
+            if existing["filename"].endswith(f"_{digest}{ext}"):
                 return existing
+
+        if current["count"] >= MAX_PHOTOS:
+            raise ValueError(f"相册数量已达上限（{MAX_PHOTOS} 张），请先删除部分旧照片")
+        if current["total_bytes"] + len(processed) > MAX_TOTAL_BYTES:
+            raise ValueError("相册总空间已达 150 MB 上限，请先清理部分照片")
 
         ts_ms = int(time.time() * 1000)
         filename = f"photo_{ts_ms}_{digest}{ext}"
         target = self.photo_dir / filename
         _atomic_write_bytes(target, processed)
         logger.info("Saved standby photo %s (%d bytes, src=%s)", filename, len(processed), original_name or "upload")
-        st = target.stat()
-        return {
-            "id": filename,
-            "filename": filename,
-            "url": f"/api/photos/file/{filename}",
-            "size_bytes": st.st_size,
-            "mtime": int(st.st_mtime),
-        }
+        return self._photo_metadata(target, target.stat())
 
     def resolve_photo_path(self, filename: str) -> Path | None:
         if not SAFE_FILENAME_RE.match(filename):
@@ -180,21 +183,42 @@ class PhotoService:
         return candidate
 
     def delete_photo(self, photo_id: str) -> bool:
-        target = self.resolve_photo_path(photo_id)
-        if target is None:
-            return False
-        target.unlink(missing_ok=True)
-        return True
+        with self._lock:
+            target = self.resolve_photo_path(photo_id)
+            if target is None:
+                return False
+            target.unlink(missing_ok=True)
+            return True
 
     def clear_all(self) -> int:
-        removed = 0
-        for p in self._iter_photo_files():
-            try:
-                p.unlink()
-                removed += 1
-            except OSError:
-                pass
-        return removed
+        with self._lock:
+            removed = 0
+            for p in self._iter_photo_files():
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+            return removed
+
+    async def control(self, action: str, photo_id: str = "") -> dict[str, Any]:
+        gallery = await asyncio.to_thread(self.list_photos)
+        if action == "select":
+            if not any(photo["id"] == photo_id for photo in gallery["photos"]):
+                return {"ok": False, "error": "照片不存在"}
+        elif action in ("next", "prev"):
+            if gallery["count"] < 2:
+                return {"ok": False, "error": "相册中需要至少两张照片才能切换"}
+        else:
+            return {"ok": False, "error": "不支持的相框操作"}
+        if config_store.config.ui.standby_mode != "photo_frame":
+            await config_store.patch({"ui": {"standby_mode": "photo_frame"}})
+        screen = await hardware_service.wake_screen()
+        payload = {"action": action, "photo_id": photo_id}
+        await ws_hub.broadcast("photo_control", payload)
+        if screen.get("error"):
+            return {"ok": False, "error": "照片已切换，但屏幕亮屏失败"}
+        return {"ok": True, **payload}
 
 
 photo_service = PhotoService()

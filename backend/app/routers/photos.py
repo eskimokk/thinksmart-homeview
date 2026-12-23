@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.routers.system import verify_lan_pin
-from app.services.photo_service import photo_service
+from app.services.photo_service import MAX_UPLOAD_BYTES, photo_service
 from app.ws_hub import ws_hub
 
 router = APIRouter()
@@ -30,12 +30,14 @@ async def upload_photos(files: list[UploadFile] = File(...)):
     uploaded = []
     errors = []
     for upload in files:
-        raw = await upload.read()
         try:
+            raw = await upload.read(MAX_UPLOAD_BYTES + 1)
             item = await asyncio.to_thread(photo_service.save_uploaded_photo, raw, upload.filename or "")
             uploaded.append(item)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             errors.append(f"{upload.filename or '图片'}: {exc}")
+        finally:
+            await upload.close()
 
     gallery = await asyncio.to_thread(photo_service.list_photos)
     if uploaded:
@@ -60,14 +62,15 @@ async def clear_photos():
     removed = await asyncio.to_thread(photo_service.clear_all)
     gallery = await asyncio.to_thread(photo_service.list_photos)
     await ws_hub.broadcast("photos", gallery)
-    return {"ok": True, "removed": removed, **gallery}
+    return {"ok": gallery["count"] == 0, "removed": removed, **gallery}
 
 
 @router.post("/control", dependencies=[Depends(verify_lan_pin)])
 async def control_photo_frame(body: PhotoControlPayload):
-    payload = {"action": body.action, "photo_id": body.photo_id}
-    await ws_hub.broadcast("photo_control", payload)
-    return {"ok": True, **payload}
+    result = await photo_service.control(body.action, body.photo_id)
+    if not result["ok"]:
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
 
 
 @router.get("/file/{filename}")

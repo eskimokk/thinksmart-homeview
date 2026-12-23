@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import json
 import tempfile
 import threading
@@ -18,6 +19,42 @@ from app.services.voice_listener import VoiceListener, _open_input_stream
 
 
 class DeviceReliabilityTests(unittest.TestCase):
+    def test_kiosk_gpu_environment_and_software_fallback(self):
+        kiosk_path = Path(__file__).resolve().parents[2] / "deploy" / "kiosk" / "launch-kiosk.py"
+        spec = importlib.util.spec_from_file_location("kiosk_launcher", kiosk_path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            "os.environ",
+            {
+                "XDG_RUNTIME_DIR": directory,
+                "GSK_RENDERER": "cairo",
+                "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+                "WEBKIT_DISABLE_COMPOSITING_MODE": "1",
+                "THINKSMART_KIOSK_RENDERER": "gpu",
+            },
+        ):
+            heartbeat = Path(directory) / "frame"
+            gpu = launcher.renderer_environment("gpu", heartbeat)
+            self.assertEqual(gpu["GSK_RENDERER"], "ngl")
+            self.assertEqual(gpu["FD_MESA_DEBUG"], "sysmem")
+            self.assertEqual(gpu["GDK_DISABLE"], "vulkan")
+            self.assertEqual(gpu["THINKSMART_KIOSK_HEARTBEAT"], str(heartbeat))
+            self.assertNotIn("WEBKIT_DISABLE_DMABUF_RENDERER", gpu)
+            self.assertNotIn("WEBKIT_DISABLE_COMPOSITING_MODE", gpu)
+            software = launcher.renderer_environment("software", heartbeat)
+            self.assertEqual(software["GSK_RENDERER"], "cairo")
+            self.assertEqual(software["WEBKIT_DISABLE_DMABUF_RENDERER"], "1")
+            self.assertEqual(software["WEBKIT_DISABLE_COMPOSITING_MODE"], "1")
+            self.assertNotIn("THINKSMART_KIOSK_HEARTBEAT", software)
+            with (
+                patch.object(launcher.signal, "signal"),
+                patch.object(launcher, "run_kiosk", side_effect=[1, 0]) as run,
+            ):
+                self.assertEqual(launcher.main(), 0)
+            self.assertEqual([call.args[0] for call in run.call_args_list], ["gpu", "software"])
+
     def test_dmic_gain_restores_only_channel_with_incorrect_gain(self):
         async def scenario():
             hw = HardwareService()
@@ -382,8 +419,16 @@ class DeviceReliabilityTests(unittest.TestCase):
         self.assertIn("fc-list :lang=zh", apply_script)
         self.assertIn("tas5782m-preinit.service", apply_script)
         self.assertIn("45-thinksmart-networkmanager.rules", apply_script)
+        self.assertIn("Asia/Shanghai", apply_script)
+        self.assertIn("thinksmart-wifi-watchdog.timer", apply_script)
+        self.assertIn("screen-wake", apply_script)
+        self.assertTrue((repo_root / "deploy" / "scripts" / "wifi-watchdog.sh").exists())
+        watchdog_sh = (repo_root / "deploy" / "scripts" / "wifi-watchdog.sh").read_text(encoding="utf-8")
+        self.assertIn("REACHABLE", watchdog_sh)
+        self.assertTrue((repo_root / "deploy" / "systemd" / "thinksmart-wifi-watchdog.timer").exists())
+        self.assertTrue((repo_root / "deploy" / "systemd" / "99-thinksmart-timesync.conf").exists())
         kiosk_py = (repo_root / "deploy" / "kiosk" / "thinksmart-kiosk.py").read_text(encoding="utf-8")
-        self.assertIn("DOCUMENT_VIEWER", kiosk_py)
+        self.assertIn("DOCUMENT_BROWSER", kiosk_py)
         main_py = (repo_root / "backend" / "app" / "main.py").read_text(encoding="utf-8")
         self.assertIn("no-store", main_py)
         polkit_rule = (repo_root / "deploy" / "polkit" / "45-thinksmart-networkmanager.rules").read_text(encoding="utf-8")
@@ -568,6 +613,7 @@ class DeviceReliabilityTests(unittest.TestCase):
             self.assertEqual(geo[0], "深圳")
 
     def test_photo_service_upload_dedup_path_guard_and_voice_capability(self):
+        import os
         from app.services.photo_service import PhotoService
         from app.services.capability_registry import capability_registry
 
@@ -582,8 +628,15 @@ class DeviceReliabilityTests(unittest.TestCase):
             first = svc.save_uploaded_photo(tiny_png, "family.png")
             dup = svc.save_uploaded_photo(tiny_png, "family_copy.png")
             self.assertEqual(first["id"], dup["id"])
+            self.assertEqual(first["url"], dup["url"])
             self.assertEqual(svc.list_photos()["count"], 1)
-            self.assertIsNotNone(svc.resolve_photo_path(first["id"]))
+            path = svc.resolve_photo_path(first["id"])
+            self.assertIsNotNone(path)
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            updated = svc.list_photos()["photos"][0]
+            self.assertEqual(updated["id"], first["id"])
+            self.assertNotEqual(updated["url"], first["url"])
             self.assertIsNone(svc.resolve_photo_path("../secret.yaml"))
             self.assertTrue(svc.delete_photo(first["id"]))
             self.assertEqual(svc.list_photos()["count"], 0)
@@ -597,3 +650,98 @@ class DeviceReliabilityTests(unittest.TestCase):
         self.assertIsNotNone(hit_next)
         self.assertEqual(hit_next[0], "photo_frame_control")
         self.assertEqual(hit_next[1]["action"], "next")
+
+    def test_photo_uploads_enforce_gallery_limit_concurrently(self):
+        import io
+        from concurrent.futures import ThreadPoolExecutor
+        from PIL import Image
+        from app.services.photo_service import PhotoService
+
+        def png(color):
+            output = io.BytesIO()
+            Image.new("RGB", (16, 16), color).save(output, format="PNG")
+            return output.getvalue()
+
+        images = [png("red"), png("blue")]
+        with tempfile.TemporaryDirectory() as root, patch("app.services.photo_service.MAX_PHOTOS", 1):
+            svc = PhotoService(Path(root))
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(svc.save_uploaded_photo, data) for data in images]
+                results = []
+                for index, future in enumerate(futures):
+                    try:
+                        results.append((index, future.result()))
+                    except ValueError:
+                        pass
+            self.assertEqual(len(results), 1)
+            self.assertEqual(svc.list_photos()["count"], 1)
+            index, first = results[0]
+            self.assertEqual(svc.save_uploaded_photo(images[index])["id"], first["id"])
+
+    def test_photo_control_validates_selection_and_wakes_display(self):
+        from app.services.photo_service import PhotoService
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as root:
+                svc = PhotoService(Path(root))
+                gallery = {"photos": [{"id": "photo.jpg"}], "count": 1}
+                with (
+                    patch.object(svc, "list_photos", return_value=gallery),
+                    patch.object(config_store, "config", AppConfig()),
+                    patch.object(config_store, "patch", AsyncMock()) as patch_config,
+                    patch("app.services.photo_service.hardware_service.wake_screen", AsyncMock(return_value={"screen_on": True, "error": None})) as wake,
+                    patch("app.services.photo_service.ws_hub.broadcast", AsyncMock()) as broadcast,
+                ):
+                    self.assertFalse((await svc.control("select", "missing.jpg"))["ok"])
+                    self.assertFalse((await svc.control("next"))["ok"])
+                    wake.assert_not_awaited()
+                    broadcast.assert_not_awaited()
+                    self.assertTrue((await svc.control("select", "photo.jpg"))["ok"])
+                    patch_config.assert_awaited_once_with({"ui": {"standby_mode": "photo_frame"}})
+                    wake.assert_awaited_once()
+                    broadcast.assert_awaited_once_with("photo_control", {"action": "select", "photo_id": "photo.jpg"})
+
+        asyncio.run(scenario())
+
+    def test_canceled_hardware_command_reaps_subprocess(self):
+        from app.services.wifi_service import default_run_cmd
+
+        async def scenario():
+            proc = MagicMock()
+            proc.returncode = None
+            started = asyncio.Event()
+
+            async def communicate():
+                started.set()
+                await asyncio.Event().wait()
+
+            proc.communicate = AsyncMock(side_effect=communicate)
+            proc.wait = AsyncMock(return_value=-9)
+            with patch("app.services.wifi_service.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+                task = asyncio.create_task(default_run_cmd("nmcli"))
+                await started.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            proc.kill.assert_called_once()
+            proc.wait.assert_awaited_once()
+
+        asyncio.run(scenario())
+
+    def test_orphan_mpv_reaper_uses_exact_socket_pattern(self):
+        import subprocess
+
+        player = MpvPlayer()
+        with (
+            patch("app.services.mpv_player.IS_LINUX", True),
+            patch.object(config_store.config.music, "mpv_socket", "/tmp/thinksmart-mpv.sock"),
+            patch("app.services.mpv_player.subprocess.run") as run,
+        ):
+            player._reap_stale_socket_mpv()
+            args = run.call_args.args[0]
+            self.assertEqual(args[:3], ["pkill", "-f", "--"])
+            pattern = args[3]
+            self.assertTrue(pattern.startswith("^"))
+            self.assertIn(r"thinksmart\-mpv\.sock", pattern)
+            run.side_effect = subprocess.TimeoutExpired("pkill", 2)
+            player._reap_stale_socket_mpv()

@@ -28,7 +28,7 @@
 | 层级 | 选型 | 职责与选型理由 |
 | :--- | :--- | :--- |
 | **系统底座** | Ubuntu 24.04 ARM64（主线内核 6.19，`rickx/ubuntu-thinksmart`） | 扬声器、双麦、蓝牙、VCNL4200、双频 Wi-Fi 与 USB 急救网卡全部调通；部署后需卸载 KDE/SDDM 释放 eMMC 空间。 |
-| **显示与合成** | `greetd` + `sway` + `WebKitGTK 6.0`（`deploy/kiosk/thinksmart-kiosk.py`） | `greetd` 在 `tty1` 自动拉起极简 `sway`（原生 `DSI-1 transform 270` 横屏 + 触控映射 + 物理音量键联动）；基于 Ubuntu 24.04 官方源 `GTK4 + WebKitGTK 6.0` 纯 Wayland 全屏打开 `http://127.0.0.1:8765`，零窗口装饰、零 Snap、内置后端就绪等待与断线重试。 |
+| **显示与合成** | `greetd` + `sway` + `WebKitGTK 6.0`（`deploy/kiosk/launch-kiosk.py` + `thinksmart-kiosk.py`） | `greetd` 在 `tty1` 自动拉起极简 `sway`（原生 `DSI-1 transform 270` 横屏 + 触控映射 + 物理音量键联动）；GTK4 NGL + WebKitGTK 经 Freedreno OpenGL ES 和 DMA-BUF GPU 加速，纯 Wayland 全屏打开 `http://127.0.0.1:8765`。内置后端就绪等待、断线重试和渲染失效自动回退。 |
 | **前端 UI** | **Vue 3 (`<script setup>`) + TypeScript + Vite + Tailwind CSS v4 + Pinia** | 细粒度响应式对 APQ8053 友好；打包产物 `frontend/dist/` 仅 ~70 kB gzip JS，由 FastAPI 直接同源托管。 |
 | **本地后台** | **Python 3.12/3.13 + FastAPI + asyncio + WebSocket** | 监听 `0.0.0.0:8765`（非本机写操作可选 PIN 保护），统一承载静态前端、硬件控制、音乐、天气、HA 与语音 Agent。 |
 | **音频总线** | **PipeWire + WirePlumber 0.4 (`55-thinksmart-s16.lua` + `55-thinksmart-bluetooth.lua`) + `pipewire-alsa` + BlueZ** | 通过 WirePlumber 0.4 优先级 `<90`（早于 `90-enable-all.lua`）的 Lua 规则将 `cd-18781y` 扬声器与双麦锁定 `S16LE / 48 kHz / 2ch`（修复上游 `99-cd18781y-alsa.lua` 节点名落空且晚于 `90-enable-all.lua` 导致 `S24` 近乎无声及功放 546–650 ms 休眠吞音问题）；限制蓝牙仅启用 A2DP 角色并禁用 `bluez_input.*` 防劫持双麦；不启用会撞崩高通 `q6asm-dai` 的 `libpipewire-module-echo-cancel`。 |
@@ -41,10 +41,10 @@
 | 组件 | 预计常驻内存 | 控制要点 |
 | :--- | :--- | :--- |
 | Linux 内核 + systemd + PipeWire + BlueZ | ~270 MB | 普通用户 `ubuntu` + `loginctl enable-linger` |
-| `greetd` + `sway` + `WebKitGTK 6.0` | ~210–290 MB | 启用 `GSK_RENDERER=cairo` + `WEBKIT_DISABLE_DMABUF_RENDERER=1` 防 Adreno 黑屏卡死 |
-| Python FastAPI + `sherpa-onnx` int8 KWS + IIO 轮询 | ~160–210 MB | 单进程 asyncio；KWS 仅 4.7 MB int8 模型 |
+| `greetd` + `sway` + `WebKitGTK 6.0` | ~422 MB PSS（GPU 模式待机实测） | `GSK_RENDERER=ngl` + `FD_MESA_DEBUG=sysmem`，WebKit 硬件加速策略 ALWAYS。仅 Kiosk 进程及其子进程使用 sysmem，保留 Freedreno GLES、GPU 绘制与 DMA-BUF；GPU 无响应 35 秒后切换 Cairo 软件模式。 |
+| Python FastAPI + `sherpa-onnx` int8 KWS + IIO 轮询 | ~160–210 MB | 单进程 asyncio；KWS 单推理线程避免 ONNX Runtime 多线程空转，默认左麦单路，双路模式批处理 ready streams |
 | `mpv` 播放进程 | ~30–50 MB | 空闲极低，播放平稳 |
-| **合计** | **~0.65–0.79 GB** | 配合 **1 GB zram**，预留 >1 GB 缓冲，不 OOM |
+| **合计** | **~0.90–1.10 GB（GPU 模式待机实测约 1.1 GiB 已用）** | 配合 **1 GB zram**，实测保留 ~750+ MiB 物理可用余量，不 OOM |
 
 ### 2.2 磁盘预算（8 GB eMMC，实际可用 ~7.2 GB）
 | 组件 | 预计占用 | 控制要点 |
@@ -62,9 +62,12 @@
    * macOS「隐私与安全性 → 允许配件连接」设为 **始终**；
    * 进 EDL 手法：`edl printgpt` 挂起等待 → 拔圆口电源**静置 30 秒** → 插 USB → **按紧音量+和音量−** → 插电源 → 看到 `Device detected :)` 后松手；
    * 修改分区前必须保留原厂整盘备份（`stock-full-emmc.bin`）。
-3. **Wi-Fi（Qualcomm QCA9379 SDIO / `ath10k_sdio`）与蓝牙共存**：芯片为高通 QCA9379 SDIO（`ath10k_sdio` + `ath10k_core`），支持 2.4/5 GHz 双频；部署脚本通过 `deploy/modprobe/99-thinksmart-regdom.conf`（`options cfg80211 ieee80211_regdom=CN`）+ `iw reg set CN` 持久化中国监管域以确保国内 5 GHz 高信道（149–165）重启后仍可扫描，通过 `deploy/network/99-wifi-powersave-off.conf` 关闭 NetworkManager Wi-Fi 省电，并通过 `deploy/ssh/99-thinksmart-ipqos.conf`（`IPQoS none`）避免企业 Wi-Fi WMM / `ath10k_sdio` 丢弃 DSCP 标记的 SSH 包；优先使用 5 GHz 减少与蓝牙的 2.4 GHz 干扰。注意必须禁用 KDE Neon 滚动源 `plasmon.sources`（防止误将 PipeWire 滚升至 1.6.x 与 `wireplumber 0.4.17` 冲突变成 `auto_null`），且不要随意升级/覆盖 `rickx` 定制内核及树外 `clang-18` KCFI 模块（`snd-soc-tas5782m-dbg.ko`、`ath10k_core.ko`）。
+3. **Wi-Fi（Qualcomm QCA9379 SDIO / `ath10k_sdio`）、时区与蓝牙共存**：芯片为高通 QCA9379 SDIO（`ath10k_sdio` + `ath10k_core`），支持 2.4/5 GHz 双频；部署脚本通过 `deploy/modprobe/99-thinksmart-regdom.conf`（`options cfg80211 ieee80211_regdom=CN`）+ `iw reg set CN` 持久化中国监管域以确保国内 5 GHz 高信道（149–165）重启后仍可扫描，通过 `deploy/network/99-wifi-powersave-off.conf` 关闭 NetworkManager Wi-Fi 省电，通过 `deploy/systemd/thinksmart-wifi-watchdog.timer`（每 90 秒网关保活，连续 3 次不通且网关邻居无法解析时自动断开重连，避免网关禁用 ICMP 时反复掉线）防止企业 AP 长时间空闲踢出（`Reason 4=DISASSOC_DUE_TO_INACTIVITY`）后 `ath10k_sdio` 触发 `failed to install key -110` 进入假死状态，并通过 `deploy/ssh/99-thinksmart-ipqos.conf`（`IPQoS none`）避免企业 Wi-Fi WMM / `ath10k_sdio` 丢弃 DSCP 标记的 SSH 包；同时通过 `timedatectl set-timezone Asia/Shanghai` 与 `deploy/systemd/99-thinksmart-timesync.conf`（阿里云/腾讯云 NTP）修正 `rickx` 镜像默认的 `Europe/Rome` 时区；优先使用 5 GHz 减少与蓝牙的 2.4 GHz 干扰。注意必须禁用 KDE Neon 滚动源 `plasmon.sources`（防止误将 PipeWire 滚升至 1.6.x 与 `wireplumber 0.4.17` 冲突变成 `auto_null`），且不要随意升级/覆盖 `rickx` 定制内核及树外 `clang-18` KCFI 模块（`snd-soc-tas5782m-dbg.ko`、`ath10k_core.ko`）。
 4. **冷开机、崩溃风暴与音频真机避坑**：
    * 必须禁用 `getty@tty1.service`；`greetd` 通过 `/bin/bash` 运行 `deploy/kiosk/launch-sway.sh`，等待 `/dev/dri/card0` 就绪后再拉起 `sway`。部署时保留脚本执行权限，避免同步后冷开机黑屏；
+   * FD506 的 Ubuntu Mesa 25.2.8 GMEM 多重采样深度/模板缓冲区计算可导致无界循环，即使 HTTP 页面已经加载也可能黑屏。Kiosk 默认使用实测可用的 `FD_MESA_DEBUG=sysmem`，保留 GPU 和 DMA-BUF 加速；上游维护的私有 GMEM 修复需单独构建、验证后再使用。参见 [Rickx 真机验证报告](https://github.com/rickx/ubuntu-thinksmart/blob/main/research/video/analysis/fd506-gmem-msaa-fix-2026-10-30.md)。
+   * Kiosk 启动器通过 WebKit 可见页双帧回调和隐藏页脚本响应更新运行时心跳，GPU 进程退出异常或 35 秒未回复时清理其子进程并重新以 Cairo 软件渲染启动（软件模式不启心跳且异常退出自动重启）；回退模式使用相同持久化浏览器会话目录。部署脚本同时禁用并屏蔽上游系统级 `screen-wake.service`，防止其绕过后端直接改写背光导致息屏状态脑裂。
+   * 真机 WebKitGTK 2.52.6 / GTK 4.14.5 验证：从待机、音乐、设置三页循环切换 4 次并记录点击到两个 `requestAnimationFrame` 回调的耗时，去除首轮后的中位值由 Cairo 199 ms 下降到 NGL/sysmem 124 ms，P95 从 606 ms 下降到 337 ms。首次进入音乐页仍受冷启动和图片加载影响。通过真实 Sway 截图检查页面、息屏和亮屏；暂停 WebProcess 后成功触发软件回退，重启 greetd 后重新进入 GPU 模式。
    * 必须禁用 `apport`、`systemd-coredump`（`deploy/systemd/99-no-coredump.conf`）与 KDE `baloo` 索引器，避免 Plasma 阶段 `baloo_file_extractor` 循环崩溃引发 `apport` + coredump 内存/CPU 死亡螺旋（实测可在无 swap 时将负载拉至 30+ 并写满 77 MB 转储）；
    * 必须通过 `deploy/wireplumber/55-thinksmart-s16.lua`（优先级 `55 < 90`，确保在 `90-enable-all.lua` 调用 `alsa_monitor.enable()` 之前加载）按节点前缀 `alsa_output.platform-c051000.*` / `alsa_input.platform-c051000.*`（真机 PipeWire 1.0.5 节点名为 `HiFi__hw_cd18781y_0__sink` / `HiFi__hw_cd18781y_1__source`）强制 `S16LE`、禁用 `mmap` 并禁用扬声器空闲休眠；同时通过 `deploy/wireplumber/55-thinksmart-bluetooth.lua` 限制蓝牙仅走 A2DP 角色并禁用 `bluez_input.*` 防劫持双麦；通过 `deploy/systemd/tas5782m-preinit.service` 以 1 秒 S16LE 静音流替代上游 `Front_Left.wav` 预热功放（消除开机播报 `"Left"`）；严禁在 `cd-18781y` 上加载 PipeWire `libpipewire-module-echo-cancel`（会导致高通 `q6asm-dai` 报 `-22` 刷屏并令声卡掉回 `off`）；
    * **中文字体缺文件避坑**：`rickx/ubuntu-thinksmart` 为压缩根分区体积裁剪了 `/usr/share/fonts/opentype/noto/` 目录，但 `dpkg` 仍标记 `fonts-noto-cjk` 已安装，导致 WebKitGTK 界面中文渲染成方块（`fc-list :lang=zh` 为空）；部署脚本检测 `fc-list :lang=zh` 为空时自动卸载空壳 `fonts-noto-cjk-extra` 并 `apt-get install --reinstall fonts-noto-cjk && fc-cache -fv`。
@@ -117,7 +120,7 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 
 真机使用 Rickx 的 UCM2 HiFi 路由和 WirePlumber 0.4，内置扬声器和 DMIC 锁定 S16LE / 48 kHz / 2ch；PipeWire ALSA 桥以 16 kHz 提供采集数据。Rickx 的 UCM 为 TX1/TX2 设置数字增益，设备采音初始化后实测可能回落至 84（0 dB），导致唤醒成功但 VAD 漏检。后端在采音流打开及周期音频刷新时使用 `amixer` 将两个控制恢复至 105（+21 dB，留出近场余量）。设备上 PipeWire echo-cancel 会触发 q6asm-dai 故障，部署移除模块并迁移历史 AEC 输出配置。
 
-- 待机使用独立双通道 KWS 与 1 秒环形缓冲，命中唤醒词时按实测双麦间距 `70 mm`（`mic_distance_m = 0.07`，16 kHz 下 `max_tau ≈ 3.27` 采样点）执行 GCC-PHAT 估计时延，再进行波束成形、相干后滤波、软限幅 AGC、GTCRN 和 Silero VAD。3–5 米识别属于真机验证目标。
+- 待机默认使用左麦单路 KWS（`mono`），可切换双麦独立并行（`dual_channel`）或双麦混合单路（`broadside`）。始终以双声道 1 秒环形缓冲保存音频，命中唤醒词时按实测双麦间距 `70 mm`（`mic_distance_m = 0.07`，16 kHz 下 `max_tau ≈ 3.27` 采样点）执行 GCC-PHAT 估计时延，再进行波束成形、相干后滤波、软限幅 AGC、GTCRN 和 Silero VAD。3–5 米识别属于真机验证目标。
 - 唤醒固定应答播完立刻收音，回声保护不延迟命令采集。ASR 专用 AGC 快速增益提升，使用 800 ms 预卷保留弱语音开头。检测到人声后开启 ASR，整个 ASR 会话最多 35 秒，最后一帧发送后等待最终结果最多 8 秒。取消时清理两个网络方向和采集任务。语音状态包含最近采集的帧数、VAD 命中数与音量诊断。
 - 当前部署无有效 AEC，云端识别、思考和合成等无播报阶段允许关键词打断；播报与回声消退期间清空唤醒缓冲并抑制自动打断（界面手动打断仍有效）。语音总开关约束常驻唤醒、手动录音、文字和上传语音入口。
 - 语音会话统一管理音乐 duck/unduck；PortAudio 设备打开和关闭在工作线程中执行，避免冷启动声卡协商阻塞 HTTP 事件循环。已聆听期间拒绝重复录音请求，停止录音后不执行已采集的部分指令。固定应答音频生成成功后原子替换并同步配置。
@@ -129,6 +132,9 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 - mpv 队列、播放模式、收藏、最近播放、当前曲目和进度持久化至 backend/.music_state.json，重启恢复为暂停，继续播放时重新获取音源。
 - 网易云会话由 pyncm 恢复，账号状态异步查询；扫码会话独立于当前登录会话。发现页使用每日推荐、私人 FM、雷达歌单、收藏和相似歌曲的真实数据。
 - WebSocket 各客户端并发、有界发送；天气、HA 和系统状态定期刷新及按配置事件更新。
+- 前端主页面与设置子页按首次进入懒加载并保留实例、表单与滚动状态；音乐发现页、全屏唱盘及一个复用歌曲列表保留，歌单与搜索结果使用最多 12 组、5 分钟 TTL 的内存缓存。账号状态变化时清空音乐列表缓存。相框隐藏或息屏时暂停轮播，二维码退出时停止轮询，相册设置页离开时释放缩略图节点。
+- WebKit 使用 `DOCUMENT_BROWSER` 中等资源缓存；SPA 入口及 API 数据绕过 HTTP 缓存，未哈希根目录静态文件（如 `audio-capture-worklet.js`）设 `Cache-Control: no-cache` 强制校验，Vite 构建文件按内容哈希命名，照片 URL 携带修改时间版本，复用封面和照片资源时仍可正确显示最新内容。
+- 氛围模式背景由多点径向渐变与 `AmbientCoverBackdrop` 低分辨率 2D Canvas 多级双线性预柔焦层（`128×80`）叠加实现，零 CSS `filter: blur()`，彻底避免 Adreno 506 / Freedreno `sysmem` 下的高斯模糊分块伪影。
 
 ---
 
@@ -136,8 +142,8 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
 
 * **REST 路由**：
   * **系统与硬件**：`GET/PUT/PATCH /api/system/config`（`PATCH` 支持原子局部合并并自动同步所有端与运行时订阅者）、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/volume/step`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`POST /api/system/screen/activity`（本机触控活动）、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
-  * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询）
-  * **电子相框相册**：`GET /api/photos`、`POST /api/photos/upload`（支持多图上传，Pillow 自动 EXIF 纠偏并缩放至长边 `≤1600px` JPEG 85%，上限 200 张 / 150 MB）、`DELETE /api/photos/{photo_id}`、`DELETE /api/photos`、`POST /api/photos/control`（`next` / `prev` / `select`）、`GET /api/photos/file/{filename}`（带 `immutable` 缓存头）
+  * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询，网络异常时最多保留一小时的上次成功数据并标记 `stale`，前端自动重试）
+  * **电子相框相册**：`GET /api/photos`、`POST /api/photos/upload`（前端分批传输，单张原图最多 20 MB；Pillow EXIF 纠偏并缩放至长边 `≤1600px` JPEG 85%；串行校验、原子落盘、去重及 200 张 / 150 MB 总量限制）、`DELETE /api/photos/{photo_id}`、`DELETE /api/photos`、`POST /api/photos/control`（`next` / `prev` / `select`，校验相册状态并恢复屏幕）、`GET /api/photos/file/{filename}?v={mtime_ns}`（带 `immutable` 缓存头，版本随文件修改时间更新）
   * **Home Assistant**：`GET /api/ha/status`、`POST /api/ha/call`
   * **网易云音乐**：`GET /api/music/status`、`GET /api/music/qr/new`、`GET /api/music/qr/check`、`POST /api/music/logout`、`GET /api/music/search`、`GET /api/music/lyric`、`GET /api/music/similar`、`GET /api/music/daily`、`GET /api/music/personal-fm`、`GET /api/music/radar`、`GET /api/music/playlists`、`GET /api/music/playlist/{id}`、`GET /api/music/recommend`、`POST /api/music/play`、`POST /api/music/queue/add`、`POST /api/music/favorite`、`POST /api/music/favorites/import`、`POST /api/music/seek`、`POST /api/music/mode`、`POST /api/music/next`、`POST /api/music/prev`、`POST /api/music/toggle`、`POST /api/music/stop`
   * **语音与 TTS**：`GET /api/voice/status`、`GET /api/voice/tools`、`GET /api/voice/capabilities`、`POST /api/voice/command`、`POST /api/voice/listen/start`、`POST /api/voice/listen/stop`、`POST /api/voice/audio`、`POST /api/voice/wake-ack/regenerate`、`POST /api/voice/asr-ack/regenerate`
@@ -149,7 +155,7 @@ backend/voice_capabilities.yaml (唯一事实源，修改即热加载)
   * `config`：完整最新 `AppConfig`
   * `ui`：`{"tab", "settings_section", "vinyl_open"}`（语音控制界面导航）
   * `photos`：`{"photos", "count", "total_bytes", "max_photos", "max_total_bytes"}`（相册增删后全端实时同步）
-  * `photo_control`：`{"action": "next|prev|select", "photo_id"}`（语音或手机远程切图控制）
+  * `photo_control`：`{"action": "next|prev|select", "photo_id"}`（语音或手机远程切图控制，由相册 Store 保留当前照片，真机切换至待机相框，即使相框组件暂时未挂载也能接收选图指令；息屏暂停轮播）
 
 ---
 

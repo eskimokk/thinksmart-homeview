@@ -152,7 +152,7 @@ balooctl6 disable 2>/dev/null || balooctl disable 2>/dev/null || true
 export THINKSMART_IP=172.16.42.1
 
 # 1. 同步项目源码、预构建前端 frontend/dist、离线包 backend/vendor 与 deploy 模板
-chmod +x deploy/kiosk/launch-sway.sh deploy/kiosk/thinksmart-kiosk.py
+chmod +x deploy/kiosk/launch-sway.sh deploy/kiosk/launch-kiosk.py deploy/kiosk/thinksmart-kiosk.py
 rsync -avz --delete \
   --exclude '.git/' \
   --exclude 'backend/.venv/' \
@@ -267,11 +267,12 @@ sudo systemctl reboot
 准备脚本安装文件及权限，保留当前显示管理器；激活脚本先验证配置、Python 环境和后端健康，再试启动 Sway 并确认 Kiosk 窗口已出现。验证失败则恢复原显示管理器和先前运行的传感器服务。只有提示新界面验证完成后才重启。
 
 上述脚本完成以下真机必需项：
-1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot`。
+1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot`，并禁用/屏蔽上游系统级 `screen-wake.service`（防止其绕过后端改写背光导致息屏黑屏常亮）。
 2. **内存与磁盘保护**：配置 1 GB `zram`（lz4）、`journald` 50 MB 日志上限，启用 `deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启后生效，避免破坏当前会话 `/tmp` 套接字；大包解压/安装可用 `TMPDIR=/var/tmp`），安装 `/etc/systemd/coredump.conf.d/99-no-coredump.conf` 并关闭 `apport` 与 KDE `baloo` 防止崩溃转储拖垮 2 GB RAM 与 8 GB eMMC，写入 `/etc/sysctl.d/99-quiet-console.conf` 防止内核警告刷屏覆盖画面。
 3. **Wi-Fi 省电关闭、CN 监管域持久化与 SSH 防丢包**：写入 `/etc/NetworkManager/conf.d/99-wifi-powersave-off.conf`（`wifi.powersave = 2`）、`/etc/modprobe.d/99-thinksmart-regdom.conf`（`options cfg80211 ieee80211_regdom=CN`）与 `/etc/ssh/sshd_config.d/99-thinksmart-ipqos.conf`（`IPQoS none`，防止企业 Wi-Fi WMM / `ath10k_sdio` 丢弃 DSCP `af21`/`cs1` 导致 SSH 握手超时或卡顿）。
+   * `thinksmart-wifi-watchdog.timer` 每 90 秒探测网关，在连续失败且邻居无法解析时恢复连接；配置 `Asia/Shanghai` 时区与 `99-thinksmart-timesync.conf` 的 NTP 源，避免原镜像时间偏差。
 4. **WirePlumber 0.4 `S16LE` 锁定与蓝牙防劫持（优先级 `<90`）**：安装 `deploy/wireplumber/55-thinksmart-s16.lua` 与 `deploy/wireplumber/55-thinksmart-bluetooth.lua`（优先级 `55`，确保在 `90-enable-all.lua` 之前加载），修复上游 `99-cd18781y-alsa.lua` 节点名落空且晚于 `90-enable-all.lua` 导致的 `S24` 近乎无声与功放休眠吞音问题，限制蓝牙仅用 A2DP 角色并禁用 `bluez_input.*`；同时清理旧 `99-thinksmart-s16.lua` 与会导致高通 `q6asm-dai` 崩溃的旧 `99-thinksmart-aec.conf`，并立即重启 WirePlumber 生效。
-5. **Kiosk 横屏与物理音量键**：安装 `deploy/sway/config`（`DSI-1 transform 270` + `input type:touch map_to_output DSI-1` + 物理音量键调用 `/api/system/volume/step` 触发顶部音量胶囊 HUD）、`deploy/kiosk/launch-sway.sh`（等待 `/dev/dri/card0` + `GSK_RENDERER=cairo`）、禁用抢占 `tty1` 的 `getty@tty1.service` 并启用 `greetd`。
+5. **Kiosk 横屏与物理音量键**：安装 `deploy/sway/config`（`DSI-1 transform 270` + `input type:touch map_to_output DSI-1` + 物理音量键调用 `/api/system/volume/step` 触发顶部音量胶囊 HUD）、`deploy/kiosk/launch-sway.sh`（等待 `/dev/dri/card0`）、GPU 启动守护器 `deploy/kiosk/launch-kiosk.py`（默认 NGL/GLES/DMABUF，FD506 使用 sysmem 绕过 GMEM/MSAA 问题，渲染失效自动软件回退）、禁用抢占 `tty1` 的 `getty@tty1.service` 并启用 `greetd`。
 6. **后台自启**：启用 `loginctl enable-linger ubuntu` 与 `thinksmart-backend.service`（最多等待 30 秒内置 Source 就绪）。
 
 ---
@@ -326,6 +327,7 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 | :--- | :--- |
 | 冷开机黑屏 / `greetd` 处于 `<defunct>` | 确认已执行 `sudo systemctl disable --now getty@tty1.service` 且 `/etc/greetd/config.toml` 指向 `deploy/kiosk/launch-sway.sh` |
 | 开机报 `launch-sway.sh: Permission denied` | 执行 `chmod +x ~/thinksmart-desktop/deploy/kiosk/launch-sway.sh`，安装新版 `deploy/greetd/config.toml`（通过 `/bin/bash` 启动脚本），再执行 `sudo systemctl restart greetd` |
+| GPU 模式画面异常 | 启动守护器会在 35 秒未收到渲染心跳后自动切换软件模式。检查 `/tmp/kiosk.log` 中的 GTK/WebKit 模式与回退日志；需要手动固定软件模式时，在 Sway 的 Kiosk 启动命令前加 `env THINKSMART_KIOSK_RENDERER=software`。 |
 | 卸载 `sddm` 后冷开机变成黑屏字符终端（`tty1` 无界面） | Debian/Ubuntu 的 `sddm` 卸载钩子会删除 `/etc/systemd/system/display-manager.service` 符号链接；卸载 KDE/SDDM 后**必须**再执行一次 `sudo systemctl enable --force greetd.service` 重建链接后再重启 |
 | 卸载 KDE/SDDM 重启后 Wi-Fi 不再自动连网 | 原版 KDE `plasma-nm` 默认把 Wi-Fi 密码存在 KWallet（`psk-flags=1`），卸载 KDE 后 NetworkManager 读不到密码；新版本 `apply-device-config.sh` 已自动将当前 Wi-Fi 密码迁移为系统级 `psk-flags=0`。若已重启断网，直接在 ThinkSmart 屏幕「设置 → 网络」用内置触控键盘重连一次 Wi-Fi 即可（`nmcli` 会保存为系统级连接，永久生效） |
 | `pactl list short sinks` 只剩 `auto_null` 且 `wireplumber` 报 `alsa.lua:200: table index is nil` | KDE Neon 的 `plasmon.sources` 把 `pipewire` 滚升到 1.6.x，与 `wireplumber 0.4.17` 冲突；禁用 `plasmon.sources`、删 `99-neon.pref`，把 `pipewire*` / `libspa-0.2-*` 回退对齐 Ubuntu 24.04 LTS `1.0.5-*` 后重启 PipeWire/WirePlumber |

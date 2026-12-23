@@ -1,0 +1,8 @@
+[Unit]
+Description=ThinkSmart View Wi-Fi Keepalive & ath10k_sdio Zombie-Link Watchdog
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/ubuntu/thinksmart-desktop/deploy/scripts/wifi-watchdog.sh

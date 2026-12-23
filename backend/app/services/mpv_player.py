@@ -4,6 +4,7 @@ import logging
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -96,11 +97,28 @@ class MpvPlayer:
     def socket_path(self) -> str:
         return config_store.config.music.mpv_socket
 
+    def _reap_stale_socket_mpv(self) -> None:
+        """Terminate any orphan mpv still bound to this exact IPC socket before spawning a fresh one."""
+        if not IS_LINUX or not self.socket_path:
+            return
+        pattern = rf"^([^ ]*/)?mpv([[:space:]].*)?[[:space:]]--input-ipc-server={re.escape(self.socket_path)}([[:space:]]|$)"
+        try:
+            subprocess.run(
+                ["pkill", "-f", "--", pattern],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     def _ensure_mpv(self) -> bool:
         if not HAS_MPV:
             return False
         if self._proc and self._proc.poll() is None:
             return True
+        self._reap_stale_socket_mpv()
         Path(self.socket_path).unlink(missing_ok=True)
         cmd = ["mpv", "--no-video", "--idle=yes", "--really-quiet", f"--input-ipc-server={self.socket_path}"]
         audio_dev = config_store.config.music.audio_device
@@ -178,7 +196,7 @@ class MpvPlayer:
                             self._persist_state()
                         if abs(self.position - last_pos_broadcast) >= 1.0:
                             last_pos_broadcast = self.position
-                            await ws_hub.broadcast("music", self.status())
+                            await ws_hub.broadcast("music", {"position": round(self.position, 1)})
                     elif name == "duration" and isinstance(data, (int, float)):
                         self.duration = float(data)
                         await ws_hub.broadcast("music", self.status())
@@ -239,9 +257,17 @@ class MpvPlayer:
         if self._listener_task:
             self._listener_task.cancel()
             await asyncio.gather(self._listener_task, return_exceptions=True)
+            self._listener_task = None
         await self._reset_ipc()
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                await asyncio.to_thread(proc.wait, 2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                await asyncio.to_thread(proc.wait, 2.0)
 
     async def _send_cmd(self, command: list[Any]) -> dict[str, Any]:
         async with self._ipc_lock:

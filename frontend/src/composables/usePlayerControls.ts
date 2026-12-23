@@ -1,4 +1,4 @@
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useAppStore } from "../stores/app";
 
 export function formatClockDuration(sec?: number, emptyLabel = "00:00"): string {
@@ -18,27 +18,38 @@ export function formatPlayCount(count?: number): string {
 
 export function usePlayerControls() {
   const store = useAppStore();
+  const seekPreview = ref<number | null>(null);
+  const positionForDisplay = computed(() => seekPreview.value ?? store.displayPosition);
 
   const progressPct = computed(() => {
     if (!store.music.duration || store.music.duration <= 0) return 0;
-    return Math.min(100, Math.max(0, (store.music.position / store.music.duration) * 100));
+    return Math.min(100, Math.max(0, (positionForDisplay.value / store.music.duration) * 100));
   });
 
   const playModeLabel = computed(() =>
     store.playMode === "single" ? "单曲循环" : store.playMode === "shuffle" ? "随机播放" : "列表循环",
   );
 
-  function handleProgressBarSeek(event: MouseEvent) {
-    const target = event.currentTarget as HTMLElement;
-    const rect = target.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-    store.seekPosition(ratio * (store.music.duration || 1));
+  function previewSeek(event: Event) {
+    seekPreview.value = (event.currentTarget as HTMLInputElement).valueAsNumber;
+  }
+
+  function commitSeek(event: Event) {
+    void store.seekPosition((event.currentTarget as HTMLInputElement).valueAsNumber);
+    seekPreview.value = null;
+  }
+
+  function cancelSeek() {
+    seekPreview.value = null;
   }
 
   return {
     progressPct,
     playModeLabel,
-    handleProgressBarSeek,
+    positionForDisplay,
+    previewSeek,
+    commitSeek,
+    cancelSeek,
     formatClockDuration,
     formatPlayCount,
   };

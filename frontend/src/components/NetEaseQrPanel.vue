@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { LogOut } from "lucide-vue-next";
 import { apiGet, apiPost, requireOperationSuccess, type OperationResult } from "../api/client";
 import { useAppStore } from "../stores/app";
@@ -27,6 +27,7 @@ const qrUnikey = ref("");
 let qrPollTimer: number | null = null;
 let qrGeneration = 0;
 let pollingKey = "";
+let panelActive = false;
 
 function stopQrPolling() {
   if (qrPollTimer !== null) {
@@ -36,6 +37,7 @@ function stopQrPolling() {
 }
 
 async function fetchQrCode() {
+  if (!panelActive || !store.screenOn) return;
   stopQrPolling();
   const generation = ++qrGeneration;
   qrUnikey.value = "";
@@ -101,16 +103,37 @@ async function handleLogout() {
   await fetchQrCode();
 }
 
-onMounted(() => {
-  if (props.autoFetch && !store.music.logged_in) {
+function activatePanel() {
+  if (panelActive) return;
+  panelActive = true;
+  if (!store.music.logged_in && (props.autoFetch || qrImage.value)) {
+    void fetchQrCode();
+  }
+}
+
+function deactivatePanel() {
+  panelActive = false;
+  pauseQrPolling();
+}
+
+function pauseQrPolling() {
+  qrGeneration += 1;
+  stopQrPolling();
+}
+
+watch(() => store.screenOn, (on) => {
+  if (!panelActive) return;
+  if (!on) {
+    pauseQrPolling();
+  } else if (!store.music.logged_in && (props.autoFetch || qrImage.value)) {
     void fetchQrCode();
   }
 });
 
-onUnmounted(() => {
-  qrGeneration += 1;
-  stopQrPolling();
-});
+onMounted(activatePanel);
+onActivated(activatePanel);
+onDeactivated(deactivatePanel);
+onUnmounted(deactivatePanel);
 </script>
 
 <template>

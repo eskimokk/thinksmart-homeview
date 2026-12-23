@@ -68,10 +68,13 @@ agent/
 └── deploy/                                # ThinkSmart View 真机部署模板（已真机验证）
     ├── greetd/config.toml                 # tty1 自动登录拉起 launch-sway.sh
     ├── sway/config                        # DSI-1 270° 横屏、触控坐标映射与物理音量键联动
-    ├── kiosk/launch-sway.sh               # 冷开机等待 /dev/dri/card0 与 cairo/WebKit 环境封装
+    ├── kiosk/launch-sway.sh               # 冷开机等待 /dev/dri/card0
+    ├── kiosk/launch-kiosk.py              # FD506 GPU 渲染启动与软件回退守护
     ├── kiosk/thinksmart-kiosk.py          # GTK4 + WebKitGTK 6.0 全屏 Wayland Kiosk 启动器
     ├── systemd/thinksmart-backend.service # FastAPI 用户级后台服务（等待内置 Source 就绪）
     ├── systemd/tas5782m-preinit.service   # 开机 1s 静音 S16LE 功放预热（替代上游 Front_Left.wav 防开机播报 "Left"）
+    ├── systemd/thinksmart-wifi-watchdog.* # 每 90s 网关保活 + ath10k_sdio 假死自愈定时器
+    ├── systemd/99-thinksmart-timesync.conf# 国内 NTP 源（阿里云/腾讯云）与 Asia/Shanghai 时区同步
     ├── systemd/99-no-coredump.conf        # 禁用 systemd-coredump 防 2 GB RAM / 8 GB eMMC 崩溃转储风暴
     ├── systemd/tmp.mount                  # /tmp 限额 192 MB tmpfs（重启生效，保护 8 GB eMMC 寿命）
     ├── wireplumber/55-thinksmart-s16.lua  # WirePlumber 0.4（优先级 <90）S16LE 锁定与 TAS5782M 防休眠规则

@@ -1,25 +1,33 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { CloudSun, ImagePlus, Pause, Play, Clock } from "lucide-vue-next";
 import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
 
-const currentIndex = ref(0);
-const shuffleBag = ref<string[]>([]);
 const activeLayer = ref<0 | 1>(0);
 const layerUrls = ref<[string, string]>(["", ""]);
+let pendingLayer: 0 | 1 | null = null;
+const loadedUrls = ["", ""];
 let slideTimer: number | null = null;
+const photoVisible = computed(() =>
+  store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame" && store.screenOn,
+);
+
+const clockNow = computed(() => (photoVisible.value ? store.now : null));
 
 const timeHHMM = computed(() => {
-  const h = String(store.now.getHours()).padStart(2, "0");
-  const m = String(store.now.getMinutes()).padStart(2, "0");
+  const now = clockNow.value;
+  if (!now) return "";
+  const h = String(now.getHours()).padStart(2, "0");
+  const m = String(now.getMinutes()).padStart(2, "0");
   return `${h}:${m}`;
 });
 
 const dateStr = computed(() => {
-  const d = store.now;
+  const d = clockNow.value;
+  if (!d) return "";
   const datePart = `${d.getMonth() + 1}月${d.getDate()}日`;
   const weekday = d.toLocaleDateString("zh-CN", { weekday: "long" });
   return `${datePart} ${weekday}`;
@@ -29,88 +37,76 @@ const fitClass = computed(() =>
   store.config.ui.photo_fit === "contain" ? "object-contain" : "object-cover",
 );
 
-const currentPhoto = computed(() => {
-  if (!store.photos.length) return null;
-  const idx = ((currentIndex.value % store.photos.length) + store.photos.length) % store.photos.length;
-  return store.photos[idx] ?? null;
-});
-
-function refillShuffleBag(excludeId?: string) {
-  const ids = store.photos.map((p) => p.id);
-  for (let i = ids.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [ids[i], ids[j]] = [ids[j], ids[i]];
-  }
-  if (excludeId && ids.length > 1 && ids[0] === excludeId) {
-    const swapIdx = ids.length - 1;
-    [ids[0], ids[swapIdx]] = [ids[swapIdx], ids[0]];
-  }
-  shuffleBag.value = ids;
-}
-
 function showPhotoUrl(url: string) {
   if (!url) {
     layerUrls.value = ["", ""];
+    loadedUrls[0] = loadedUrls[1] = "";
+    pendingLayer = null;
     return;
   }
-  if (layerUrls.value[activeLayer.value] === url) return;
+  if (layerUrls.value[activeLayer.value] === url) {
+    pendingLayer = null;
+    return;
+  }
   const nextLayer: 0 | 1 = activeLayer.value === 0 ? 1 : 0;
+  pendingLayer = nextLayer;
+  if (loadedUrls[nextLayer] === url) {
+    activeLayer.value = nextLayer;
+    pendingLayer = null;
+    return;
+  }
+  if (layerUrls.value[nextLayer] !== url) loadedUrls[nextLayer] = "";
   layerUrls.value[nextLayer] = url;
-  activeLayer.value = nextLayer;
+}
+
+function photoLoaded(layer: 0 | 1) {
+  loadedUrls[layer] = layerUrls.value[layer];
+  if (pendingLayer === layer && layerUrls.value[layer] === store.currentPhoto?.url) {
+    activeLayer.value = layer;
+    pendingLayer = null;
+  }
+}
+
+function photoFailed(layer: 0 | 1) {
+  loadedUrls[layer] = "";
+  if (pendingLayer === layer) {
+    pendingLayer = null;
+    layerUrls.value[layer] = "";
+  }
 }
 
 function stepPhoto(delta: 1 | -1) {
-  const total = store.photos.length;
-  if (total <= 1) return;
-  if (delta === 1 && store.config.ui.photo_order === "shuffle") {
-    const curId = currentPhoto.value?.id;
-    let remaining = shuffleBag.value.filter((id) => store.photos.some((p) => p.id === id) && id !== curId);
-    if (!remaining.length) {
-      refillShuffleBag(curId);
-      remaining = shuffleBag.value.filter((id) => id !== curId);
-    }
-    const nextId = remaining.shift();
-    shuffleBag.value = remaining;
-    if (nextId) {
-      const idx = store.photos.findIndex((p) => p.id === nextId);
-      if (idx >= 0) {
-        currentIndex.value = idx;
-        return;
-      }
-    }
-  }
-  currentIndex.value = (currentIndex.value + delta + total) % total;
+  store.stepPhoto(delta);
 }
 
-function selectPhotoById(photoId: string) {
-  const idx = store.photos.findIndex((p) => p.id === photoId);
-  if (idx >= 0) {
-    currentIndex.value = idx;
-    restartTimer();
-  }
-}
-
-function restartTimer() {
+function stopTimer() {
   if (slideTimer !== null) {
     window.clearInterval(slideTimer);
     slideTimer = null;
   }
+}
+
+function restartTimer() {
+  stopTimer();
   const sec = store.config.ui.photo_interval_seconds;
-  if (sec > 0 && store.photos.length > 1) {
+  if (photoVisible.value && sec > 0 && store.photos.length > 1) {
     slideTimer = window.setInterval(() => stepPhoto(1), sec * 1000);
   }
 }
 
-let pointerStart: { x: number; y: number; time: number } | null = null;
+let pointerStart: { x: number; y: number } | null = null;
 let lastGestureAt = 0;
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLElement && Boolean(target.closest("button, a, input, [data-no-swipe]"));
+  return target instanceof Element && Boolean(target.closest("button, a, input, [data-no-swipe]"));
 }
 
 function handlePointerDown(event: PointerEvent) {
-  if (store.photos.length <= 1 || isInteractiveTarget(event.target)) return;
-  pointerStart = { x: event.clientX, y: event.clientY, time: Date.now() };
+  if (store.photos.length <= 1 || isInteractiveTarget(event.target)) {
+    pointerStart = null;
+    return;
+  }
+  pointerStart = { x: event.clientX, y: event.clientY };
 }
 
 function handlePointerUp(event: PointerEvent) {
@@ -170,54 +166,38 @@ async function switchBackToClock(event: Event) {
 }
 
 watch(
-  currentPhoto,
-  (photo) => {
-    showPhotoUrl(photo?.url || "");
+  [photoVisible, () => store.currentPhoto?.url],
+  ([visible, url]) => {
+    if (visible) showPhotoUrl(url || "");
   },
   { immediate: true },
 );
 
 watch(
-  () => [store.photos.length, store.config.ui.photo_interval_seconds, store.config.ui.photo_order],
-  () => {
-    if (store.photos.length > 0 && currentIndex.value >= store.photos.length) {
-      currentIndex.value = 0;
-    }
-    refillShuffleBag(currentPhoto.value?.id);
-    restartTimer();
-  },
+  [photoVisible, () => store.photos.length, () => store.config.ui.photo_interval_seconds, () => store.config.ui.photo_order],
+  restartTimer,
+  { immediate: true },
 );
 
 watch(
   () => store.photoControlTick.seq,
-  () => {
-    const cmd = store.photoControlTick;
-    if (cmd.action === "select" && cmd.photo_id) {
-      selectPhotoById(cmd.photo_id);
-    } else if (cmd.action === "next") {
-      stepPhoto(1);
-      restartTimer();
-    } else if (cmd.action === "prev") {
-      stepPhoto(-1);
-      restartTimer();
-    }
-  },
+  restartTimer,
 );
 
 onMounted(() => {
   if (!store.photos.length) {
     void store.refreshPhotos();
   }
-  refillShuffleBag(currentPhoto.value?.id);
-  restartTimer();
 });
 
-onUnmounted(() => {
-  if (slideTimer !== null) {
-    window.clearInterval(slideTimer);
-    slideTimer = null;
-  }
-});
+function deactivatePhotoFrame() {
+  pointerStart = null;
+  stopTimer();
+}
+
+onActivated(restartTimer);
+onDeactivated(deactivatePhotoFrame);
+onUnmounted(deactivatePhotoFrame);
 </script>
 
 <template>
@@ -233,17 +213,21 @@ onUnmounted(() => {
       <img
         v-if="layerUrls[0]"
         :src="layerUrls[0]"
+        @load="photoLoaded(0)"
+        @error="photoFailed(0)"
         alt=""
         draggable="false"
-        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-700"
+        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-250"
         :class="[fitClass, activeLayer === 0 ? 'opacity-100' : 'opacity-0']"
       />
       <img
         v-if="layerUrls[1]"
         :src="layerUrls[1]"
+        @load="photoLoaded(1)"
+        @error="photoFailed(1)"
         alt=""
         draggable="false"
-        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-700"
+        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-250"
         :class="[fitClass, activeLayer === 1 ? 'opacity-100' : 'opacity-0']"
       />
 
@@ -310,6 +294,7 @@ onUnmounted(() => {
       <span v-if="store.weather?.condition" class="text-xs text-white/80">
         {{ store.weather.condition }}
       </span>
+      <span v-if="store.weather?.stale" class="text-xs text-white/70">缓存</span>
     </div>
 
     <!-- Plan B: Bottom-Left compact clock & date + Bottom-Center mini music bar -->
@@ -347,7 +332,7 @@ onUnmounted(() => {
           @click="toggleMusic"
           class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-sm"
         >
-          <Pause v-if="store.music.is_playing" :size="18" />
+          <Pause v-if="store.displayPlaying" :size="18" />
           <Play v-else :size="18" class="translate-x-0.5 fill-current" />
         </button>
       </div>

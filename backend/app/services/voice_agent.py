@@ -10,6 +10,7 @@ from app.services.ha_client import ha_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
 from app.services.netease import netease_service
+from app.services.photo_service import photo_service
 from app.services.tts_service import tts_service
 from app.services.weather_service import fetch_weather, geocode_city
 from app.ws_hub import ws_hub
@@ -67,10 +68,13 @@ class VoiceAgent:
     async def _tool_weather_get(self, args: dict[str, Any]) -> dict[str, Any]:
         w = await fetch_weather(args.get("city"))
         if not w.get("error") and w.get("temp") is not None:
-            spoken = f"{w['city']}现在{w['condition']}，气温 {round(w['temp'])} 度"
+            prefix = "上次获取的天气显示，" if w.get("stale") else ""
+            spoken = f"{prefix}{w['city']}{w['condition']}，气温 {round(w['temp'])} 度"
             if w.get("temp_min") is not None and w.get("temp_max") is not None:
                 spoken += f"，今天 {round(w['temp_min'])} 到 {round(w['temp_max'])} 度"
             w["spoken"] = spoken + "。"
+        elif not w.get("error"):
+            w["error"] = "暂时无法获取天气数据"
         return w
 
     async def _tool_weather_set_city(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -116,9 +120,11 @@ class VoiceAgent:
         action = str(args.get("action", "next"))
         if action not in ("next", "prev"):
             return {"ok": False, "error": f"不支持的相框操作: {action}"}
-        await ws_hub.broadcast("photo_control", {"action": action, "photo_id": ""})
+        result = await photo_service.control(action)
+        if not result["ok"]:
+            return result
         spoken = "已切换到下一张照片。" if action == "next" else "已切换到上一张照片。"
-        return {"ok": True, "action": action, "spoken": spoken}
+        return {**result, "spoken": spoken}
 
     async def _tool_display_set_brightness(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("delta") is not None:
@@ -218,13 +224,18 @@ class VoiceAgent:
             "barge_in_enabled": ("开启语音打断", "关闭语音打断"),
             "beamforming_enabled": ("开启双麦波束成形", "关闭双麦波束成形"),
         }
-        voice_patch: dict[str, bool] = {}
+        voice_patch: dict[str, bool | str] = {}
         changes: list[str] = []
         for key, (on_label, off_label) in option_labels.items():
             if args.get(key) is not None:
                 val = bool(args[key])
                 voice_patch[key] = val
                 changes.append(on_label if val else off_label)
+        modes = {"mono": "切换左麦单路唤醒", "dual_channel": "切换双麦独立唤醒", "broadside": "切换双麦混合唤醒"}
+        mode = args.get("kws_input_mode")
+        if isinstance(mode, str) and mode in modes:
+            voice_patch["kws_input_mode"] = mode
+            changes.append(modes[mode])
         if not voice_patch:
             return {"ok": False, "error": "未指定要修改的语音前端开关"}
 
@@ -235,6 +246,7 @@ class VoiceAgent:
             "enc_enabled": vc.enc_enabled,
             "barge_in_enabled": vc.barge_in_enabled,
             "beamforming_enabled": vc.beamforming_enabled,
+            "kws_input_mode": vc.kws_input_mode,
             "spoken": f"已为您{'并'.join(changes)}。",
         }
 

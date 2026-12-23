@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
 import { Check, Clock, Image, Trash2, Upload, X } from "lucide-vue-next";
 import {
   apiDelete,
@@ -17,6 +17,9 @@ const store = useAppStore();
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const uploadingPhotos = ref(false);
 const confirmClear = ref(false);
+const galleryVisible = ref(false);
+let clearConfirmTimer: number | null = null;
+const MAX_BATCH_BYTES = 20 * 1024 * 1024;
 
 const intervalOptions = [
   { value: 15, label: "15 秒" },
@@ -50,10 +53,9 @@ const lanAddress = computed(() => {
 });
 
 async function patchUiOption(partialUi: Partial<AppConfig["ui"]>, msg?: string) {
-  Object.assign(props.draft.ui, partialUi);
-  Object.assign(store.config.ui, partialUi);
   try {
     await store.patchConfig({ ui: partialUi });
+    Object.assign(props.draft.ui, partialUi);
     if (msg) emit("notify", msg);
   } catch (err) {
     emit("notify", err instanceof Error ? `保存失败：${err.message}` : "保存失败");
@@ -61,9 +63,7 @@ async function patchUiOption(partialUi: Partial<AppConfig["ui"]>, msg?: string) 
 }
 
 async function selectStandbyMode(mode: "clock" | "photo_frame") {
-  props.draft.ui.standby_mode = mode;
-  await store.setStandbyMode(mode);
-  emit("notify", mode === "photo_frame" ? "已切换为：电子相框待机" : "已切换为：时钟与天气待机");
+  await patchUiOption({ standby_mode: mode }, mode === "photo_frame" ? "已切换为：电子相框待机" : "已切换为：时钟与天气待机");
 }
 
 function triggerPhotoPicker() {
@@ -78,18 +78,41 @@ async function handlePhotoUpload(event: Event) {
   uploadingPhotos.value = true;
   emit("notify", `正在上传并优化 ${files.length} 张照片…`);
   try {
-    const form = new FormData();
+    const batches: File[][] = [];
+    let batch: File[] = [];
+    let bytes = 0;
+    let uploaded = 0;
+    const errors: string[] = [];
     for (const file of Array.from(files)) {
-      form.append("files", file);
+      if (file.size > MAX_BATCH_BYTES) {
+        errors.push(`${file.name}：单张图片超过 20 MB`);
+        continue;
+      }
+      if (batch.length && bytes + file.size > MAX_BATCH_BYTES) {
+        batches.push(batch);
+        batch = [];
+        bytes = 0;
+      }
+      batch.push(file);
+      bytes += file.size;
     }
-    const res = await apiUpload<PhotoGalleryState & { uploaded?: unknown[]; errors?: string[] }>(
-      "/api/photos/upload",
-      form,
-    );
-    store.applyPhotoGallery(res);
-    const okCount = res.uploaded?.length || 0;
-    const errTip = res.errors?.length ? `（${res.errors.length} 张跳过）` : "";
-    emit("notify", `已上传 ${okCount} 张照片${errTip}`);
+    if (batch.length) batches.push(batch);
+    for (const group of batches) {
+      const form = new FormData();
+      group.forEach((file) => form.append("files", file));
+      try {
+        const res = await apiUpload<PhotoGalleryState & { uploaded?: unknown[]; errors?: string[] }>("/api/photos/upload", form);
+        store.applyPhotoGallery(res);
+        uploaded += res.uploaded?.length || 0;
+        errors.push(...(res.errors || []));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "上传失败";
+        errors.push(...group.map((file) => `${file.name}：${message}`));
+      }
+      emit("notify", `已处理 ${uploaded + errors.length}/${files.length} 张照片…`);
+    }
+    const errTip = errors.length ? `，${errors.length} 张未上传（${errors[0]}）` : "";
+    emit("notify", `已上传 ${uploaded} 张照片${errTip}`);
   } catch (err) {
     emit("notify", err instanceof Error ? `上传失败：${err.message}` : "上传失败");
   } finally {
@@ -100,9 +123,6 @@ async function handlePhotoUpload(event: Event) {
 
 async function selectPhotoOnScreen(photoId: string) {
   try {
-    if (store.config.ui.standby_mode !== "photo_frame") {
-      await selectStandbyMode("photo_frame");
-    }
     await apiPost("/api/photos/control", { action: "select", photo_id: photoId });
     emit("notify", "已切换屏幕展示该照片");
   } catch (err) {
@@ -123,23 +143,36 @@ async function removePhoto(photoId: string) {
 async function clearAllPhotos() {
   if (!confirmClear.value) {
     confirmClear.value = true;
-    window.setTimeout(() => {
+    clearConfirmTimer = window.setTimeout(() => {
       confirmClear.value = false;
+      clearConfirmTimer = null;
     }, 4000);
     return;
   }
   confirmClear.value = false;
+  if (clearConfirmTimer !== null) {
+    window.clearTimeout(clearConfirmTimer);
+    clearConfirmTimer = null;
+  }
   try {
-    const res = await apiDelete<PhotoGalleryState>("/api/photos");
+    const res = await apiDelete<PhotoGalleryState & { ok: boolean }>("/api/photos");
     store.applyPhotoGallery(res);
-    emit("notify", "已清空相册");
+    emit("notify", res.ok ? "已清空相册" : `未能删除全部照片，还剩 ${res.count} 张`);
   } catch (err) {
     emit("notify", err instanceof Error ? err.message : "清空失败");
   }
 }
 
 onMounted(() => {
+  galleryVisible.value = true;
   void store.refreshPhotos();
+});
+onActivated(() => { galleryVisible.value = true; });
+onDeactivated(() => {
+  galleryVisible.value = false;
+  confirmClear.value = false;
+  if (clearConfirmTimer !== null) window.clearTimeout(clearConfirmTimer);
+  clearConfirmTimer = null;
 });
 </script>
 
@@ -333,7 +366,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-if="store.photos.length > 0" class="mt-4 grid grid-cols-3 gap-2.5 sm:grid-cols-4">
+      <div v-if="galleryVisible && store.photos.length > 0" class="mt-4 grid grid-cols-3 gap-2.5 sm:grid-cols-4">
         <div
           v-for="photo in store.photos"
           :key="photo.id"
@@ -343,6 +376,7 @@ onMounted(() => {
             :src="photo.url"
             alt=""
             loading="lazy"
+            decoding="async"
             @click="selectPhotoOnScreen(photo.id)"
             class="h-full w-full cursor-pointer object-cover transition-transform duration-200 group-hover:scale-105"
             title="点击立即在屏幕展示"
@@ -357,7 +391,7 @@ onMounted(() => {
           </button>
         </div>
       </div>
-      <p v-else class="mt-4 text-xs text-[var(--text-muted)]">
+      <p v-else-if="!store.photos.length" class="mt-4 text-xs text-[var(--text-muted)]">
         暂无照片。点击「上传照片」或将图片放到设备 <span class="font-mono">backend/photos/</span> 目录即可自动识别。
       </p>
     </div>

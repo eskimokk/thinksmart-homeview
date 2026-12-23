@@ -150,13 +150,12 @@ async def _open_input_stream(**kwargs):
 
 def _decode_kws_streams(spotter: Any, streams: list[Any], audio_streams: list[Any]) -> str:
     """Feeds 1 or 2 clean audio streams (dual_channel / mono / broadside) into parallel KWS streams."""
-    for idx, samples in enumerate(audio_streams):
-        if idx >= len(streams):
-            break
-        st = streams[idx]
+    active = streams[:len(audio_streams)]
+    for st, samples in zip(active, audio_streams):
         st.accept_waveform(SAMPLE_RATE, samples)
-        while spotter.is_ready(st):
-            spotter.decode_stream(st)
+    while ready := [st for st in active if spotter.is_ready(st)]:
+        spotter.decode_streams(ready)
+    for st in active:
         result = spotter.get_result(st)
         if result:
             for s in streams:
@@ -243,7 +242,10 @@ class VoiceListener:
             encoder=self._find_model_file(model_dir, "encoder"),
             decoder=self._find_model_file(model_dir, "decoder"),
             joiner=self._find_model_file(model_dir, "joiner"),
-            num_threads=2,
+            # Encoder/decoder/joiner each create an ONNX Runtime thread pool.
+            # On the A53 a single thread avoids three busy-waiting workers;
+            # batch the two mic streams to amortize inference overhead.
+            num_threads=1,
             max_active_paths=4,
             keywords_file=str(KEYWORDS_FILE),
             keywords_score=1.5,
@@ -465,10 +467,16 @@ class VoiceListener:
                     self._kws_error = ""
                     self._kws_running = True
                     kws_streams = [spotter.create_stream(), spotter.create_stream()]
+                    kws_mode = config_store.config.voice.kws_input_mode
                     kws_suppressed = False
 
                     while True:
                         vc = config_store.config.voice
+                        if vc.kws_input_mode != kws_mode:
+                            for stream in kws_streams:
+                                spotter.reset_stream(stream)
+                            self._frontend.reset_kws_context()
+                            kws_mode = vc.kws_input_mode
                         if self._manual_trigger_event.is_set():
                             self._manual_trigger_event.clear()
                             fut = self._manual_result_future

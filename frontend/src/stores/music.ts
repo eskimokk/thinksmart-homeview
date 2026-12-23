@@ -47,6 +47,12 @@ export const useMusicStore = defineStore("music", () => {
   const userPlaylists = ref<NetEasePlaylist[]>([]);
   const recommendPlaylists = ref<NetEasePlaylist[]>([]);
   const playError = ref<string>("");
+  const playbackPending = ref(false);
+  const pendingTrackId = ref<number | null>(null);
+  const pendingPlaying = ref<boolean | null>(null);
+  const displayPlaying = computed(() => pendingPlaying.value ?? music.value.is_playing);
+  const pendingPosition = ref<number | null>(null);
+  const displayPosition = computed(() => pendingPosition.value ?? music.value.position);
   const ambientPrimary = ref<string>(DEMO_TRACKS[0].accentPrimary);
   const ambientSecondary = ref<string>(DEMO_TRACKS[0].accentSecondary);
 
@@ -106,13 +112,16 @@ export const useMusicStore = defineStore("music", () => {
       similarTracks.value = DEMO_TRACKS.filter((t) => t.id !== track.id);
       return;
     }
-    const [lyricRes, simRes] = await Promise.allSettled([
-      apiGet<{ lyric: string }>(`/api/music/lyric?id=${track.id}`),
-      apiGet<{ songs: Track[] }>(`/api/music/similar?id=${track.id}`),
+    currentLyrics.value = [];
+    similarTracks.value = [];
+    await Promise.allSettled([
+      apiGet<{ lyric: string }>(`/api/music/lyric?id=${track.id}`).then((res) => {
+        if (music.value.track?.id === track.id) currentLyrics.value = parseLrc(res.lyric || "");
+      }),
+      apiGet<{ songs: Track[] }>(`/api/music/similar?id=${track.id}`).then((res) => {
+        if (music.value.track?.id === track.id) similarTracks.value = res.songs || [];
+      }),
     ]);
-    if (music.value.track?.id !== track.id) return;
-    currentLyrics.value = lyricRes.status === "fulfilled" && lyricRes.value.lyric ? parseLrc(lyricRes.value.lyric) : [];
-    similarTracks.value = simRes.status === "fulfilled" ? simRes.value.songs || [] : [];
   }
 
   function updateAmbientFromTrack(track: Track | null) {
@@ -177,15 +186,19 @@ export const useMusicStore = defineStore("music", () => {
       }
       if (music.value.track?.id !== prevTrackId) {
         updateAmbientFromTrack(music.value.track);
-        await loadLyricsAndSimilar(music.value.track);
+        void loadLyricsAndSimilar(music.value.track);
       }
-      await refreshNetEaseLibrary();
+      void refreshNetEaseLibrary();
     } catch {
       // Keep local preview playlist when backend offline
     }
   }
 
   function applyMusicEvent(payload: Record<string, unknown>) {
+    if (Object.keys(payload).length === 1 && typeof payload.position === "number") {
+      music.value.position = payload.position;
+      return;
+    }
     const prevId = music.value.track?.id;
     const previousLogin = music.value.logged_in;
     isDemoMusic.value = false;
@@ -211,6 +224,18 @@ export const useMusicStore = defineStore("music", () => {
   }
 
   async function playTrack(track: Track | DemoTrack, openVinyl = false) {
+    if (playbackPending.value) return;
+    playbackPending.value = true;
+    pendingTrackId.value = track.id;
+    try {
+      await performPlayTrack(track, openVinyl);
+    } finally {
+      pendingTrackId.value = null;
+      playbackPending.value = false;
+    }
+  }
+
+  async function performPlayTrack(track: Track | DemoTrack, openVinyl: boolean) {
     playError.value = "";
     if (!music.value.mpv_available) browserAudio.ensure();
 
@@ -230,13 +255,10 @@ export const useMusicStore = defineStore("music", () => {
       try {
         const res = await apiPost<MusicState & OperationResult>("/api/music/play", targetTrack);
         if (Array.isArray(res.queue)) {
-          music.value = { ...music.value, ...res };
-          browserAudio.sync(music.value);
+          applyMusicEvent(res as unknown as Record<string, unknown>);
         }
         requireOperationSuccess(res, "无法播放该歌曲");
         isDemoMusic.value = false;
-        updateAmbientFromTrack(targetTrack);
-        await loadLyricsAndSimilar(targetTrack);
         if (openVinyl) vinylPlayerOpen.value = true;
         return;
       } catch (err) {
@@ -265,11 +287,12 @@ export const useMusicStore = defineStore("music", () => {
       queue_index: idx,
     };
     updateAmbientFromTrack(track);
-    await loadLyricsAndSimilar(track);
+    void loadLyricsAndSimilar(track);
     if (openVinyl) vinylPlayerOpen.value = true;
   }
 
   async function togglePlayPause() {
+    if (playbackPending.value) return;
     playError.value = "";
     if (!music.value.mpv_available) browserAudio.ensure();
     if (
@@ -282,15 +305,19 @@ export const useMusicStore = defineStore("music", () => {
       return;
     }
     if (!isDemoMusic.value) {
+      playbackPending.value = true;
+      pendingPlaying.value = !music.value.is_playing;
       try {
         const res = await apiPost<MusicState & OperationResult>("/api/music/toggle");
-        music.value = { ...music.value, ...res };
-        browserAudio.sync(music.value);
+        applyMusicEvent(res as unknown as Record<string, unknown>);
         requireOperationSuccess(res, "播放状态更新失败");
         return;
       } catch (err) {
         playError.value = err instanceof Error ? err.message : "播放状态更新失败";
         return;
+      } finally {
+        pendingPlaying.value = null;
+        playbackPending.value = false;
       }
     }
     music.value.is_playing = !music.value.is_playing;
@@ -310,23 +337,22 @@ export const useMusicStore = defineStore("music", () => {
   }
 
   async function stepTrack(direction: 1 | -1, autoAdvance = false) {
+    if (playbackPending.value) return;
     playError.value = "";
     if (!isDemoMusic.value) {
+      playbackPending.value = true;
       try {
         const res = await apiPost<MusicState & OperationResult>(
           direction === 1 ? "/api/music/next" : "/api/music/prev",
         );
-        music.value = { ...music.value, ...res };
-        browserAudio.sync(music.value);
+        applyMusicEvent(res as unknown as Record<string, unknown>);
         requireOperationSuccess(res, "切歌失败");
-        if (music.value.track) {
-          updateAmbientFromTrack(music.value.track);
-          await loadLyricsAndSimilar(music.value.track);
-        }
         return;
       } catch (err) {
         playError.value = err instanceof Error ? err.message : "切歌失败";
         return;
+      } finally {
+        playbackPending.value = false;
       }
     }
     const len = music.value.queue.length;
@@ -347,20 +373,32 @@ export const useMusicStore = defineStore("music", () => {
   const prevTrack = () => stepTrack(-1, false);
 
   async function seekPosition(seconds: number) {
+    if (playbackPending.value) return;
     const target = Math.max(0, Math.min(music.value.duration || 1, seconds));
     if (isDemoMusic.value) {
       music.value.position = target;
       return;
     }
-    try {
-      const res = await apiPost<MusicState & OperationResult>("/api/music/seek", { seconds: target });
-      music.value = { ...music.value, ...res };
-      requireOperationSuccess(res, "播放进度调整失败");
-      browserAudio.seek(res.position);
-      playError.value = "";
-    } catch (err) {
-      playError.value = err instanceof Error ? err.message : "播放进度调整失败";
+    const inFlight = pendingPosition.value !== null;
+    const trackId = music.value.track?.id;
+    pendingPosition.value = target;
+    if (inFlight) return;
+    // Coalesce repeated taps into the latest target and keep the local slider
+    // responsive while mpv acknowledges each command.
+    while (pendingPosition.value !== null && music.value.track?.id === trackId) {
+      const requested: number = pendingPosition.value;
+      try {
+        const res = await apiPost<MusicState & OperationResult>("/api/music/seek", { seconds: requested });
+        music.value = { ...music.value, ...res };
+        requireOperationSuccess(res, "播放进度调整失败");
+        browserAudio.seek(res.position);
+        playError.value = "";
+      } catch (err) {
+        playError.value = err instanceof Error ? err.message : "播放进度调整失败";
+      }
+      if (pendingPosition.value === requested) pendingPosition.value = null;
     }
+    pendingPosition.value = null;
   }
 
   return {
@@ -374,6 +412,10 @@ export const useMusicStore = defineStore("music", () => {
     userPlaylists,
     recommendPlaylists,
     playError,
+    playbackPending,
+    pendingTrackId,
+    displayPlaying,
+    displayPosition,
     ambientPrimary,
     ambientSecondary,
     playMode,

@@ -60,7 +60,7 @@ const DEFAULT_CONFIG: AppConfig = {
     wake_word: "你好小刘",
     wake_word_pinyin: "n ǐ h ǎo x iǎo l iú",
     kws_threshold: 0.25,
-    kws_input_mode: "dual_channel",
+    kws_input_mode: "mono",
     beamforming_enabled: true,
     mic_distance_m: 0.07,
     enc_enabled: true,
@@ -110,9 +110,12 @@ export const useAppStore = defineStore("app", () => {
   let reconnectTimer: number | null = null;
   let clockTimer: number | null = null;
   let weatherTimer: number | null = null;
+  let weatherRetryTimer: number | null = null;
+  let weatherRequestGeneration = 0;
   let haTimer: number | null = null;
   let lastActivitySent = 0;
   let lifecycleRunning = false;
+  let lastHydrationStarted = 0;
   let voiceHideTimer: number | null = null;
 
   const isDaytime = computed(() => {
@@ -205,19 +208,43 @@ export const useAppStore = defineStore("app", () => {
 
   async function refreshSystemInfo() {
     try {
+      const prevIp = systemInfo.value?.ip || "";
       const info = await apiGet<SystemInfo>("/api/system/info");
       systemInfo.value = info;
       screenOn.value = info.screen_on;
+      const networkRecovered =
+        info.ip && info.ip !== "127.0.0.1" && (!prevIp || prevIp === "127.0.0.1" || prevIp !== info.ip);
+      if (networkRecovered && (!weather.value || weather.value.error || weather.value.stale || weather.value.temp == null)) {
+        void refreshWeather();
+      }
     } catch {
       // ignore
     }
   }
 
+  function clearWeatherRetryTimer() {
+    if (weatherRetryTimer !== null) {
+      window.clearTimeout(weatherRetryTimer);
+      weatherRetryTimer = null;
+    }
+  }
+
   async function refreshWeather() {
+    clearWeatherRetryTimer();
+    const generation = ++weatherRequestGeneration;
     try {
-      weather.value = await apiGet<WeatherState>("/api/weather/current");
+      const data = await apiGet<WeatherState>("/api/weather/current");
+      if (generation !== weatherRequestGeneration) return;
+      weather.value = data;
+      if (lifecycleRunning && (data.error || data.stale || data.temp == null)) {
+        weatherRetryTimer = window.setTimeout(() => void refreshWeather(), 30000);
+      }
     } catch {
+      if (generation !== weatherRequestGeneration) return;
       weather.value = { city: config.value.weather.city, error: "离线预览模式" };
+      if (lifecycleRunning) {
+        weatherRetryTimer = window.setTimeout(() => void refreshWeather(), 30000);
+      }
     }
   }
 
@@ -326,20 +353,28 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function hydrateDeviceState() {
+    const ts = Date.now();
+    // Startup fetches already in flight when the local WebSocket opens.
+    if (ts - lastHydrationStarted < 1000) return;
+    lastHydrationStarted = ts;
+    void Promise.all([
+      refreshConfig(),
+      refreshSystemInfo(),
+      refreshWeather(),
+      refreshHa(),
+      musicStore.refreshMusic(),
+      photoStore.refreshPhotos(),
+    ]);
+  }
+
   function connectWebSocket() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     try {
       ws = new WebSocket(getWsUrl());
       ws.onopen = () => {
         wsConnected.value = true;
-        void Promise.all([
-          refreshConfig(),
-          refreshSystemInfo(),
-          refreshWeather(),
-          refreshHa(),
-          musicStore.refreshMusic(),
-          photoStore.refreshPhotos(),
-        ]);
+        hydrateDeviceState();
       };
       ws.onclose = () => {
         wsConnected.value = false;
@@ -380,7 +415,12 @@ export const useAppStore = defineStore("app", () => {
           } else if (msg.type === "photo_control") {
             photoStore.handlePhotoControl(
               msg.payload as { action?: "next" | "prev" | "select"; photo_id?: string },
+              config.value.ui.photo_order,
             );
+            if (["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname)) {
+              activeTab.value = "standby";
+              musicStore.vinylPlayerOpen = false;
+            }
           }
         } catch {
           // ignore malformed event
@@ -392,6 +432,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   function reconnectWebSocket() {
+    lastHydrationStarted = 0;
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -407,14 +448,8 @@ export const useAppStore = defineStore("app", () => {
 
   function startLifecycle() {
     lifecycleRunning = true;
-    void Promise.all([
-      refreshConfig(),
-      refreshSystemInfo(),
-      refreshWeather(),
-      refreshHa(),
-      musicStore.refreshMusic(),
-      photoStore.refreshPhotos(),
-    ]);
+    lastHydrationStarted = 0;
+    hydrateDeviceState();
     connectWebSocket();
 
     clockTimer = window.setInterval(() => {
@@ -432,8 +467,10 @@ export const useAppStore = defineStore("app", () => {
 
   function stopLifecycle() {
     lifecycleRunning = false;
+    weatherRequestGeneration += 1;
     if (clockTimer !== null) window.clearInterval(clockTimer);
     if (weatherTimer !== null) window.clearInterval(weatherTimer);
+    clearWeatherRetryTimer();
     if (haTimer !== null) window.clearInterval(haTimer);
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
@@ -475,6 +512,7 @@ export const useAppStore = defineStore("app", () => {
     updateAmbientFromTrack: musicStore.updateAmbientFromTrack,
     applyPhotoGallery: photoStore.applyPhotoGallery,
     refreshPhotos: photoStore.refreshPhotos,
+    stepPhoto: (delta: 1 | -1) => photoStore.stepPhoto(delta, config.value.ui.photo_order),
     // System actions
     startLifecycle,
     stopLifecycle,

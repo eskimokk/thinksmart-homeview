@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onActivated } from "vue";
 import {
   CloudSun,
   Droplets,
@@ -14,17 +14,23 @@ import PhotoFrameCanvas from "../components/PhotoFrameCanvas.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
+const clockNow = computed(() =>
+  store.activeTab === "standby" && store.screenOn ? store.now : null,
+);
 
 const timeHHMM = computed(() => {
-  const h = String(store.now.getHours()).padStart(2, "0");
-  const m = String(store.now.getMinutes()).padStart(2, "0");
+  const now = clockNow.value;
+  if (!now) return "";
+  const h = String(now.getHours()).padStart(2, "0");
+  const m = String(now.getMinutes()).padStart(2, "0");
   return `${h}:${m}`;
 });
 
-const timeSec = computed(() => String(store.now.getSeconds()).padStart(2, "0"));
+const timeSec = computed(() => clockNow.value ? String(clockNow.value.getSeconds()).padStart(2, "0") : "");
 
 const dateStr = computed(() => {
-  const d = store.now;
+  const d = clockNow.value;
+  if (!d) return "";
   const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
   const weekday = d.toLocaleDateString("zh-CN", { weekday: "long" });
   return `${datePart} ${weekday}`;
@@ -36,11 +42,19 @@ async function toggleMusic(event: Event) {
   event.stopPropagation();
   await store.togglePlayPause();
 }
+
+onActivated(() => {
+  if (!store.weather || store.weather.error || store.weather.stale || store.weather.temp == null) {
+    void store.refreshWeather();
+  }
+});
 </script>
 
 <template>
-  <PhotoFrameCanvas v-if="store.config.ui.standby_mode === 'photo_frame'" />
-  <section v-else class="flex h-full w-full flex-col justify-between p-6 md:p-10">
+  <KeepAlive>
+    <PhotoFrameCanvas v-if="store.config.ui.standby_mode === 'photo_frame'" />
+  </KeepAlive>
+  <section v-if="store.config.ui.standby_mode === 'clock'" class="flex h-full w-full flex-col justify-between p-6 md:p-10">
     <!-- Top subtle status bar -->
     <header class="flex items-center justify-end text-xs text-[var(--text-secondary)]">
       <div class="flex items-center gap-2">
@@ -86,6 +100,7 @@ async function toggleMusic(event: Event) {
               <p class="text-xs text-[var(--text-muted)]">{{ store.weather?.city || store.config.weather.city }}</p>
               <p class="text-base font-medium text-[var(--text-primary)]">
                 {{ store.weather?.condition || (store.weather?.error ? "暂不可用" : "加载中…") }}
+                <span v-if="store.weather?.stale" class="ml-1 text-xs text-[var(--text-muted)]">缓存</span>
               </p>
             </div>
           </div>
@@ -169,7 +184,7 @@ async function toggleMusic(event: Event) {
           @click="toggleMusic"
           class="flex h-12 w-12 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-sm"
         >
-          <Pause v-if="store.music.is_playing" :size="20" />
+          <Pause v-if="store.displayPlaying" :size="20" />
           <Play v-else :size="20" class="translate-x-0.5 fill-current" />
         </button>
       </div>

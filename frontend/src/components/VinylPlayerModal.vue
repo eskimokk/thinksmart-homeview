@@ -18,14 +18,21 @@ import { usePlayerControls } from "../composables/usePlayerControls";
 import { findDemoTrack } from "../data/musicPreview";
 import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
+import { coverThumbnail } from "../utils/coverThumbnail";
 
 const store = useAppStore();
-const { progressPct, playModeLabel, handleProgressBarSeek, formatClockDuration } = usePlayerControls();
+const { progressPct, playModeLabel, positionForDisplay, previewSeek, commitSeek, cancelSeek, formatClockDuration } = usePlayerControls();
 
 const rightPanel = ref<"lyrics" | "queue" | "similar">("lyrics");
 const lyricContainer = ref<HTMLElement | null>(null);
+const visited = ref(store.vinylPlayerOpen);
+const playerVisible = computed(() => store.vinylPlayerOpen && store.screenOn);
+watch(() => store.vinylPlayerOpen, (open) => {
+  if (open) visited.value = true;
+});
 
 const activeLyricIndex = computed(() => {
+  if (!playerVisible.value) return -1;
   const lines = store.currentLyrics;
   if (!lines.length) return -1;
   const pos = store.music.position;
@@ -41,7 +48,7 @@ const activeLyricIndex = computed(() => {
 });
 
 async function scrollToActiveLyric(behavior: ScrollBehavior = "smooth") {
-  if (!store.vinylPlayerOpen || rightPanel.value !== "lyrics") return;
+  if (!playerVisible.value || rightPanel.value !== "lyrics") return;
   const idx = activeLyricIndex.value;
   if (idx < 0) return;
   await nextTick();
@@ -55,7 +62,7 @@ async function scrollToActiveLyric(behavior: ScrollBehavior = "smooth") {
 }
 
 watch(
-  [activeLyricIndex, () => store.vinylPlayerOpen, rightPanel],
+  [activeLyricIndex, playerVisible, rightPanel],
   ([, open, panel], [, prevOpen]) => {
     if (open && panel === "lyrics") {
       void scrollToActiveLyric(prevOpen ? "smooth" : "auto");
@@ -75,7 +82,8 @@ const currentTags = computed(() => {
 <template>
   <Transition name="vinyl-slide">
     <div
-      v-if="store.vinylPlayerOpen"
+      v-if="visited"
+      v-show="playerVisible"
       class="vinyl-ambient-backdrop fixed inset-0 z-30 flex flex-col justify-between px-8 py-6 text-white"
     >
       <!-- Top Header -->
@@ -153,7 +161,7 @@ const currentTags = computed(() => {
             <VinylDisc
               :cover="store.music.track?.cover"
               :gradient="store.currentTrackCoverGradient"
-              :playing="store.music.is_playing"
+              :playing="store.displayPlaying && playerVisible"
               size-class="h-full w-full"
               padding-class="p-[52px]"
               :title="store.music.track?.name || 'ThinkSmart'"
@@ -264,7 +272,7 @@ const currentTags = computed(() => {
                   class="h-10 w-10 shrink-0 overflow-hidden rounded-xl"
                   :style="song.cover ? {} : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#fc3d49,#fb923c)' }"
                 >
-                  <img v-if="song.cover" :src="song.cover" alt="" class="h-full w-full object-cover" />
+                  <img v-if="song.cover" :src="coverThumbnail(song.cover, 96)" alt="" loading="lazy" decoding="async" class="h-full w-full object-cover" />
                 </div>
                 <div class="min-w-0">
                   <p class="truncate text-sm font-medium text-white">{{ song.name }}</p>
@@ -282,21 +290,27 @@ const currentTags = computed(() => {
         <!-- Seekable Progress Line -->
         <div class="flex items-center gap-3">
           <span class="tabular-clock w-11 text-right text-xs text-white/55">
-            {{ formatClockDuration(store.music.position) }}
+            {{ formatClockDuration(positionForDisplay) }}
           </span>
           <div
-            @click="handleProgressBarSeek"
             class="group relative flex h-4 flex-1 cursor-pointer items-center"
           >
             <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
               <div
-                class="h-full rounded-full bg-[#fc3d49] transition-all duration-300"
+                class="h-full rounded-full bg-[#fc3d49]"
                 :style="{ width: `${progressPct}%` }"
               />
             </div>
             <div
-              class="absolute h-3 w-3 -translate-x-1/2 rounded-full bg-white shadow transition-transform group-hover:scale-125"
+              class="pointer-events-none absolute h-3 w-3 -translate-x-1/2 rounded-full bg-white shadow"
               :style="{ left: `${progressPct}%` }"
+            />
+            <input
+              type="range" min="0" :max="store.music.duration || 1" step="0.1"
+              :value="positionForDisplay" :disabled="!store.music.duration"
+              aria-label="播放进度"
+              class="absolute inset-x-0 -top-2 h-8 w-full cursor-pointer opacity-0 touch-none"
+              @input="previewSeek" @change="commitSeek" @pointercancel="cancelSeek"
             />
           </div>
           <span class="tabular-clock w-11 text-xs text-white/55">
@@ -344,7 +358,7 @@ const currentTags = computed(() => {
               @click="store.togglePlayPause()"
               class="flex h-14 w-14 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-lg shadow-[#fc3d49]/30 transition-transform active:scale-95"
             >
-              <Pause v-if="store.music.is_playing" :size="24" />
+              <Pause v-if="store.displayPlaying" :size="24" />
               <Play v-else :size="24" class="translate-x-0.5" />
             </button>
 
@@ -384,11 +398,10 @@ const currentTags = computed(() => {
 <style scoped>
 .vinyl-slide-enter-active,
 .vinyl-slide-leave-active {
-  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease;
+  transition: opacity 100ms ease;
 }
 .vinyl-slide-enter-from,
 .vinyl-slide-leave-to {
-  transform: translateY(36px);
   opacity: 0;
 }
 </style>

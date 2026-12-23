@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
 import { Keyboard, Lock, Plus, RefreshCw, Unlock } from "lucide-vue-next";
 import { apiGet, apiPost, type AppConfig } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -52,6 +52,9 @@ async function scanWifi(rescan = false) {
     const query = rescan ? "?rescan=true" : "";
     const res = await apiGet<{ networks: WifiNetwork[] }>(`/api/system/wifi${query}`);
     wifiList.value = res.networks || [];
+    if (wifiList.value.some((n) => n.in_use) && (!store.weather || store.weather.error || store.weather.stale || store.weather.temp == null)) {
+      void store.refreshWeather();
+    }
   } catch {
     wifiScanFailed.value = true;
   } finally {
@@ -104,9 +107,9 @@ async function connectWifi(passwordOverride?: string) {
     });
     if (res.ok) {
       wifiPassword.value = "";
-      await Promise.all([scanWifi(false), store.refreshSystemInfo()]);
       const ipTip = res.ip && res.ip !== "127.0.0.1" ? `（IP: ${res.ip}）` : "";
       emit("notify", `已连接 ${ssid}${ipTip}${res.warning ? ` · ${res.warning}` : ""}`);
+      void Promise.all([scanWifi(false), store.refreshSystemInfo(), store.refreshWeather()]);
     } else {
       emit("notify", `连接失败：${res.stderr || "未知错误"}`);
     }
@@ -117,8 +120,15 @@ async function connectWifi(passwordOverride?: string) {
   }
 }
 
-onMounted(() => {
-  void scanWifi(false);
+let needsRefresh = false;
+onMounted(() => void scanWifi(false));
+onDeactivated(() => {
+  needsRefresh = true;
+  keyboardTarget.value = null;
+});
+onActivated(() => {
+  if (needsRefresh && !wifiLoading.value) void scanWifi(false);
+  needsRefresh = false;
 });
 </script>
 

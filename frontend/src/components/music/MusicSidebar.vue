@@ -3,6 +3,7 @@ import { Calendar, Clock3, Compass, Disc3, Heart, Home, QrCode } from "lucide-vu
 import type { NetEasePlaylist } from "../../api/client";
 import { RECOMMEND_PLAYLISTS, type PlaylistCardItem } from "../../data/musicPreview";
 import { useMusicStore } from "../../stores/music";
+import { coverThumbnail } from "../../utils/coverThumbnail";
 
 export type MusicSubView = "discover" | "search" | "daily" | "liked" | "recent" | "playlist" | "qr";
 
@@ -121,7 +122,7 @@ const musicStore = useMusicStore();
                 : 'text-[var(--text-secondary)] hover:bg-white/5'
             "
           >
-            <img v-if="pl.cover" :src="pl.cover" alt="" class="h-8 w-8 shrink-0 rounded-lg object-cover" />
+            <img v-if="pl.cover" :src="coverThumbnail(pl.cover, 96)" alt="" loading="lazy" decoding="async" class="h-8 w-8 shrink-0 rounded-lg object-cover" />
             <span class="line-clamp-1">{{ pl.name }}</span>
           </button>
         </template>

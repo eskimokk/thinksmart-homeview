@@ -1,5 +1,6 @@
 import type { Track } from "../api/client";
 import { findDemoTrack } from "../data/musicPreview";
+import { coverThumbnail } from "./coverThumbnail";
 
 export const DEFAULT_AMBIENT_PALETTE: [string, string] = ["224, 114, 96", "164, 94, 132"];
 
@@ -66,5 +67,5 @@ export function resolveTrackAmbientPalette(
       // Cross-origin cover without CORS headers keeps deterministic hash palette
     }
   };
-  img.src = track.cover;
+  img.src = coverThumbnail(track.cover, 32);
 }

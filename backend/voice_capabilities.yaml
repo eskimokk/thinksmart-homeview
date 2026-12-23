@@ -149,7 +149,7 @@ capabilities:
     title: "切换电子相框照片（下一张 / 上一张）"
     ui_sync: "待机电子相框 → 轻点画面左右切图"
     enabled_when: always
-    description: "在电子相框模式下立即切换下一张或上一张照片。"
+    description: "相册中至少有两张照片时点亮屏幕、进入电子相框并切换下一张或上一张照片。"
     examples:
       - "下一张照片"
       - "换一张照片"
@@ -483,17 +483,23 @@ capabilities:
 
   - id: voice_set_audio_options
     module: voice
-    title: "开关背景降噪、双麦波束成形或语音打断"
+    title: "设置唤醒麦克风、背景降噪、双麦波束成形或语音打断"
     ui_sync: "设置 → 语音与大模型 → 远场双麦声学前端与语音打断"
     enabled_when: always
-    description: "开启或关闭远场语音前端的用户开关：enc_enabled（GTCRN 背景降噪）、barge_in_enabled（无播报时关键词打断，有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
+    description: "设置远场语音前端：kws_input_mode（左麦单路、双麦独立并行或双麦混合单路，仅影响待机唤醒）、enc_enabled（GTCRN 背景降噪）、barge_in_enabled（有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
     examples:
       - "开启背景降噪"
       - "关闭语音打断"
       - "打开语音打断"
+      - "切换到左麦唤醒"
+      - "开启双麦唤醒"
     parameters:
       type: object
       properties:
+        kws_input_mode:
+          type: string
+          enum: ["mono", "dual_channel", "broadside"]
+          description: "mono 左麦单路（默认低 CPU），dual_channel 双麦独立并行，broadside 双麦混合单路"
         enc_enabled:
           type: boolean
           description: "是否开启 GTCRN 流式神经背景降噪"
@@ -504,6 +510,10 @@ capabilities:
           type: boolean
           description: "是否开启双麦阵列波束成形"
     fast_path_rules:
+      - pattern: "^(切换到|启用|开启|打开)左麦(单路)?唤醒$"
+        args: { kws_input_mode: "mono" }
+      - pattern: "^(切换到|启用|开启|打开)双麦(独立|并行)?唤醒$"
+        args: { kws_input_mode: "dual_channel" }
       - pattern: "^(开启|打开)背景降噪$"
         args: { enc_enabled: true }
       - pattern: "^(关闭|关掉)背景降噪$"

@@ -26,10 +26,19 @@ sudo cp "$REPO_DIR/deploy/sudoers/thinksmart" /etc/sudoers.d/thinksmart
 sudo chmod 440 /etc/sudoers.d/thinksmart
 sudo visudo -cf /etc/sudoers.d/thinksmart
 
-echo "==> [2/7] Applying console quiet sysctl, Wi-Fi powersave off & CN regdom..."
+echo "==> [2/7] Applying console quiet sysctl, Asia/Shanghai timezone, NTP, Wi-Fi powersave off, watchdog & CN regdom..."
+sudo timedatectl set-timezone Asia/Shanghai 2>/dev/null || true
+sudo mkdir -p /etc/systemd/timesyncd.conf.d
+sudo cp "$REPO_DIR/deploy/systemd/99-thinksmart-timesync.conf" /etc/systemd/timesyncd.conf.d/99-thinksmart-timesync.conf
+sudo systemctl restart systemd-timesyncd 2>/dev/null || true
 sudo cp "$REPO_DIR/deploy/sysctl/99-quiet-console.conf" /etc/sysctl.d/99-quiet-console.conf
 sudo sysctl -p /etc/sysctl.d/99-quiet-console.conf >/dev/null
 sudo cp "$REPO_DIR/deploy/network/99-wifi-powersave-off.conf" /etc/NetworkManager/conf.d/99-wifi-powersave-off.conf
+chmod +x "$REPO_DIR/deploy/scripts/wifi-watchdog.sh"
+sudo cp "$REPO_DIR/deploy/systemd/thinksmart-wifi-watchdog.service" /etc/systemd/system/thinksmart-wifi-watchdog.service
+sudo cp "$REPO_DIR/deploy/systemd/thinksmart-wifi-watchdog.timer" /etc/systemd/system/thinksmart-wifi-watchdog.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now thinksmart-wifi-watchdog.timer 2>/dev/null || true
 # Migrate active Wi-Fi secret out of KDE KWallet (psk-flags=1) into system-wide
 # NetworkManager storage so Wi-Fi still auto-connects after KDE/SDDM is removed.
 if command -v nmcli >/dev/null 2>&1; then
@@ -113,7 +122,7 @@ if command -v fc-list >/dev/null 2>&1 && [ -z "$(fc-list :lang=zh 2>/dev/null ||
   sudo apt-get clean || true
   sudo fc-cache -fv >/dev/null 2>&1 || true
 fi
-chmod +x "$REPO_DIR/deploy/kiosk/launch-sway.sh" "$REPO_DIR/deploy/kiosk/thinksmart-kiosk.py"
+chmod +x "$REPO_DIR/deploy/kiosk/launch-sway.sh" "$REPO_DIR/deploy/kiosk/launch-kiosk.py" "$REPO_DIR/deploy/kiosk/thinksmart-kiosk.py"
 mkdir -p ~/.config/sway
 cp "$REPO_DIR/deploy/sway/config" ~/.config/sway/config
 test -x "$REPO_DIR/deploy/kiosk/launch-sway.sh"
@@ -134,7 +143,13 @@ if [ "${1:-}" = "--prepare-only" ]; then
 fi
 
 # Our backend takes ownership of backlight and VCNL4200 polling.
-for service in idle-blanker screen-wake-daemon vcnl4200-proximity-daemon rotation-daemon; do
+for sys_service in screen-wake screen-wake-daemon idle-blanker vcnl4200-proximity-daemon rotation-daemon; do
+  if systemctl cat "$sys_service.service" >/dev/null 2>&1; then
+    sudo systemctl disable --now "$sys_service.service" 2>/dev/null || true
+    sudo systemctl mask "$sys_service.service" 2>/dev/null || true
+  fi
+done
+for service in idle-blanker screen-wake screen-wake-daemon vcnl4200-proximity-daemon rotation-daemon; do
   if systemctl --user cat "$service.service" >/dev/null 2>&1; then
     systemctl --user disable --now "$service.service" || true
     unit="$HOME/.config/systemd/user/$service.service"

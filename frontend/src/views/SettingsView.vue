@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, ref, watch } from "vue";
 import { CloudSun, Cpu, Disc3, Home, Image, Mic, Palette, Save, Volume2, Wifi } from "lucide-vue-next";
 import { clonePlain, getLanPin, setLanPin, type AppConfig, type DeepPartial } from "../api/client";
 import SettingsAppearanceSection from "../components/settings/SettingsAppearanceSection.vue";
@@ -43,6 +43,24 @@ const haEntitiesText = ref(store.config.home_assistant.entities.join(", "));
 const clientPin = ref(getLanPin());
 const saving = ref(false);
 const notice = ref("");
+const panelScroll = ref<HTMLElement | null>(null);
+const sectionScroll = new Map<SettingsSectionKey, number>();
+
+function rememberScroll() {
+  if (store.activeTab === "settings" && panelScroll.value) {
+    sectionScroll.set(store.settingsSection, panelScroll.value.scrollTop);
+  }
+}
+
+async function restoreScroll() {
+  const section = store.settingsSection;
+  await nextTick();
+  if (store.activeTab === "settings" && store.settingsSection === section && panelScroll.value) {
+    panelScroll.value.scrollTop = sectionScroll.get(section) ?? 0;
+  }
+}
+
+watch(() => store.settingsSection, restoreScroll);
 
 // Sync live backend/WebSocket config changes field-by-field without clobbering dirty user edits
 watch(
@@ -128,7 +146,8 @@ async function saveDirtySections() {
   }
 }
 
-onMounted(() => {
+onActivated(() => {
+  void restoreScroll();
   void store.refreshSystemInfo();
 });
 </script>
@@ -176,53 +195,55 @@ onMounted(() => {
         </button>
       </nav>
 
-      <div class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6">
-        <SettingsAppearanceSection
-          v-if="store.settingsSection === 'appearance'"
-          :draft="draft"
-          @notify="notice = $event"
-        />
-        <SettingsStandbySection
-          v-else-if="store.settingsSection === 'standby'"
-          :draft="draft"
-          @notify="notice = $event"
-        />
-        <SettingsNetworkSection
-          v-else-if="store.settingsSection === 'network'"
-          v-model:client-pin="clientPin"
-          :draft="draft"
-          :lan-url="lanUrl"
-          @notify="notice = $event"
-        />
-        <SettingsAudioSection
-          v-else-if="store.settingsSection === 'audio'"
-          @notify="notice = $event"
-        />
-        <SettingsNeteaseSection
-          v-else-if="store.settingsSection === 'netease'"
-          :draft="draft"
-          @notify="notice = $event"
-        />
-        <SettingsWeatherSection
-          v-else-if="store.settingsSection === 'weather'"
-          :draft="draft"
-          @notify="notice = $event"
-        />
-        <SettingsHaSection
-          v-else-if="store.settingsSection === 'home_assistant'"
-          v-model:ha-entities-text="haEntitiesText"
-          :draft="draft"
-        />
-        <SettingsVoiceSection
-          v-else-if="store.settingsSection === 'voice'"
-          :draft="draft"
-          @notify="notice = $event"
-        />
-        <SettingsSystemSection
-          v-else
-          :lan-url="lanUrl"
-          @notify="notice = $event"
-        />
+      <div ref="panelScroll" class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6" @scroll.passive="rememberScroll">
+        <KeepAlive :max="9">
+          <SettingsAppearanceSection
+            v-if="store.settingsSection === 'appearance'"
+            :draft="draft"
+            @notify="notice = $event"
+          />
+          <SettingsStandbySection
+            v-else-if="store.settingsSection === 'standby'"
+            :draft="draft"
+            @notify="notice = $event"
+          />
+          <SettingsNetworkSection
+            v-else-if="store.settingsSection === 'network'"
+            v-model:client-pin="clientPin"
+            :draft="draft"
+            :lan-url="lanUrl"
+            @notify="notice = $event"
+          />
+          <SettingsAudioSection
+            v-else-if="store.settingsSection === 'audio'"
+            @notify="notice = $event"
+          />
+          <SettingsNeteaseSection
+            v-else-if="store.settingsSection === 'netease'"
+            :draft="draft"
+            @notify="notice = $event"
+          />
+          <SettingsWeatherSection
+            v-else-if="store.settingsSection === 'weather'"
+            :draft="draft"
+            @notify="notice = $event"
+          />
+          <SettingsHaSection
+            v-else-if="store.settingsSection === 'home_assistant'"
+            v-model:ha-entities-text="haEntitiesText"
+            :draft="draft"
+          />
+          <SettingsVoiceSection
+            v-else-if="store.settingsSection === 'voice'"
+            :draft="draft"
+            @notify="notice = $event"
+          />
+          <SettingsSystemSection
+            v-else
+            :lan-url="lanUrl"
+            @notify="notice = $event"
+          />
+        </KeepAlive>
       </div>
     </div>
   </section>

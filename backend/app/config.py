@@ -71,7 +71,7 @@ class VoiceConfig(BaseModel):
     wake_word: str = "你好小刘"
     wake_word_pinyin: str = "n ǐ h ǎo x iǎo l iú"
     kws_threshold: float = 0.25
-    kws_input_mode: Literal["dual_channel", "mono", "broadside"] = "dual_channel"
+    kws_input_mode: Literal["dual_channel", "mono", "broadside"] = "mono"
     beamforming_enabled: bool = True
     mic_distance_m: float = Field(default=0.07, ge=0.02, le=0.50)
     enc_enabled: bool = True

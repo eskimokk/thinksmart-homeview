@@ -37,6 +37,11 @@ else
   echo "WARN: No /sys/class/backlight/* found"
 fi
 
+if systemctl is-active --quiet screen-wake.service 2>/dev/null; then
+  echo "WARN: upstream screen-wake.service is active (conflicts with ThinkSmart SleepShield backlight state; disable with: sudo systemctl disable --now screen-wake.service)"
+else
+  echo "OK: upstream screen-wake.service is inactive (no backlight split-brain)"
+fi
 echo ""
 echo "=== 3. VCNL4200 Proximity / Ambient Light (IIO preferred, I2C fallback) ==="
 FOUND_IIO=0
@@ -132,6 +137,17 @@ if [ -f /etc/modprobe.d/99-thinksmart-regdom.conf ]; then
 else
   echo "WARN: Missing /etc/modprobe.d/99-thinksmart-regdom.conf (5 GHz high channels may disappear after reboot)"
 fi
+if systemctl is-active --quiet thinksmart-wifi-watchdog.timer 2>/dev/null; then
+  echo "OK: Wi-Fi keepalive/zombie-link watchdog timer active (every 90s)"
+else
+  echo "WARN: thinksmart-wifi-watchdog.timer is not active (enterprise AP inactivity may drop ath10k_sdio overnight)"
+fi
+TZ_NOW="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo unknown)"
+if [ "$TZ_NOW" = "Asia/Shanghai" ]; then
+  echo "OK: System timezone is Asia/Shanghai ($(date '+%F %T %Z'))"
+else
+  echo "WARN: System timezone is '$TZ_NOW' (expected Asia/Shanghai; run: sudo timedatectl set-timezone Asia/Shanghai)"
+fi
 if command -v nmcli >/dev/null 2>&1; then
   SCAN_PERM="$(nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null | awk -F: '$1=="org.freedesktop.NetworkManager.wifi.scan"{print $2}')"
   MOD_PERM="$(nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null | awk -F: '$1=="org.freedesktop.NetworkManager.settings.modify.system"{print $2}')"
@@ -156,6 +172,12 @@ if [ -r "$launcher" ] && [ -x "$launcher" ] && /bin/bash -n "$launcher"; then
   echo "OK: Sway launcher is readable, executable and has valid shell syntax"
 else
   echo "MISSING/BROKEN: $launcher (restore execute permission with chmod +x)"
+fi
+kiosk_launcher=/home/ubuntu/thinksmart-desktop/deploy/kiosk/launch-kiosk.py
+if [ -r "$kiosk_launcher" ] && grep -Fq "$kiosk_launcher" ~/.config/sway/config; then
+  echo "OK: Sway uses the supervised GPU kiosk launcher"
+else
+  echo "WARN: install the updated deploy/sway/config and GPU kiosk launcher"
 fi
 if [ -r /etc/greetd/config.toml ] && grep -Fq 'command = "/bin/bash /home/ubuntu/thinksmart-desktop/deploy/kiosk/launch-sway.sh"' /etc/greetd/config.toml; then
   echo "OK: greetd uses /bin/bash to launch Sway"

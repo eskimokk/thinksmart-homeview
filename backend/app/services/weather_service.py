@@ -1,10 +1,13 @@
 import re
+import time
 from typing import Any
 
 from app.config import config_store
 from app.http_client import get_http_client
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_WEATHER_CACHE_TTL_SEC = 3600.0
+_weather_cache: dict[tuple[str, float, float], tuple[float, dict[str, Any]]] = {}
 
 CITY_ZH_ALIASES = {
     "shanghai": "上海",
@@ -84,7 +87,10 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
     if city and city.strip():
         req_norm = normalize_zh_city_name(city)
         if req_norm.lower() != display_city.lower() and city.strip().lower() != wc.city.strip().lower():
-            geo = await geocode_city(city.strip())
+            try:
+                geo = await geocode_city(city.strip())
+            except Exception as exc:
+                return {"city": req_norm, "error": f"城市定位失败：{exc}"}
             if not geo:
                 return {"city": req_norm, "error": f"未找到城市「{req_norm}」的位置信息"}
             display_city, lat, lon = geo
@@ -120,7 +126,7 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
                 "temp_min": mins[1],
             }
 
-        return {
+        result = {
             "city": display_city,
             "temp": cur.get("temperature_2m"),
             "humidity": cur.get("relative_humidity_2m"),
@@ -130,5 +136,16 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
             "temp_min": mins[0] if mins else None,
             "tomorrow": tomorrow,
         }
+        cache_key = (display_city, round(lat, 3), round(lon, 3))
+        now = time.monotonic()
+        for key, (cached_at, _) in list(_weather_cache.items()):
+            if now - cached_at > _WEATHER_CACHE_TTL_SEC:
+                _weather_cache.pop(key, None)
+        _weather_cache[cache_key] = (now, result.copy())
+        return result
     except Exception as exc:
+        cache_key = (display_city, round(lat, 3), round(lon, 3))
+        cached = _weather_cache.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) <= _WEATHER_CACHE_TTL_SEC:
+            return {**cached[1], "stale": True}
         return {"city": display_city, "error": str(exc)}

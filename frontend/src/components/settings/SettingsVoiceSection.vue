@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onActivated, onDeactivated, onMounted, ref } from "vue";
 import { Check } from "lucide-vue-next";
 import { apiGet, apiPost, type AppConfig } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -94,8 +94,12 @@ async function regenerateAck(kind: "wake" | "asr") {
   }
 }
 
-onMounted(() => {
-  void refreshVoiceStatus();
+let needsRefresh = false;
+onMounted(() => void refreshVoiceStatus());
+onDeactivated(() => { needsRefresh = true; });
+onActivated(() => {
+  if (needsRefresh) void refreshVoiceStatus();
+  needsRefresh = false;
 });
 </script>
 
@@ -243,10 +247,11 @@ onMounted(() => {
             v-model="draft.voice.kws_input_mode"
             class="glass-card h-11 w-full rounded-xl bg-transparent px-3 text-xs outline-none"
           >
-            <option value="dual_channel">双通道并行（推荐 · 零侧面盲区）</option>
-            <option value="mono">单通道（FL 原味）</option>
-            <option value="broadside">正前宽波束 (L+R)/2</option>
+            <option value="mono">左麦单路（默认 · 低 CPU）</option>
+            <option value="dual_channel">双麦独立并行（覆盖更广）</option>
+            <option value="broadside">双麦混合单路 (L+R)/2</option>
           </select>
+          <span class="block text-xs text-[var(--text-muted)]">只影响待机唤醒；唤醒后仍使用双麦远场识别。</span>
         </label>
         <label class="space-y-1">
           <span class="text-xs text-[var(--text-secondary)]">双麦物理间距（米，默认 0.07）</span>

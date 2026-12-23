@@ -17,4 +17,4 @@ bindsym XF86AudioRaiseVolume exec curl -s -X POST "http://127.0.0.1:8765/api/sys
 bindsym XF86AudioLowerVolume exec curl -s -X POST "http://127.0.0.1:8765/api/system/volume/step?delta=-5" >/dev/null
 bindsym XF86AudioMute exec curl -s -X POST "http://127.0.0.1:8765/api/system/volume/step?toggle_mute=true" >/dev/null
 
-exec /usr/bin/python3 /home/ubuntu/thinksmart-desktop/deploy/kiosk/thinksmart-kiosk.py http://127.0.0.1:8765
+exec /usr/bin/python3 /home/ubuntu/thinksmart-desktop/deploy/kiosk/launch-kiosk.py http://127.0.0.1:8765

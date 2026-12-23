@@ -23,9 +23,15 @@ async def default_run_cmd(*args: str, timeout: float = 10.0) -> tuple[int, str, 
         return -1, "", str(exc)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
         await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return -1, "", "command timed out"
     return proc.returncode or 0, out.decode("utf-8", errors="ignore"), err.decode("utf-8", errors="ignore")
 
