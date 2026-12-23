@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { Keyboard, Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
 import { apiPost, apiUpload } from "../api/client";
 import { useAppStore } from "../stores/app";
@@ -9,6 +9,30 @@ const input = ref("");
 const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
 const showControls = ref(false);
+const stageInsets = ref({ left: 0, right: 0 });
+
+function syncStageInsets() {
+  if (store.vinylPlayerOpen) {
+    stageInsets.value = { left: 0, right: 0 };
+    return;
+  }
+  const mainEl = document.querySelector("main");
+  if (!mainEl) {
+    stageInsets.value = { left: 0, right: 0 };
+    return;
+  }
+  const rect = mainEl.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  stageInsets.value = {
+    left: Math.max(0, Math.round(rect.left)),
+    right: Math.max(0, Math.round(window.innerWidth - rect.right)),
+  };
+}
+
+const stageSlotStyle = computed(() => ({
+  paddingLeft: `${stageInsets.value.left}px`,
+  paddingRight: `${stageInsets.value.right}px`,
+}));
 
 const quickChips = ["暂停播放", "下一首", "大声一点", "亮一点", "息屏"];
 
@@ -63,12 +87,17 @@ watch(
   () => store.voice.visible,
   (visible) => {
     if (visible) {
+      syncStageInsets();
       showControls.value = store.voice.state === "listening" && !store.voice.text && recordingMode.value === "none";
     } else {
       showControls.value = false;
     }
   },
 );
+
+watch(() => store.vinylPlayerOpen, () => {
+  if (store.voice.visible) syncStageInsets();
+});
 
 watch(
   () => store.voice.state,
@@ -353,7 +382,12 @@ function handleClose() {
   store.closeVoiceOverlay();
 }
 
+onMounted(() => {
+  window.addEventListener("resize", syncStageInsets, { passive: true });
+});
+
 onUnmounted(() => {
+  window.removeEventListener("resize", syncStageInsets);
   cleanupBrowserMic();
 });
 </script>
@@ -368,11 +402,13 @@ onUnmounted(() => {
       <!-- Transparent tap-outside scrim to dismiss (no distracting screen-edge marquee) -->
       <div class="siri-scrim absolute inset-0" @click="handleClose" />
 
-      <!-- Floating Top-Center Liquid Glass Siri Capsule -->
-      <div
-        class="relative z-10 mx-auto mt-6 px-3 transition-all duration-200"
-        :class="showControls ? 'w-[min(92vw,680px)]' : 'w-fit max-w-[min(86vw,640px)] min-w-[290px]'"
-      >
+      <!-- Align top capsule horizontally to the active <main> content area (auto-accounts for left NavRail & any future right sidebar) -->
+      <div class="pointer-events-none relative z-10 flex w-full justify-center" :style="stageSlotStyle">
+        <!-- Floating Top-Center Liquid Glass Siri Capsule -->
+        <div
+          class="pointer-events-auto relative mt-6 px-3 transition-all duration-200"
+          :class="showControls ? 'w-[min(92%,680px)]' : 'w-fit max-w-[min(90%,640px)] min-w-[290px]'"
+        >
         <div class="siri-capsule-halo pointer-events-none" aria-hidden="true" />
 
         <div
@@ -515,6 +551,7 @@ onUnmounted(() => {
               </button>
             </form>
           </div>
+        </div>
         </div>
       </div>
     </div>
