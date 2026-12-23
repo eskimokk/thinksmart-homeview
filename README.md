@@ -48,7 +48,7 @@
   * 唤醒瞬间触发 **70mm 双麦 GCC-PHAT 声源定向 → Delay-and-Sum 波束成形 → 相干后滤波 → 软限幅 AGC → GTCRN 流式神经降噪 → Silero VAD + 800 ms 预卷**，误唤醒/沉默零云端连接并轻响「叮」静默退出。
   * 对接阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` / `qwen3-asr-flash-realtime`）与 `qwen3-tts-flash` 无爆音 SSE 播报；全部 **24 项语音能力**与本地零延迟短路规则统一维护在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml) 并热加载。
 * **待机时钟、电子相框与 VCNL4200 无感亮屏**：
-  * 超大等宽数字时钟、免费免 Key 的 Open-Meteo 实时天气、可选 Home Assistant 快捷控制卡片；支持一键或语音切入全屏**电子相框模式**（手机局域网批量上传，自动 EXIF 纠偏与压缩限额保护 eMMC）。
+  * 超大等宽数字时钟、免费免 Key 的 Open-Meteo 实时天气、可选右侧纤细 Home Assistant 快捷侧边条（未配置时完全隐藏保持极简）；支持一键或语音切入全屏**电子相框模式**（手机局域网批量上传，自动 EXIF 纠偏与压缩限额保护 eMMC）。
   * 原生驱动 **VCNL4200** 红外接近与环境光传感器：息屏后走近自动亮屏、环境光平滑自动调光，息屏叠加 `SleepShield` 防误触遮罩。
 * **真机深度硬化与国内零 GitHub 部署**：
   * 内置 1 GB `zram`、`192 MB tmpfs /tmp`、`50 MB journald` 限额、WirePlumber `<90` 优先级 `S16LE` 锁定、QCA9379 `CN` 5 GHz 监管域与 90s Wi-Fi 看门狗自愈、安全 `systemctl halt` 关机，以及完整的国内零 GitHub 离线部署手册。
@@ -60,8 +60,8 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="./docs/assets/screen-standby.png" alt="待机桌面与 Home Assistant 快捷卡片" />
-      <p align="center"><sub><b>待机桌面（氛围光主题）</b> · 超大时钟、Open-Meteo 天气、可选 HA 快捷卡片与底部迷你黑胶条</sub></p>
+      <img src="./docs/assets/screen-standby.png" alt="极简待机桌面" />
+      <p align="center"><sub><b>待机桌面（氛围光主题）</b> · 超大居中时钟、Open-Meteo 天气与底部迷你黑胶条（启用 HA 时右侧显示纤细快捷条）</sub></p>
     </td>
     <td width="50%">
       <img src="./docs/assets/screen-photo-frame.png" alt="待机电子相框模式" />

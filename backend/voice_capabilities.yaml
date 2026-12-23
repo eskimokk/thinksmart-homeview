@@ -424,7 +424,7 @@ capabilities:
   - id: ha_call_service
     module: home_assistant
     title: "控制 Home Assistant 智能家居设备"
-    ui_sync: "待机页右侧 HA 快捷卡片 / 设置 → Home Assistant"
+    ui_sync: "待机页右侧 HA 快捷侧边条 / 设置 → Home Assistant"
     enabled_when: ha_configured
     description: "调用 Home Assistant 服务控制灯光、开关、风扇、空调等实体。"
     examples:
