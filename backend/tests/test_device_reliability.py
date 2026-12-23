@@ -38,11 +38,21 @@ class DeviceReliabilityTests(unittest.TestCase):
             heartbeat = Path(directory) / "frame"
             gpu = launcher.renderer_environment("gpu", heartbeat)
             self.assertEqual(gpu["GSK_RENDERER"], "ngl")
-            self.assertEqual(gpu["FD_MESA_DEBUG"], "sysmem")
+            self.assertEqual(gpu["FD_MESA_DEBUG"], "sysmem,noubwc")
             self.assertEqual(gpu["GDK_DISABLE"], "vulkan")
+            self.assertEqual(gpu["WEBKIT_SKIA_ENABLE_CPU_RENDERING"], "1")
+            self.assertEqual(gpu["WEBKIT_SKIA_CPU_PAINTING_THREADS"], "4")
             self.assertEqual(gpu["THINKSMART_KIOSK_HEARTBEAT"], str(heartbeat))
             self.assertNotIn("WEBKIT_DISABLE_DMABUF_RENDERER", gpu)
             self.assertNotIn("WEBKIT_DISABLE_COMPOSITING_MODE", gpu)
+            log_file = Path(directory) / "kiosk.log"
+            log_file.write_text("startup ok\n", encoding="utf-8")
+            lost, off = launcher._compositor_context_lost(0, log_file)
+            self.assertFalse(lost)
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write("[ERROR] [wlr] [GLES2] GL_CONTEXT_LOST in context lost\n")
+            lost, _ = launcher._compositor_context_lost(off, log_file)
+            self.assertTrue(lost)
             software = launcher.renderer_environment("software", heartbeat)
             self.assertEqual(software["GSK_RENDERER"], "cairo")
             self.assertEqual(software["WEBKIT_DISABLE_DMABUF_RENDERER"], "1")

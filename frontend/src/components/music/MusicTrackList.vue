@@ -9,6 +9,7 @@ import { coverThumbnail } from "../../utils/coverThumbnail";
 defineProps<{
   title: string;
   subtitle?: string;
+  emptyText?: string;
   tracks: Track[];
   loading: boolean;
 }>();
@@ -99,7 +100,7 @@ const { formatClockDuration } = usePlayerControls();
         v-if="!tracks.length"
         class="flex h-48 items-center justify-center text-sm text-[var(--text-muted)]"
       >
-        {{ loading ? "加载中…" : "输入关键词按回车搜索歌曲" }}
+        {{ loading ? "加载中…" : emptyText || "暂无歌曲" }}
       </div>
     </div>
   </div>

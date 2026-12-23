@@ -123,6 +123,14 @@ const trackListTitle = computed(() => {
   return "搜索结果";
 });
 
+const trackListEmptyText = computed(() => {
+  if (subView.value === "liked") return "还没有收藏的歌曲，点击任意歌曲旁的红心即可加入";
+  if (subView.value === "recent") return "还没有播放记录，先去推荐里挑一首歌吧";
+  if (subView.value === "daily") return "扫码登录网易云后即可获取每日推荐";
+  if (subView.value === "playlist") return "该歌单暂时没有可展示的歌曲";
+  return "输入关键词按回车搜索歌曲";
+});
+
 async function doSearch() {
   const q = query.value.trim();
   if (!q) return;
@@ -459,6 +467,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
               v-if="subView !== 'discover' && subView !== 'qr'"
               :title="trackListTitle"
               :subtitle="subView === 'search' ? searchNote : ''"
+              :empty-text="trackListEmptyText"
               :tracks="displayTrackList"
               :loading="subView === 'search' ? searching : subView === 'playlist' && playlistLoading"
             />

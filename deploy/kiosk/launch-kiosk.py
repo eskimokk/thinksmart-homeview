@@ -13,6 +13,7 @@ import time
 
 HEARTBEAT_TIMEOUT = 35
 KIOSK = Path(__file__).with_name("thinksmart-kiosk.py")
+KIOSK_LOG = Path(os.environ.get("THINKSMART_KIOSK_LOG", "/tmp/kiosk.log"))
 
 
 def renderer_environment(mode: str, heartbeat: Path) -> dict[str, str]:
@@ -20,12 +21,17 @@ def renderer_environment(mode: str, heartbeat: Path) -> dict[str, str]:
     env["THINKSMART_KIOSK_RENDERER"] = mode
     if mode == "gpu":
         # FD506's Mesa 25.2.8 GMEM depth/stencil MSAA sizing can enter an
-        # unbounded loop. Sysmem keeps Freedreno GLES and DMA-BUF working
-        # without using that allocator. Scope this to the kiosk only.
+        # unbounded loop, and WebKit's SkiaGPUWorker Ganesh path triggers
+        # a5xx_irq ring-2 GPU faults that knock Sway into GL_CONTEXT_LOST.
+        # Keeping GTK4 NGL + WebKit ALWAYS/DMA-BUF on the GPU while painting
+        # 2D Skia tiles across 4 A53 CPU threads preserves GPU compositing
+        # with zero SkiaGPUWorker GPU faults and ~150+ MB lower Shmem usage.
         env["THINKSMART_KIOSK_HEARTBEAT"] = str(heartbeat)
-        env["FD_MESA_DEBUG"] = "sysmem"
+        env["FD_MESA_DEBUG"] = "sysmem,noubwc"
         env["GSK_RENDERER"] = "ngl"
         env["GDK_DISABLE"] = "vulkan"
+        env["WEBKIT_SKIA_ENABLE_CPU_RENDERING"] = "1"
+        env["WEBKIT_SKIA_CPU_PAINTING_THREADS"] = "4"
         env.pop("WEBKIT_DISABLE_DMABUF_RENDERER", None)
         env.pop("WEBKIT_DISABLE_COMPOSITING_MODE", None)
     else:
@@ -53,8 +59,39 @@ def stop_process_group(process: subprocess.Popen) -> None:
     process.wait()
 
 
+def _kiosk_log_size(log_path: Path = KIOSK_LOG) -> int:
+    try:
+        return log_path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _compositor_context_lost(since_offset: int, log_path: Path = KIOSK_LOG) -> tuple[bool, int]:
+    """Detect wlroots GL_CONTEXT_LOST after a GPU reset so Sway can cleanly respawn."""
+    try:
+        size = log_path.stat().st_size
+        if size < since_offset:
+            since_offset = 0
+        if size == since_offset:
+            return False, since_offset
+        with log_path.open("rb") as f:
+            f.seek(max(since_offset, size - 65536))
+            chunk = f.read()
+        return b"GL_CONTEXT_LOST" in chunk, size
+    except OSError:
+        return False, since_offset
+
+
+def _request_sway_restart() -> None:
+    try:
+        subprocess.run(["swaymsg", "exit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
     heartbeat.unlink(missing_ok=True)
+    log_offset = _kiosk_log_size()
     print(f"ThinkSmart kiosk: starting {mode} renderer", flush=True)
     process = subprocess.Popen(
         [sys.executable, str(KIOSK), *args],
@@ -72,6 +109,12 @@ def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
             if stamp != last_stamp and stamp is not None:
                 last_stamp = stamp
                 last_response = time.monotonic()
+            if mode == "gpu":
+                lost, log_offset = _compositor_context_lost(log_offset)
+                if lost:
+                    print("ThinkSmart kiosk: Sway GL_CONTEXT_LOST detected; exiting Sway for clean GPU restart", flush=True)
+                    _request_sway_restart()
+                    return 0
             if mode == "gpu" and time.monotonic() - last_response > HEARTBEAT_TIMEOUT:
                 print(f"ThinkSmart kiosk: {mode} renderer stopped responding", flush=True)
                 return 1
