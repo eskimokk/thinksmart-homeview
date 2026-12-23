@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from "vue";
-import { Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { Keyboard, Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
 import { apiPost, apiUpload } from "../api/client";
 import { useAppStore } from "../stores/app";
 
@@ -8,15 +8,76 @@ const store = useAppStore();
 const input = ref("");
 const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
+const showControls = ref(false);
 
-const quickChips = ["暂停播放", "大声一点", "亮一点", "息屏"];
+const quickChips = ["暂停播放", "下一首", "大声一点", "亮一点", "息屏"];
 
-// Clear "device" listening badge as soon as backend transitions from listening -> thinking/done/idle
+// Generic placeholder texts sent by backend before real ASR words arrive.
+const GENERIC_LISTEN_TEXTS = new Set([
+  "",
+  "请说话…",
+  "本机麦克风聆听中，请说话…",
+  "本机麦克风聆听中（支持流式实时出字）…",
+  "请说话（说完自动停顿识别）…",
+]);
+
+const isActiveListening = computed(
+  () => recordingMode.value !== "none" || store.voice.state === "listening",
+);
+const isThinking = computed(() => store.voice.state === "thinking");
+const isDone = computed(() => store.voice.state === "done");
+
+const siriPhase = computed<"listening" | "thinking" | "done">(() => {
+  if (isThinking.value) return "thinking";
+  if (isActiveListening.value) return "listening";
+  return "done";
+});
+
+// Show only the single most relevant line — zero redundant status labels or tool badges.
+const primaryText = computed(() => {
+  if (isDone.value) {
+    return store.voice.reply || store.voice.text || "已完成";
+  }
+  if (isThinking.value) {
+    const t = store.voice.text.trim();
+    return t && t !== "正在语音识别…" && t !== "正在上传并语音识别…" ? t : "思考中…";
+  }
+  const t = store.voice.text.trim();
+  if (!GENERIC_LISTEN_TEXTS.has(t)) return t;
+  return "聆听中…";
+});
+
+const isGenericListening = computed(
+  () => isActiveListening.value && GENERIC_LISTEN_TEXTS.has(store.voice.text.trim()),
+);
+
+// Dynamic orb scale driven by live browser mic level when available.
+const orbScaleStyle = computed(() => {
+  if (recordingMode.value !== "browser") return undefined;
+  const s = 1 + Math.min(0.24, audioLevel.value * 0.28);
+  return { transform: `scale(${s.toFixed(3)})` };
+});
+
+// Hands-free wake stays ultra-minimal; manual click on sidebar Mic opens compact controls.
+watch(
+  () => store.voice.visible,
+  (visible) => {
+    if (visible) {
+      showControls.value = store.voice.state === "listening" && !store.voice.text && recordingMode.value === "none";
+    } else {
+      showControls.value = false;
+    }
+  },
+);
+
 watch(
   () => store.voice.state,
   (nextState) => {
     if (recordingMode.value === "device" && nextState !== "listening") {
       recordingMode.value = "none";
+    }
+    if (nextState === "thinking") {
+      showControls.value = false;
     }
   },
 );
@@ -191,6 +252,7 @@ async function toggleBrowserMic() {
     silenceMs = 0;
     elapsedMs = 0;
     recordingMode.value = "browser";
+    showControls.value = false;
 
     store.setVoiceState({ state: "listening", text: "请说话（说完自动停顿识别）…" });
 
@@ -228,7 +290,7 @@ async function toggleBrowserMic() {
     recordingMode.value = "none";
     store.setVoiceState({
       state: "done",
-      reply: `无法打开浏览器麦克风：${err instanceof Error ? err.message : "请检查权限或使用右侧本机直录"}`,
+      reply: `无法打开浏览器麦克风：${err instanceof Error ? err.message : "请检查权限或使用本机直录"}`,
     });
   }
 }
@@ -244,7 +306,8 @@ async function triggerDeviceMic() {
   }
 
   recordingMode.value = "device";
-  store.setVoiceState({ state: "listening", text: "本机麦克风聆听中（支持流式实时出字）…" });
+  showControls.value = false;
+  store.setVoiceState({ state: "listening", text: "请说话…" });
   try {
     const res = await apiPost<{ ok?: boolean; error?: string; interrupted?: boolean; silent_dismiss?: boolean }>("/api/voice/listen/start");
     if (res.ok === false && res.error && !res.interrupted && !res.silent_dismiss) {
@@ -257,10 +320,26 @@ async function triggerDeviceMic() {
   }
 }
 
+function handleOrbTap() {
+  if (recordingMode.value === "browser") {
+    void finishBrowserRecording(true);
+    return;
+  }
+  if (recordingMode.value === "device" || store.voice.state === "listening") {
+    void apiPost("/api/voice/listen/stop").catch(() => {});
+    recordingMode.value = "none";
+    return;
+  }
+  if (isDone.value) {
+    void triggerDeviceMic();
+  }
+}
+
 async function submitCommand(text?: string) {
   const cmd = (text ?? input.value).trim();
   if (!cmd) return;
   input.value = "";
+  showControls.value = false;
   await store.sendVoiceText(cmd);
 }
 
@@ -280,124 +359,164 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <Transition name="fade">
+  <Transition name="siri-overlay">
     <div
-      v-if="store.voice.visible"
-      class="fixed inset-x-4 bottom-6 z-40 mx-auto max-w-2xl rounded-3xl border border-white/15 bg-[#16161a]/95 p-5 text-slate-100 shadow-2xl"
+      v-if="store.voice.visible && store.screenOn"
+      class="siri-stage fixed inset-0 z-40 flex flex-col justify-start"
+      :data-phase="siriPhase"
     >
-      <div class="flex items-start justify-between gap-4">
-        <div class="flex items-center gap-3">
-          <div
-            class="flex h-11 w-11 items-center justify-center rounded-2xl"
-            :class="
-              recordingMode !== 'none'
-                ? 'bg-[#fa2d48] text-white'
-                : store.voice.state === 'thinking'
-                  ? 'bg-amber-500/20 text-amber-300'
-                  : 'bg-[#fa2d48]/20 text-[#fa2d48]'
-            "
-          >
-            <Sparkles v-if="store.voice.state === 'thinking'" :size="22" class="animate-pulse" />
-            <Mic v-else :size="22" :class="recordingMode !== 'none' ? 'animate-pulse' : ''" />
-          </div>
-          <div>
-            <p class="text-xs font-medium tracking-wide text-slate-400">
-              <span v-if="recordingMode === 'browser'">浏览器麦克风录音中（说完自动识别）</span>
-              <span v-else-if="recordingMode === 'device'">本机麦克风聆听中（VAD 自动断句）</span>
-              <span v-else-if="store.voice.state === 'thinking'">正在识别与执行…</span>
-              <span v-else>语音助手（阿里云百炼 · {{ store.config.voice.dashscope_model }}）</span>
-            </p>
-            <p v-if="store.voice.text" class="mt-0.5 text-base font-medium text-white">
-              {{ store.voice.text }}
-            </p>
-          </div>
-        </div>
+      <!-- Transparent tap-outside scrim to dismiss (no distracting screen-edge marquee) -->
+      <div class="siri-scrim absolute inset-0" @click="handleClose" />
 
-        <button
-          type="button"
-          @click="handleClose"
-          class="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-white/10 hover:text-white"
-        >
-          <X :size="20" />
-        </button>
-      </div>
+      <!-- Floating Top-Center Liquid Glass Siri Capsule -->
+      <div
+        class="relative z-10 mx-auto mt-6 px-3 transition-all duration-200"
+        :class="showControls ? 'w-[min(92vw,680px)]' : 'w-fit max-w-[min(86vw,640px)] min-w-[290px]'"
+      >
+        <div class="siri-capsule-halo pointer-events-none" aria-hidden="true" />
 
-      <!-- Live Sound Level Bar when Recording -->
-      <div v-if="recordingMode === 'browser'" class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
         <div
-          class="h-full rounded-full bg-[#fa2d48] transition-all duration-75"
-          :style="{ width: `${Math.max(8, Math.round(audioLevel * 100))}%` }"
-        />
-      </div>
-
-      <p v-if="store.voice.reply" class="mt-3 text-sm leading-relaxed text-slate-200">
-        {{ store.voice.reply }}
-      </p>
-
-      <div v-if="store.voice.actions.length" class="mt-3 flex flex-wrap gap-2">
-        <span
-          v-for="(act, idx) in store.voice.actions"
-          :key="idx"
-          class="rounded-lg bg-[#fa2d48]/15 px-2.5 py-1 text-xs text-[#ff6b7d]"
+          class="siri-glass-shell relative overflow-hidden text-white"
+          :class="showControls || isDone ? 'rounded-[32px] px-5 py-3.5' : 'rounded-full py-2.5 pr-4 pl-3'"
         >
-          {{ act.tool }}
-        </span>
-      </div>
+          <div class="siri-glass-specular pointer-events-none" aria-hidden="true" />
 
-      <!-- Primary Voice Capture Controls -->
-      <div class="mt-4 flex flex-wrap items-center gap-2.5">
-        <button
-          type="button"
-          @click="toggleBrowserMic"
-          class="flex h-11 items-center gap-2 rounded-2xl px-4 text-sm font-semibold transition-all active:scale-95"
-          :class="
-            recordingMode === 'browser'
-              ? 'bg-white text-slate-950'
-              : 'bg-[#fa2d48] text-white shadow-md shadow-[#fa2d48]/25'
-          "
-        >
-          <Square v-if="recordingMode === 'browser'" :size="15" class="fill-current" />
-          <Mic v-else :size="16" />
-          <span>{{ recordingMode === "browser" ? "停止并识别" : "按此说话（自动断句）" }}</span>
-        </button>
+          <!-- Minimal Main Row: Living Siri Liquid Glass Orb + Single Clean Line + Wave/Dots + Dismiss -->
+          <div class="relative z-10 flex items-center gap-3.5">
+            <!-- Showstopper Siri AI Liquid Glass Orb -->
+            <button
+              type="button"
+              @click="handleOrbTap"
+              :title="isActiveListening ? '轻触停止' : '轻触继续说话'"
+              class="siri-orb-wrap relative flex h-[60px] w-[60px] shrink-0 items-center justify-center rounded-full active:scale-95"
+              :style="orbScaleStyle"
+            >
+              <span class="siri-orb-aura" aria-hidden="true" />
+              <span class="siri-orb-ring" aria-hidden="true" />
+              <span class="siri-orb-core" aria-hidden="true">
+                <span class="siri-orb-ribbon siri-orb-ribbon-1" />
+                <span class="siri-orb-ribbon siri-orb-ribbon-2" />
+                <span class="siri-orb-ribbon siri-orb-ribbon-3" />
+                <span class="siri-orb-ribbon siri-orb-ribbon-4" />
+                <span class="siri-orb-heart" />
+                <span class="siri-orb-caustic" />
+                <span class="siri-orb-gloss" />
+              </span>
+              <Sparkles
+                v-if="isThinking"
+                :size="20"
+                class="pointer-events-none absolute z-10 text-white"
+              />
+            </button>
 
-        <button
-          type="button"
-          @click="triggerDeviceMic"
-          class="flex h-11 items-center gap-2 rounded-2xl border border-white/15 bg-white/5 px-4 text-xs font-medium text-slate-200 hover:bg-white/10 active:scale-95"
-        >
-          <Radio :size="15" :class="recordingMode === 'device' ? 'animate-pulse text-[#fa2d48]' : ''" />
-          <span>{{ recordingMode === "device" ? "停止本机录音" : "本机麦克风直录" }}</span>
-        </button>
+            <!-- Single Clean Text Line -->
+            <div class="min-w-0 flex-1">
+              <p
+                class="leading-snug font-medium tracking-tight"
+                :class="[
+                  isDone ? 'line-clamp-3 text-base text-white/95' : 'line-clamp-2 text-lg',
+                  isGenericListening ? 'text-white/75' : 'text-white',
+                ]"
+              >
+                {{ primaryText }}
+              </p>
+            </div>
 
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="chip in quickChips"
-            :key="chip"
-            type="button"
-            @click="submitCommand(chip)"
-            class="rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10"
-          >
-            {{ chip }}
-          </button>
+            <!-- Live Listening Waveform or Thinking Shimmer Dots -->
+            <div v-if="isActiveListening" class="siri-wave flex h-5 shrink-0 items-center gap-[3px] pr-1" aria-hidden="true">
+              <span class="siri-wave-bar siri-wave-bar-1" />
+              <span class="siri-wave-bar siri-wave-bar-2" />
+              <span class="siri-wave-bar siri-wave-bar-3" />
+              <span class="siri-wave-bar siri-wave-bar-4" />
+              <span class="siri-wave-bar siri-wave-bar-5" />
+            </div>
+
+            <div v-else-if="isThinking" class="siri-thinking-dots flex shrink-0 items-center gap-1.5 pr-1" aria-hidden="true">
+              <span class="siri-think-dot siri-think-dot-1" />
+              <span class="siri-think-dot siri-think-dot-2" />
+              <span class="siri-think-dot siri-think-dot-3" />
+            </div>
+
+            <!-- Subtle Keyboard Toggle (shown when controls expanded or manual open) + Close -->
+            <button
+              v-if="showControls"
+              type="button"
+              @click="showControls = false"
+              title="收起键盘"
+              class="siri-icon-btn siri-icon-btn-active flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
+            >
+              <Keyboard :size="17" />
+            </button>
+            <button
+              type="button"
+              @click="handleClose"
+              title="关闭"
+              class="siri-icon-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
+            >
+              <X :size="17" />
+            </button>
+          </div>
+
+          <!-- Live Browser Audio Level Ribbon -->
+          <div v-if="recordingMode === 'browser'" class="relative z-10 mt-3 h-1 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              class="siri-level-fill h-full rounded-full transition-transform duration-75"
+              :style="{ transform: `scaleX(${Math.max(0.06, audioLevel)})` }"
+            />
+          </div>
+
+          <!-- Expandable Compact Controls (Only shown when manually opened via sidebar Mic) -->
+          <div v-if="showControls" class="relative z-10 mt-3.5 space-y-2.5 border-t border-white/12 pt-3.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                @click="triggerDeviceMic"
+                class="siri-primary-btn flex h-10 items-center gap-2 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+              >
+                <Square v-if="recordingMode === 'device'" :size="13" class="fill-current" />
+                <Radio v-else :size="15" />
+                <span>{{ recordingMode === "device" ? "停止录音" : "本机说话" }}</span>
+              </button>
+
+              <button
+                type="button"
+                @click="toggleBrowserMic"
+                class="siri-chip-btn flex h-10 items-center gap-2 rounded-full px-3.5 text-xs font-medium text-white/90 active:scale-95"
+              >
+                <Square v-if="recordingMode === 'browser'" :size="13" class="fill-current text-[#ff5a8a]" />
+                <Mic v-else :size="14" />
+                <span>{{ recordingMode === "browser" ? "停止并识别" : "浏览器麦" }}</span>
+              </button>
+
+              <button
+                v-for="chip in quickChips"
+                :key="chip"
+                type="button"
+                @click="submitCommand(chip)"
+                class="siri-chip-btn rounded-full px-3 py-1.5 text-xs font-medium text-white/85 active:scale-95"
+              >
+                {{ chip }}
+              </button>
+            </div>
+
+            <form class="flex gap-2" @submit.prevent="submitCommand()">
+              <input
+                v-model="input"
+                type="text"
+                placeholder="输入指令…"
+                class="siri-text-input h-10 flex-1 rounded-full px-4 text-sm text-white placeholder-white/45 outline-none"
+              />
+              <button
+                type="submit"
+                class="siri-primary-btn flex h-10 items-center gap-1.5 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+              >
+                <Send :size="14" />
+                <span>发送</span>
+              </button>
+            </form>
+          </div>
         </div>
       </div>
-
-      <form class="mt-3 flex gap-2" @submit.prevent="submitCommand()">
-        <input
-          v-model="input"
-          type="text"
-          placeholder="也可直接输入文字指令测试…"
-          class="h-11 flex-1 rounded-xl border border-white/15 bg-black/40 px-3.5 text-sm text-white placeholder-slate-500 outline-none focus:border-[#fa2d48]"
-        />
-        <button
-          type="submit"
-          class="flex h-11 items-center gap-1.5 rounded-xl bg-white/15 px-4 text-sm font-medium text-white hover:bg-white/20 active:scale-95"
-        >
-          <Send :size="16" />
-          <span>发送</span>
-        </button>
-      </form>
     </div>
   </Transition>
 </template>
