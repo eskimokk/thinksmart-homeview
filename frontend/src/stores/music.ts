@@ -223,19 +223,27 @@ export const useMusicStore = defineStore("music", () => {
     }
   }
 
-  async function playTrack(track: Track | DemoTrack, openVinyl = false) {
+  async function playTrack(
+    track: Track | DemoTrack,
+    openVinyl = false,
+    options?: { queue?: Track[]; skipUnavailable?: boolean },
+  ) {
     if (playbackPending.value) return;
     playbackPending.value = true;
     pendingTrackId.value = track.id;
     try {
-      await performPlayTrack(track, openVinyl);
+      await performPlayTrack(track, openVinyl, options);
     } finally {
       pendingTrackId.value = null;
       playbackPending.value = false;
     }
   }
 
-  async function performPlayTrack(track: Track | DemoTrack, openVinyl: boolean) {
+  async function performPlayTrack(
+    track: Track | DemoTrack,
+    openVinyl: boolean,
+    options?: { queue?: Track[]; skipUnavailable?: boolean },
+  ) {
     playError.value = "";
     if (!music.value.mpv_available) browserAudio.ensure();
 
@@ -253,7 +261,12 @@ export const useMusicStore = defineStore("music", () => {
 
     if (!findDemoTrack(targetTrack.id)) {
       try {
-        const res = await apiPost<MusicState & OperationResult>("/api/music/play", targetTrack);
+        const payload: Record<string, unknown> = { ...targetTrack };
+        if (options?.queue?.length) {
+          payload.queue = options.queue.filter((t) => !findDemoTrack(t.id));
+          if (options.skipUnavailable) payload.skip_unavailable = true;
+        }
+        const res = await apiPost<MusicState & OperationResult>("/api/music/play", payload);
         if (Array.isArray(res.queue)) {
           applyMusicEvent(res as unknown as Record<string, unknown>);
         }
@@ -271,11 +284,14 @@ export const useMusicStore = defineStore("music", () => {
       playError.value = "该曲目没有可用音源";
       return;
     }
-    const queue = [...music.value.queue];
+    const queue = options?.queue?.length ? [...options.queue] : [...music.value.queue];
     let idx = queue.findIndex((t) => t.id === track.id);
     if (idx === -1) {
-      queue.push(track);
-      idx = queue.length - 1;
+      const insertAt = music.value.queue_index >= 0 && music.value.queue_index < queue.length
+        ? music.value.queue_index + 1
+        : queue.length;
+      queue.splice(insertAt, 0, track);
+      idx = insertAt;
     }
     music.value = {
       ...music.value,

@@ -29,7 +29,7 @@ const { formatClockDuration } = usePlayerControls();
       <button
         v-if="tracks.length"
         type="button"
-        @click="musicStore.playTrack(tracks[0], false)"
+        @click="musicStore.playTrack(tracks[0], false, { queue: tracks, skipUnavailable: true })"
         class="flex h-10 items-center gap-1.5 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white active:scale-95"
       >
         <Play :size="14" class="fill-current" />
@@ -42,7 +42,7 @@ const { formatClockDuration } = usePlayerControls();
         v-for="(song, idx) in tracks"
         :key="song.id"
         role="button"
-        @click="musicStore.playTrack(song, false)"
+        @click="musicStore.playTrack(song, false, { queue: tracks })"
         class="flex cursor-pointer items-center justify-between gap-3 rounded-2xl px-3.5 py-2.5 transition-colors hover:bg-white/5"
         :class="musicStore.pendingTrackId === song.id || musicStore.music.track?.id === song.id ? 'glass-card-strong' : ''"
       >
@@ -86,7 +86,7 @@ const { formatClockDuration } = usePlayerControls();
           </span>
           <button
             type="button"
-            @click.stop="musicStore.playTrack(song, false)"
+            @click.stop="musicStore.playTrack(song, false, { queue: tracks })"
             class="flex h-9 w-9 items-center justify-center rounded-full bg-[#fc3d49]/15 text-[#fc3d49]"
             title="播放"
           >

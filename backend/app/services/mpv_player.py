@@ -48,6 +48,8 @@ class MpvPlayer:
         self.recent_tracks: list[dict[str, Any]] = []
         self.liked_tracks: list[dict[str, Any]] = []
         self.queue_index: int = -1
+        self._shuffle_bag: list[int] = []
+        self._shuffle_history: list[int] = []
         self.is_playing: bool = False
         self.position: float = 0.0
         self.duration: float = 0.0
@@ -283,11 +285,40 @@ class MpvPlayer:
             self._pending.pop(req_id, None)
             raise
 
-    async def play_url(self, url: str, track_meta: dict[str, Any], add_to_queue: bool = True) -> dict[str, Any]:
-        async with self._play_lock:
-            return await self._play_url(url, track_meta, add_to_queue)
+    @staticmethod
+    def _normalize_queue(queue: list[dict[str, Any]], active_track: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+        """Deduplicate a playlist queue while preserving order and locating active_track."""
+        deduped: list[dict[str, Any]] = []
+        seen: set[Any] = set()
+        active_id = active_track.get("id")
+        for item in queue[:500]:
+            tid = item.get("id")
+            if tid is None or tid in seen:
+                continue
+            seen.add(tid)
+            deduped.append(item)
+        if active_id is not None and active_id not in seen:
+            deduped.insert(0, active_track)
+        idx = next((i for i, t in enumerate(deduped) if t.get("id") == active_id), 0)
+        return deduped, idx
 
-    async def _play_url(self, url: str, track_meta: dict[str, Any], add_to_queue: bool = True) -> dict[str, Any]:
+    async def play_url(
+        self,
+        url: str,
+        track_meta: dict[str, Any],
+        add_to_queue: bool = True,
+        queue: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        async with self._play_lock:
+            return await self._play_url(url, track_meta, add_to_queue=add_to_queue, queue=queue)
+
+    async def _play_url(
+        self,
+        url: str,
+        track_meta: dict[str, Any],
+        add_to_queue: bool = True,
+        queue: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         self._file_loaded.clear()
         self._file_load_error = None
         self._load_started = False
@@ -317,11 +348,20 @@ class MpvPlayer:
                 raise
             finally:
                 self._loading = False
-        if add_to_queue:
+        if queue:
+            self.queue, self.queue_index = self._normalize_queue(queue, track_meta)
+            self._shuffle_bag.clear()
+            self._shuffle_history.clear()
+        elif add_to_queue:
             existing_idx = next((i for i, t in enumerate(self.queue) if t.get("id") == track_meta.get("id")), None)
             if existing_idx is None:
-                self.queue.append(track_meta)
-                self.queue_index = len(self.queue) - 1
+                if 0 <= self.queue_index < len(self.queue):
+                    insert_at = self.queue_index + 1
+                    self.queue.insert(insert_at, track_meta)
+                    self.queue_index = insert_at
+                else:
+                    self.queue.append(track_meta)
+                    self.queue_index = len(self.queue) - 1
             else:
                 self.queue_index = existing_idx
 
@@ -389,34 +429,133 @@ class MpvPlayer:
         await ws_hub.broadcast("music", self.status())
         return self.status()
 
+    async def play_from_queue(
+        self,
+        song: dict[str, Any],
+        queue: list[dict[str, Any]] | None = None,
+        skip_unavailable: bool = False,
+    ) -> dict[str, Any]:
+        """Play a requested track, optionally replacing the active queue (and skipping unavailable songs for Play All)."""
+        async with self._play_lock:
+            if queue:
+                norm_queue, start_idx = self._normalize_queue(queue, song)
+                candidates = (
+                    [(start_idx + offset) % len(norm_queue) for offset in range(len(norm_queue))]
+                    if skip_unavailable
+                    else [start_idx]
+                )
+                last_error = "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"
+                for idx in candidates:
+                    track = norm_queue[idx]
+                    url = await asyncio.to_thread(netease_service.get_track_url, int(track["id"]))
+                    if not url:
+                        continue
+                    result = await self._play_url(url, track, add_to_queue=True, queue=norm_queue)
+                    if result.get("ok") is not False:
+                        return result
+                    last_error = str(result.get("error") or last_error)
+                return {**self.status(), "ok": False, "error": last_error}
+
+            url = await asyncio.to_thread(netease_service.get_track_url, int(song["id"]))
+            if not url:
+                return {**self.status(), "ok": False, "error": "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"}
+            return await self._play_url(url, song, add_to_queue=True)
+
+    def _next_shuffle_order(self) -> list[int]:
+        """Build a non-repeating shuffle candidate order across the current queue."""
+        n = len(self.queue)
+        if n == 0:
+            return []
+        cur_id = self.queue[self.queue_index].get("id") if 0 <= self.queue_index < n else None
+        id_to_idx = {t.get("id"): i for i, t in enumerate(self.queue)}
+        # Keep only valid IDs still in queue and not currently playing.
+        self._shuffle_bag = [tid for tid in self._shuffle_bag if tid in id_to_idx and tid != cur_id]
+        if not self._shuffle_bag:
+            bag = [t.get("id") for t in self.queue if t.get("id") != cur_id]
+            random.shuffle(bag)
+            self._shuffle_bag = bag
+        ordered = [id_to_idx[tid] for tid in self._shuffle_bag]
+        # Append any remaining tracks (including current as last resort if n==1) so auto-skip covers full queue.
+        seen = set(ordered)
+        for i in range(n):
+            if i not in seen and i != self.queue_index:
+                ordered.append(i)
+        if 0 <= self.queue_index < n and self.queue_index not in seen:
+            ordered.append(self.queue_index)
+        return ordered
+
     async def next_track(self, auto_advance: bool = False) -> dict[str, Any]:
-        if not self.queue:
-            return {**self.status(), "ok": False, "error": "播放队列为空"}
-        if auto_advance and self.play_mode == "single" and 0 <= self.queue_index < len(self.queue):
-            next_idx = self.queue_index
-        elif self.play_mode == "shuffle" and len(self.queue) > 1:
-            choices = [i for i in range(len(self.queue)) if i != self.queue_index]
-            next_idx = random.choice(choices)
-        else:
-            next_idx = (self.queue_index + 1) % len(self.queue)
-        return await self._play_queue_index(next_idx)
+        async with self._play_lock:
+            n = len(self.queue)
+            if n == 0:
+                return {**self.status(), "ok": False, "error": "播放队列为空"}
+            cur = self.queue_index if 0 <= self.queue_index < n else -1
+            if auto_advance and self.play_mode == "single" and cur >= 0:
+                candidates = [cur]
+            elif self.play_mode == "shuffle" and n > 1:
+                candidates = self._next_shuffle_order()
+            else:
+                start = (cur + 1) % n if cur >= 0 else 0
+                candidates = [(start + offset) % n for offset in range(n)]
+            return await self._play_first_available_unlocked(candidates, record_shuffle_history=True)
 
     async def prev_track(self) -> dict[str, Any]:
-        if not self.queue:
-            return {**self.status(), "ok": False, "error": "播放队列为空"}
-        prev_idx = (self.queue_index - 1) % len(self.queue)
-        return await self._play_queue_index(prev_idx)
-
-    async def _play_queue_index(self, idx: int) -> dict[str, Any]:
         async with self._play_lock:
-            track = self.queue[idx]
-            url = await asyncio.to_thread(netease_service.get_track_url, int(track["id"]))
-            if not url:
-                return {"ok": False, "error": "Unable to retrieve audio URL", **self.status()}
-            result = await self._play_url(url, track)
-            if result.get("ok") is False:
-                await ws_hub.broadcast("music", result)
+            n = len(self.queue)
+            if n == 0:
+                return {**self.status(), "ok": False, "error": "播放队列为空"}
+            cur = self.queue_index if 0 <= self.queue_index < n else 0
+            candidates: list[int] = []
+            if self.play_mode == "shuffle" and self._shuffle_history:
+                id_to_idx = {t.get("id"): i for i, t in enumerate(self.queue)}
+                for prev_id in reversed(self._shuffle_history):
+                    idx = id_to_idx.get(prev_id)
+                    if idx is not None and idx != cur and idx not in candidates:
+                        candidates.append(idx)
+            seen = set(candidates)
+            for offset in range(1, n + 1):
+                idx = (cur - offset) % n
+                if idx not in seen:
+                    candidates.append(idx)
+                    seen.add(idx)
+            result = await self._play_first_available_unlocked(candidates, record_shuffle_history=False)
+            if result.get("ok") is not False and self.play_mode == "shuffle" and self._shuffle_history:
+                played_id = self.current_track.get("id") if self.current_track else None
+                for i in range(len(self._shuffle_history) - 1, -1, -1):
+                    if self._shuffle_history[i] == played_id:
+                        self._shuffle_history = self._shuffle_history[:i]
+                        break
             return result
+
+    async def _play_first_available_unlocked(
+        self,
+        candidates: list[int],
+        *,
+        record_shuffle_history: bool,
+    ) -> dict[str, Any]:
+        prev_id = self.current_track.get("id") if self.current_track else None
+        last_error = "队列中没有可播放的歌曲"
+        for idx in candidates:
+            track = self.queue[idx]
+            tid = track.get("id")
+            if tid in self._shuffle_bag:
+                self._shuffle_bag = [x for x in self._shuffle_bag if x != tid]
+            url = await asyncio.to_thread(netease_service.get_track_url, int(tid))
+            if not url:
+                logger.info("Skipping unavailable track %s (%s)", tid, track.get("name", ""))
+                last_error = "队列中部分歌曲暂无可用音源"
+                continue
+            result = await self._play_url(url, track, add_to_queue=True)
+            if result.get("ok") is not False:
+                if record_shuffle_history and self.play_mode == "shuffle" and prev_id is not None and prev_id != tid:
+                    self._shuffle_history.append(prev_id)
+                    if len(self._shuffle_history) > 100:
+                        self._shuffle_history = self._shuffle_history[-100:]
+                return result
+            last_error = str(result.get("error") or last_error)
+        result = {"ok": False, "error": last_error, **self.status()}
+        await ws_hub.broadcast("music", result)
+        return result
 
     async def toggle_pause(self) -> dict[str, Any]:
         async with self._play_lock:

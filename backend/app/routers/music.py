@@ -19,6 +19,11 @@ class TrackPayload(BaseModel):
     duration: float = 0.0
 
 
+class PlayTrackPayload(TrackPayload):
+    queue: list[TrackPayload] | None = None
+    skip_unavailable: bool = False
+
+
 class FavoritePayload(BaseModel):
     track: TrackPayload
     liked: bool
@@ -100,11 +105,14 @@ async def music_recommend():
 
 
 @router.post("/play", dependencies=[Depends(verify_lan_pin)])
-async def music_play(song: TrackPayload):
-    url = await asyncio.to_thread(netease_service.get_track_url, song.id)
-    if not url:
-        return {"ok": False, "error": "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"}
-    return await mpv_player.play_url(url, song.model_dump())
+async def music_play(song: PlayTrackPayload):
+    track_meta = song.model_dump(exclude={"queue", "skip_unavailable"})
+    queue_meta = [item.model_dump() for item in song.queue] if song.queue else None
+    return await mpv_player.play_from_queue(
+        track_meta,
+        queue=queue_meta,
+        skip_unavailable=song.skip_unavailable,
+    )
 
 
 @router.post("/queue/add", dependencies=[Depends(verify_lan_pin)])

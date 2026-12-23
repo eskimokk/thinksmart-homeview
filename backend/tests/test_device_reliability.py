@@ -755,3 +755,51 @@ class DeviceReliabilityTests(unittest.TestCase):
             self.assertIn(r"thinksmart\-mpv\.sock", pattern)
             run.side_effect = subprocess.TimeoutExpired("pkill", 2)
             player._reap_stale_socket_mpv()
+
+    def test_playlist_queue_replacement_next_autoskip_and_shuffle_history(self):
+        async def scenario():
+            player = MpvPlayer()
+            tracks = [
+                {"id": 101, "name": "Song A"},
+                {"id": 102, "name": "Song B (VIP)"},
+                {"id": 103, "name": "Song C"},
+                {"id": 104, "name": "Song D"},
+            ]
+            urls = {101: "http://a", 102: None, 103: "http://c", 104: "http://d", 200: "http://inserted"}
+            with (
+                patch("app.services.mpv_player.HAS_MPV", False),
+                patch("app.services.mpv_player.ws_hub.broadcast", AsyncMock()),
+                patch.object(player, "_persist_state"),
+                patch("app.services.mpv_player.netease_service.get_track_url", side_effect=lambda tid: urls.get(tid)),
+            ):
+                # Play from a list replaces stale history queue and positions queue_index at track 0.
+                player.queue = [{"id": 999, "name": "Old Song"}]
+                player.queue_index = 0
+                res = await player.play_from_queue(tracks[0], queue=tracks)
+                self.assertEqual([t["id"] for t in player.queue], [101, 102, 103, 104])
+                self.assertEqual(player.queue_index, 0)
+                self.assertEqual(res["track"]["id"], 101)
+
+                # Next in list mode skips unavailable Song B (102) and advances directly to Song C (103).
+                res = await player.next_track()
+                self.assertEqual(res["track"]["id"], 103)
+                self.assertEqual(player.queue_index, 2)
+
+                # Single-song insert goes right after current track (index 3) so Next continues playlist.
+                await player.play_from_queue({"id": 200, "name": "Inserted"}, queue=None)
+                self.assertEqual([t["id"] for t in player.queue], [101, 102, 103, 200, 104])
+                self.assertEqual(player.queue_index, 3)
+
+                # Play All with skip_unavailable skips unavailable first track (102).
+                res = await player.play_from_queue(tracks[1], queue=tracks[1:], skip_unavailable=True)
+                self.assertEqual(res["track"]["id"], 103)
+                self.assertEqual([t["id"] for t in player.queue], [102, 103, 104])
+
+                # Shuffle next records history so prev_track returns to the exact previous track.
+                player.play_mode = "shuffle"
+                res = await player.next_track()
+                self.assertEqual(res["track"]["id"], 104)
+                res = await player.prev_track()
+                self.assertEqual(res["track"]["id"], 103)
+
+        asyncio.run(scenario())
