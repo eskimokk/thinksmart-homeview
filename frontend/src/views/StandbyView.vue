@@ -111,26 +111,23 @@ watch(
     v-if="store.config.ui.standby_mode === 'clock'"
     class="flex h-full w-full flex-col overflow-hidden md:flex-row"
   >
-    <!-- Main Centered Standby Canvas -->
+    <!-- Main Centered Standby Canvas (Plan C: iOS Lock Screen Single-Axis Sculpture) -->
     <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-4 sm:px-7 sm:py-6 md:px-11 md:py-7">
-      <!-- Top Corner Information Row (Background-Removed StandBy Typography: Left Date, Right Weather) -->
-      <header class="relative z-20 flex w-full flex-wrap items-start justify-between gap-x-4 gap-y-2">
-        <!-- Top-Left: Date & Weekday + Offline-Only Status Pill -->
-        <div class="flex min-w-0 flex-col items-start gap-2 pt-0.5">
-          <p class="text-sm font-medium tracking-wide text-[var(--text-primary)]/90 sm:text-base md:text-lg">
-            {{ dateStr }}
-          </p>
-          <div
-            v-if="!store.wsConnected"
-            class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3 py-1 text-xs font-medium text-[var(--signal-warning)]"
-          >
-            <WifiOff :size="13" />
-            <span>重连中…</span>
-          </div>
+      <!-- Top Bar: Silent when healthy; only surface connection warning when offline -->
+      <header class="relative flex min-h-[12px] items-center justify-end sm:min-h-[24px]">
+        <div
+          v-if="!store.wsConnected"
+          class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3 py-1 text-xs font-medium text-[var(--signal-warning)]"
+        >
+          <WifiOff :size="13" />
+          <span>重连中…</span>
         </div>
+      </header>
 
-        <!-- Top-Right: Background-Removed Glanceable Weather (Tap for Tomorrow Forecast Popover) -->
-        <div class="relative ml-auto shrink-0 text-right">
+      <!-- Centerpiece: Compact 2-Line Weather Crown -> Giant Clock -> 1-Line Date -->
+      <div class="my-auto flex w-full min-w-0 flex-col items-center justify-center pb-5 text-center sm:pb-8 md:pb-10">
+        <!-- Top: Background-Removed 2-Line Centered Weather (Tap for Tomorrow Popover) -->
+        <div class="relative z-20 flex max-w-full flex-col items-center">
           <div
             v-if="showForecast"
             class="fixed inset-0 z-10"
@@ -140,18 +137,18 @@ watch(
             type="button"
             :aria-expanded="hasTomorrow ? showForecast : undefined"
             @click="hasTomorrow && (showForecast = !showForecast)"
-            class="relative z-20 -mt-1.5 -mr-2.5 flex min-h-[44px] flex-col items-end rounded-2xl px-2.5 py-1.5 text-right transition-colors active:scale-[0.98]"
+            class="relative z-20 -my-1 flex min-h-[44px] flex-col items-center rounded-2xl px-3 py-1.5 text-center transition-colors active:scale-[0.98]"
             :class="hasTomorrow ? 'cursor-pointer hover:bg-white/6' : 'cursor-default'"
           >
-            <div class="flex items-center justify-end gap-2 sm:gap-2.5">
-              <CloudSun :size="22" class="shrink-0 text-[var(--accent-text)] sm:h-[26px] sm:w-[26px]" />
-              <span class="text-sm font-medium text-[var(--text-secondary)] sm:text-base">
+            <div class="flex items-center justify-center gap-1.5 leading-tight sm:gap-2">
+              <CloudSun :size="20" class="shrink-0 text-[var(--accent-text)] sm:h-[22px] sm:w-[22px]" />
+              <span class="text-sm font-medium text-[var(--text-secondary)] sm:text-base md:text-lg">
                 {{ store.weather?.city || store.config.weather.city }}
               </span>
-              <span class="tabular-clock text-xl font-semibold leading-none text-[var(--text-primary)] sm:text-2xl md:text-[30px]">
+              <span class="tabular-clock text-base font-semibold leading-none text-[var(--text-primary)] sm:text-lg md:text-xl">
                 {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
               </span>
-              <span class="text-sm font-medium text-[var(--text-primary)]/90 sm:text-base">
+              <span class="text-sm font-medium text-[var(--text-primary)]/92 sm:text-base md:text-lg">
                 {{ store.weather?.condition || (store.weather?.error ? "暂不可用" : "加载中…") }}
               </span>
               <ChevronDown
@@ -162,7 +159,7 @@ watch(
               />
             </div>
 
-            <div class="mt-1 flex flex-wrap items-center justify-end gap-2 text-xs text-[var(--text-secondary)]">
+            <div class="mt-1 flex items-center justify-center gap-2 text-xs leading-tight text-[var(--text-secondary)] sm:text-sm">
               <span
                 v-if="store.weather?.temp_min != null && store.weather?.temp_max != null"
                 class="tabular-clock"
@@ -184,10 +181,10 @@ watch(
             </div>
           </button>
 
-          <!-- Transient Tomorrow Forecast Popover (zero layout shift on centerpiece clock) -->
+          <!-- Transient Tomorrow Forecast Popover (zero layout shift on clock) -->
           <div
             v-if="showForecast && store.weather?.tomorrow"
-            class="surface-chrome absolute top-full right-0 z-30 mt-2 flex min-w-[210px] items-center justify-between gap-4 rounded-2xl px-4 py-3 text-left text-xs text-[var(--text-secondary)]"
+            class="surface-chrome absolute top-full left-1/2 z-30 mt-2 flex min-w-[216px] -translate-x-1/2 items-center justify-between gap-4 rounded-2xl px-4 py-3 text-left text-xs text-[var(--text-secondary)]"
             @click.stop
           >
             <div>
@@ -202,18 +199,21 @@ watch(
             </span>
           </div>
         </div>
-      </header>
 
-      <!-- Centerpiece: Unobstructed Giant StandBy Clock -->
-      <div class="my-auto flex w-full min-w-0 flex-col items-center justify-center py-4 text-center">
-        <div class="flex max-w-full items-baseline justify-center gap-2 sm:gap-3.5">
-          <h1 class="tabular-clock text-[72px] font-medium tracking-tight leading-[0.94] text-[var(--text-primary)] min-[390px]:text-[92px] sm:text-[140px] md:text-[176px] xl:text-[204px]">
+        <!-- Center: Giant Unobstructed Sculpted Clock -->
+        <div class="mt-3.5 flex max-w-full items-baseline justify-center gap-2 sm:mt-4 sm:gap-4">
+          <h1 class="tabular-clock text-[76px] font-medium tracking-tight leading-[0.92] text-[var(--text-primary)] min-[390px]:text-[100px] sm:text-[164px] md:text-[216px] xl:text-[248px]">
             {{ timeHHMM }}
           </h1>
-          <span class="tabular-clock text-xl font-normal text-[var(--text-secondary)] min-[390px]:text-2xl sm:text-3xl md:text-4xl">
+          <span class="tabular-clock text-xl font-normal text-[var(--text-secondary)] min-[390px]:text-2xl sm:text-3xl md:text-[44px] xl:text-[52px]">
             {{ timeSec }}
           </span>
         </div>
+
+        <!-- Bottom: Clean 1-Line Date & Weekday -->
+        <p class="mt-6 text-sm font-normal tracking-wide text-[var(--text-secondary)] sm:mt-8 md:mt-9 sm:text-base md:text-lg">
+          {{ dateStr }}
+        </p>
       </div>
 
       <!-- Bottom Floating Now-Playing Pill (The Single Floating Material Chrome on Stage) -->
@@ -290,7 +290,7 @@ watch(
     <aside
       v-if="showHaPanel"
       aria-label="Home Assistant 快捷控制"
-      class="surface-chrome z-20 flex shrink-0 items-center gap-2 overflow-x-auto px-3 py-2 md:my-auto md:mr-3.5 md:max-h-[90%] md:w-[88px] md:flex-col md:overflow-x-hidden md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-4"
+      class="surface-chrome z-20 flex shrink-0 items-center gap-2 overflow-x-auto px-3 py-2 md:my-auto md:mr-3.5 md:max-h-[90%] md:w-[88px] md:-translate-y-4 md:flex-col md:overflow-x-hidden md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-4"
     >
       <button
         v-for="entity in store.haEntities"

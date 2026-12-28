@@ -87,7 +87,7 @@ const dimmed = computed(
     :inert="dimmed || undefined"
     :aria-hidden="dimmed ? 'true' : undefined"
     @pointerdown.passive="floatingOverMedia && store.revealPhotoChrome()"
-    class="z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-1/2 md:right-auto md:bottom-auto md:left-3.5 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-3.5"
+    class="z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-[46%] md:right-auto md:bottom-auto md:left-3.5 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-3.5"
     :class="[
       floatingOverMedia
         ? 'surface-clear-media fixed inset-x-2 bottom-2 rounded-[26px] text-white'

@@ -22,7 +22,7 @@ capabilities:
   - id: weather_get
     module: weather
     title: "查询实时与明日天气"
-    ui_sync: "待机页右上实时天气 / 设置 → 天气"
+    ui_sync: "待机页时钟上方实时天气 / 设置 → 天气"
     enabled_when: always
     description: "查询当前及明天的实时天气（温度、天气状况、最高/最低温、湿度）。未指定城市时默认查本机配置城市。"
     examples:
