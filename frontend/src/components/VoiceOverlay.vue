@@ -91,15 +91,28 @@ const resultSnippet = computed<{ kind: "weather" | "music" | "volume" | "brightn
     if (act.tool === "weather_get") {
       const city = String(res.city || "");
       const wantTomorrow = act.args?.day === "tomorrow";
-      const tomorrow = res.tomorrow as
-        | { condition?: string; temp_min?: number | null; temp_max?: number | null }
-        | undefined;
-      if (wantTomorrow && tomorrow) {
+      if (wantTomorrow) {
+        const tomorrow = res.tomorrow as
+          | { condition?: string; temp_min?: number | null; temp_max?: number | null }
+          | null
+          | undefined;
+        if (!tomorrow) {
+          return {
+            kind: "weather",
+            label: `${city ? `${city} ` : ""}明日预报不可用`.trim(),
+          };
+        }
         const cond = String(tomorrow.condition || "");
         const range =
           tomorrow.temp_min != null && tomorrow.temp_max != null
             ? `${Math.round(Number(tomorrow.temp_min))}°/${Math.round(Number(tomorrow.temp_max))}°`
             : "";
+        if (!range && !cond) {
+          return {
+            kind: "weather",
+            label: `${city ? `${city} ` : ""}明日预报不可用`.trim(),
+          };
+        }
         return {
           kind: "weather",
           label: `${city} 明日 · ${[range, cond].filter(Boolean).join(" ")}`.trim(),

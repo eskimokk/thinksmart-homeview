@@ -195,6 +195,8 @@ async function saveDirtySections() {
     }
     showNotice(hasDirtyChanges.value ? "已保存上一批更改，仍有新编辑待保存" : "配置已保存并实时同步");
   } catch (err) {
+    // Reconcile any live WS config updates received while PATCH was in-flight, preserving dirty drafts
+    mergeServerConfig(store.config);
     showNotice(err instanceof Error ? `保存失败：${err.message}` : "保存失败");
   } finally {
     saving.value = false;

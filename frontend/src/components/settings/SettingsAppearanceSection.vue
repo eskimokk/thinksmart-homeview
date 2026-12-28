@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted } from "vue";
+import { onUnmounted, watch } from "vue";
 import { Check, ChevronRight, Sparkles, SunMoon } from "lucide-vue-next";
 import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
 import AppleSwitch from "../AppleSwitch.vue";
@@ -10,11 +10,20 @@ const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 
 let isDraggingBrightness = false;
+let hadPreviewInGesture = false;
 let brightnessInFlight = false;
 let queuedBrightness: { percent: number; preview: boolean } | null = null;
-let lastSentBrightness = -1;
-let lastSentWasPreview = true;
+let gestureLastPreviewPercent = -1;
 let unmounted = false;
+
+watch(
+  [() => store.config.screen.brightness, () => store.systemInfo?.brightness],
+  () => {
+    if (!isDraggingBrightness) {
+      gestureLastPreviewPercent = -1;
+    }
+  },
+);
 
 async function selectThemeMode(mode: "ambient" | "auto_day_night") {
   props.draft.ui.theme_mode = mode;
@@ -26,34 +35,41 @@ async function drainBrightnessQueue() {
   if (brightnessInFlight) return;
   brightnessInFlight = true;
   try {
-    while (queuedBrightness) {
+    while (queuedBrightness && !unmounted) {
       const req = queuedBrightness;
       queuedBrightness = null;
-      if (req.preview && req.percent === lastSentBrightness) {
+
+      if (req.preview && req.percent === gestureLastPreviewPercent) {
         continue;
       }
-      if (!req.preview && req.percent === lastSentBrightness && !lastSentWasPreview) {
-        continue;
+
+      try {
+        const res = await apiPost<OperationResult>("/api/system/brightness", {
+          percent: req.percent,
+          preview: req.preview,
+        });
+        requireOperationSuccess(res, "亮度调整失败");
+        if (req.preview) {
+          gestureLastPreviewPercent = req.percent;
+        } else {
+          gestureLastPreviewPercent = -1;
+          if (!store.wsConnected && !unmounted) {
+            await store.refreshConfig();
+          }
+        }
+      } catch (err) {
+        // Preview failure must never drop a newer queued preview or final commit
+        if (queuedBrightness) {
+          continue;
+        }
+        if (!isDraggingBrightness && !unmounted) {
+          await store.refreshConfig();
+          props.draft.screen.brightness = store.config.screen.brightness;
+        }
+        if (!unmounted) {
+          emit("notify", err instanceof Error ? err.message : "亮度调整失败");
+        }
       }
-      const res = await apiPost<OperationResult>("/api/system/brightness", {
-        percent: req.percent,
-        preview: req.preview,
-      });
-      requireOperationSuccess(res, "亮度调整失败");
-      lastSentBrightness = req.percent;
-      lastSentWasPreview = req.preview;
-      if (!req.preview && !store.wsConnected && !unmounted) {
-        await store.refreshConfig();
-      }
-    }
-  } catch (err) {
-    queuedBrightness = null;
-    if (!isDraggingBrightness && !unmounted) {
-      await store.refreshConfig();
-      props.draft.screen.brightness = store.config.screen.brightness;
-    }
-    if (!unmounted) {
-      emit("notify", err instanceof Error ? err.message : "亮度调整失败");
     }
   } finally {
     brightnessInFlight = false;
@@ -64,28 +80,42 @@ async function drainBrightnessQueue() {
 }
 
 function enqueueBrightness(percent: number, preview: boolean) {
+  const preserveCommit = Boolean(queuedBrightness && !queuedBrightness.preview && !isDraggingBrightness);
   queuedBrightness = {
     percent,
-    preview: preview && (isDraggingBrightness || (queuedBrightness?.preview ?? true)),
+    preview: preview && !preserveCommit,
   };
   void drainBrightnessQueue();
 }
 
 function onBrightnessPointerDown() {
   isDraggingBrightness = true;
+  hadPreviewInGesture = false;
+  gestureLastPreviewPercent = -1;
 }
 
 function onBrightnessInput() {
+  hadPreviewInGesture = true;
   enqueueBrightness(props.draft.screen.brightness, true);
 }
 
 function onBrightnessCommit() {
   isDraggingBrightness = false;
+  hadPreviewInGesture = false;
+  gestureLastPreviewPercent = -1;
   enqueueBrightness(props.draft.screen.brightness, false);
 }
 
 function onBrightnessPointerCancel() {
+  const shouldRestorePreview = hadPreviewInGesture;
   isDraggingBrightness = false;
+  hadPreviewInGesture = false;
+  gestureLastPreviewPercent = -1;
+  if (shouldRestorePreview) {
+    const authoritative = store.config.screen.brightness;
+    props.draft.screen.brightness = authoritative;
+    enqueueBrightness(authoritative, true);
+  }
 }
 
 onUnmounted(() => {

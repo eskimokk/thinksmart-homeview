@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onDeactivated, onMounted, ref, watch } from "vue";
+import { computed, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { Bluetooth, Check, LoaderCircle, RefreshCw, Speaker } from "lucide-vue-next";
 import { apiGet, apiPost, requireOperationSuccess, type AudioSink, type OperationResult } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -28,6 +28,8 @@ const sinks = ref<AudioSink[]>([]);
 const loading = ref(false);
 const switchingSinkId = ref("");
 const errorMsg = ref("");
+let refreshGen = 0;
+let unmounted = false;
 
 const activeSink = computed(() => sinks.value.find((s) => s.is_default) ?? null);
 
@@ -43,16 +45,25 @@ const activeSinkLabel = computed(() => {
   return store.config.music.audio_device.includes("bluez_output") ? "蓝牙音箱" : "本机扬声器";
 });
 
-async function refreshSinks() {
+async function refreshSinks(errorPrefix = ""): Promise<"ok" | "superseded" | "error"> {
+  const gen = ++refreshGen;
   loading.value = true;
-  errorMsg.value = "";
+  if (!errorPrefix) errorMsg.value = "";
   try {
     const res = await apiGet<{ sinks: AudioSink[] }>("/api/system/audio/sinks");
+    if (unmounted || gen !== refreshGen) return "superseded";
     sinks.value = res.sinks || [];
+    errorMsg.value = "";
+    return "ok";
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : "获取音频设备失败";
+    if (unmounted || gen !== refreshGen) return "superseded";
+    const msg = err instanceof Error ? err.message : "获取音频设备失败";
+    errorMsg.value = errorPrefix ? `${errorPrefix}：${msg}` : msg;
+    return "error";
   } finally {
-    loading.value = false;
+    if (!unmounted && gen === refreshGen) {
+      loading.value = false;
+    }
   }
 }
 
@@ -74,12 +85,25 @@ async function pickSink(sink: AudioSink) {
       mpv_device: sink.mpv_device,
     });
     requireOperationSuccess(res, "音频输出切换失败");
-    await refreshSinks();
-    open.value = false;
+    if (unmounted) return;
+    // Invalidate any pre-switch GETs and immediately reflect authoritative switched device
+    refreshGen += 1;
+    sinks.value = sinks.value.map((item) => ({
+      ...item,
+      is_default: item.id === sink.id,
+    }));
+    const refreshStatus = await refreshSinks("已切换输出，但刷新列表失败");
+    if (!unmounted && refreshStatus !== "error") {
+      open.value = false;
+    }
   } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : "音频输出切换失败";
+    if (!unmounted) {
+      errorMsg.value = err instanceof Error ? err.message : "音频输出切换失败";
+    }
   } finally {
-    switchingSinkId.value = "";
+    if (!unmounted) {
+      switchingSinkId.value = "";
+    }
   }
 }
 
@@ -132,6 +156,11 @@ onMounted(() => {
 
 onDeactivated(() => {
   open.value = false;
+});
+
+onUnmounted(() => {
+  unmounted = true;
+  refreshGen += 1;
 });
 </script>
 
@@ -191,7 +220,7 @@ onDeactivated(() => {
           type="button"
           aria-label="刷新音频设备"
           :disabled="loading"
-          @click="refreshSinks"
+          @click="refreshSinks()"
           class="flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-50"
           :class="tone === 'dark' ? 'text-white/70 hover:bg-white/10 hover:text-white' : 'text-[var(--text-muted)] hover:bg-white/10 hover:text-[var(--text-primary)]'"
         >
