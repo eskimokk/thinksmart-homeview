@@ -100,6 +100,8 @@ export const useAppStore = defineStore("app", () => {
 
   const screenOn = ref<boolean>(true);
   const wsConnected = ref<boolean>(false);
+  const photoChromeVisible = ref<boolean>(true);
+  const voicePinned = ref<boolean>(false);
   const voice = ref<VoiceState>({ visible: false, state: "idle", text: "", reply: "", actions: [] });
   const volumeHud = ref<{ visible: boolean; volume: number; muted: boolean }>({
     visible: false,
@@ -108,6 +110,7 @@ export const useAppStore = defineStore("app", () => {
   });
 
   let volumeHudTimer: number | null = null;
+  let photoChromeTimer: number | null = null;
   let ws: WebSocket | null = null;
   let reconnectTimer: number | null = null;
   let clockTimer: number | null = null;
@@ -299,6 +302,24 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function clearPhotoChromeTimer() {
+    if (photoChromeTimer !== null) {
+      window.clearTimeout(photoChromeTimer);
+      photoChromeTimer = null;
+    }
+  }
+
+  function revealPhotoChrome(autoHide = true) {
+    clearPhotoChromeTimer();
+    photoChromeVisible.value = true;
+    if (autoHide && activeTab.value === "standby" && config.value.ui.standby_mode === "photo_frame") {
+      photoChromeTimer = window.setTimeout(() => {
+        photoChromeVisible.value = false;
+        photoChromeTimer = null;
+      }, 5000);
+    }
+  }
+
   function clearVoiceHideTimer() {
     if (voiceHideTimer !== null) {
       window.clearTimeout(voiceHideTimer);
@@ -306,8 +327,16 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function pauseVoiceAutoHide() {
+    if (voice.value.state === "done" && voice.value.visible) {
+      clearVoiceHideTimer();
+      voicePinned.value = true;
+    }
+  }
+
   function setVoiceState(next: Partial<VoiceState> & { state: VoiceState["state"] }) {
     clearVoiceHideTimer();
+    voicePinned.value = false;
     if (next.state === "idle") {
       voice.value = { visible: false, state: "idle", text: "", reply: "", actions: [] };
       return;
@@ -490,6 +519,7 @@ export const useAppStore = defineStore("app", () => {
     if (haTimer !== null) window.clearInterval(haTimer);
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer);
+    clearPhotoChromeTimer();
     clearVoiceHideTimer();
     window.removeEventListener("pointerdown", reportDeviceActivity);
     if (ws) ws.onclose = null;
@@ -508,6 +538,10 @@ export const useAppStore = defineStore("app", () => {
     haEntities,
     screenOn,
     wsConnected,
+    photoChromeVisible,
+    revealPhotoChrome,
+    voicePinned,
+    pauseVoiceAutoHide,
     voice,
     volumeHud,
     isDaytime,

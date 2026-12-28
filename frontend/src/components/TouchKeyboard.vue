@@ -44,23 +44,25 @@ function backspace() {
 <template>
   <div
     v-if="visible"
-    class="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4"
+    class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-4"
     @click.self="emit('close')"
   >
-    <div class="w-full max-w-4xl rounded-3xl border border-white/15 bg-[#121621] p-4 text-white shadow-2xl">
+    <div class="surface-chrome w-full max-w-4xl rounded-[28px] p-4 text-[var(--text-primary)]">
       <div class="mb-3 flex items-center justify-between gap-3">
-        <div class="flex-1">
-          <p class="text-xs text-slate-400">{{ title || "屏幕触控键盘" }}</p>
+        <div class="min-w-0 flex-1">
+          <p class="text-xs font-medium text-[var(--text-secondary)]">{{ title || "屏幕触控键盘" }}</p>
           <div
-            class="mt-1 flex h-13 items-center rounded-xl border border-white/15 bg-black/40 px-4 font-mono text-base tracking-wide"
+            class="surface-field mt-1 flex h-13 items-center truncate rounded-2xl px-4 font-mono text-base tracking-wide text-[var(--text-primary)]"
           >
-            {{ modelValue || "请输入内容…" }}
+            <span v-if="modelValue">{{ modelValue }}</span>
+            <span v-else class="text-[var(--text-muted)]">请输入内容…</span>
           </div>
         </div>
         <button
           type="button"
+          aria-label="关闭键盘"
           @click="emit('close')"
-          class="flex h-13 w-13 items-center justify-center rounded-xl bg-white/10 text-slate-300"
+          class="surface-field flex h-13 w-13 shrink-0 items-center justify-center rounded-2xl text-[var(--text-secondary)] active:scale-95"
         >
           <X :size="22" />
         </button>
@@ -77,7 +79,7 @@ function backspace() {
             :key="k"
             type="button"
             @click="tapKey(k)"
-            class="flex h-13 min-w-[44px] flex-1 items-center justify-center rounded-xl bg-white/10 text-lg font-medium active:bg-sky-500 active:text-slate-950"
+            class="kb-key flex h-13 min-w-[44px] flex-1 items-center justify-center rounded-xl text-lg font-medium active:scale-95"
           >
             {{ !symbols && shift ? k.toUpperCase() : k }}
           </button>
@@ -87,37 +89,38 @@ function backspace() {
           <button
             type="button"
             @click="shift = !shift"
-            class="h-13 w-28 rounded-xl text-sm font-medium"
-            :class="shift ? 'bg-sky-500 text-slate-950' : 'bg-white/10 text-slate-200'"
+            class="h-13 w-28 rounded-xl text-sm font-medium transition-colors active:scale-95"
+            :class="shift ? 'bg-[var(--accent-fill)] text-white' : 'kb-key-alt'"
           >
             大小写
           </button>
           <button
             type="button"
             @click="symbols = !symbols"
-            class="h-13 w-28 rounded-xl text-sm font-medium"
-            :class="symbols ? 'bg-sky-500 text-slate-950' : 'bg-white/10 text-slate-200'"
+            class="h-13 w-28 rounded-xl text-sm font-medium transition-colors active:scale-95"
+            :class="symbols ? 'bg-[var(--accent-fill)] text-white' : 'kb-key-alt'"
           >
             {{ symbols ? "字母" : "符号" }}
           </button>
           <button
             type="button"
             @click="tapKey(' ')"
-            class="h-13 flex-1 rounded-xl bg-white/10 text-sm text-slate-300 active:bg-white/20"
+            class="kb-key h-13 flex-1 rounded-xl text-sm active:scale-[0.98]"
           >
             空格
           </button>
           <button
             type="button"
+            aria-label="退格"
             @click="backspace()"
-            class="flex h-13 w-28 items-center justify-center rounded-xl bg-white/10 text-slate-200 active:bg-rose-500/30"
+            class="kb-key-alt flex h-13 w-28 items-center justify-center rounded-xl active:scale-95"
           >
             <Delete :size="22" />
           </button>
           <button
             type="button"
             @click="emit('confirm', modelValue)"
-            class="h-13 w-32 rounded-xl bg-sky-500 text-sm font-semibold text-slate-950 active:scale-95"
+            class="h-13 w-32 rounded-xl bg-[var(--accent-fill)] text-sm font-semibold text-white shadow-md active:scale-95"
           >
             {{ confirmLabel || "确认" }}
           </button>

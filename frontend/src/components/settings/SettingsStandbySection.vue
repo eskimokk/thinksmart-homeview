@@ -8,6 +8,7 @@ import {
   type AppConfig,
   type PhotoGalleryState,
 } from "../../api/client";
+import AppleSwitch from "../AppleSwitch.vue";
 import { useAppStore } from "../../stores/app";
 
 const props = defineProps<{ draft: AppConfig }>();
@@ -31,7 +32,7 @@ const intervalOptions = [
   { value: 30, label: "30 秒" },
   { value: 60, label: "1 分钟" },
   { value: 300, label: "5 分钟" },
-  { value: 0, label: "手动固定" },
+  { value: 0, label: "手动" },
 ];
 
 const orderOptions: Array<{ value: "shuffle" | "sequential"; label: string }> = [
@@ -69,16 +70,15 @@ async function patchUiOption(partialUi: Partial<AppConfig["ui"]>, msg?: string) 
   }
 }
 
-async function toggleUiCheckbox(field: "photo_show_clock" | "photo_show_weather", event: Event) {
-  const input = event.target as HTMLInputElement;
-  const ok = await patchUiOption({ [field]: input.checked });
-  if (!ok) {
-    input.checked = Boolean(props.draft.ui[field]);
-  }
-}
-
 async function selectStandbyMode(mode: "clock" | "photo_frame") {
   await patchUiOption({ standby_mode: mode }, mode === "photo_frame" ? "已切换为：电子相框待机" : "已切换为：时钟与天气待机");
+}
+
+async function toggleOverlaySwitch(field: "photo_show_clock" | "photo_show_weather", next: boolean) {
+  const prev = props.draft.ui[field];
+  props.draft.ui[field] = next;
+  const ok = await patchUiOption({ [field]: next });
+  if (!ok) props.draft.ui[field] = prev;
 }
 
 function triggerPhotoPicker() {
@@ -205,31 +205,23 @@ onUnmounted(clearTimerAndConfirm);
 <template>
   <div class="space-y-6">
     <!-- 1. Standby Mode Selection -->
-    <div>
-      <h3 class="text-sm font-semibold text-[var(--text-primary)]">
-        待机显示模式（点击即刻生效 · 左侧「待机」键亦可快切）
-      </h3>
-      <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">待机显示模式（点击即刻生效）</h3>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <button
           type="button"
           @click="selectStandbyMode('clock')"
-          class="glass-card relative flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all active:scale-[0.99]"
-          :class="
-            draft.ui.standby_mode === 'clock'
-              ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-              : 'hover:border-white/25'
-          "
+          class="surface-group relative flex cursor-pointer items-start gap-3.5 rounded-[22px] p-4 text-left transition-colors active:scale-[0.99]"
+          :class="draft.ui.standby_mode === 'clock' ? 'border-[var(--accent-text)] bg-[var(--accent-soft)]' : ''"
         >
-          <Clock :size="22" class="mt-0.5 shrink-0 text-[var(--accent)]" />
+          <Clock :size="22" class="mt-0.5 shrink-0 text-[var(--accent-text)]" />
           <div class="min-w-0 flex-1 pr-6">
             <p class="text-sm font-semibold text-[var(--text-primary)]">时钟与天气</p>
-            <p class="mt-1 text-xs text-[var(--text-secondary)]">
-              超大等宽数字时钟、实时天气卡片与可选 Home Assistant 快捷面板。
-            </p>
+            <p class="mt-1 text-xs text-[var(--text-secondary)]">超大清晰数字时钟、可展开明日预报与底部切歌条。</p>
           </div>
           <span
             v-if="draft.ui.standby_mode === 'clock'"
-            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent)] text-white"
+            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white"
           >
             <Check :size="14" />
           </span>
@@ -238,127 +230,105 @@ onUnmounted(clearTimerAndConfirm);
         <button
           type="button"
           @click="selectStandbyMode('photo_frame')"
-          class="glass-card relative flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all active:scale-[0.99]"
-          :class="
-            draft.ui.standby_mode === 'photo_frame'
-              ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-              : 'hover:border-white/25'
-          "
+          class="surface-group relative flex cursor-pointer items-start gap-3.5 rounded-[22px] p-4 text-left transition-colors active:scale-[0.99]"
+          :class="draft.ui.standby_mode === 'photo_frame' ? 'border-[var(--accent-text)] bg-[var(--accent-soft)]' : ''"
         >
-          <Image :size="22" class="mt-0.5 shrink-0 text-[var(--accent)]" />
+          <Image :size="22" class="mt-0.5 shrink-0 text-[var(--accent-text)]" />
           <div class="min-w-0 flex-1 pr-6">
             <p class="text-sm font-semibold text-[var(--text-primary)]">电子相框</p>
-            <p class="mt-1 text-xs text-[var(--text-secondary)]">
-              全屏沉浸轮播本地相册（左下小字时间日期 · 右上天气 · 底部音乐条）。
-            </p>
+            <p class="mt-1 text-xs text-[var(--text-secondary)]">全屏铺满沉浸轮播，导轨自动隐退呈现画框质感。</p>
           </div>
           <span
             v-if="draft.ui.standby_mode === 'photo_frame'"
-            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent)] text-white"
+            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white"
           >
             <Check :size="14" />
           </span>
         </button>
       </div>
-    </div>
+    </section>
 
-    <!-- 2. Photo Frame Playback Options (Touch-friendly Pill Selectors, zero native select quirks) -->
-    <div class="space-y-4 border-t border-[var(--border-subtle)] pt-5">
-      <h3 class="text-sm font-semibold text-[var(--text-primary)]">电子相框播放选项</h3>
-
-      <div class="space-y-2">
-        <p class="text-xs text-[var(--text-secondary)]">轮播间隔</p>
-        <div class="flex flex-wrap gap-2">
-          <button
-            v-for="opt in intervalOptions"
-            :key="opt.value"
-            type="button"
-            @click="patchUiOption({ photo_interval_seconds: opt.value }, `轮播间隔已设为：${opt.label}`)"
-            class="glass-card rounded-xl px-4 py-2 text-xs font-medium transition-colors"
-            :class="
-              draft.ui.photo_interval_seconds === opt.value
-                ? 'glass-card-strong border-[var(--accent)] text-[var(--accent)]'
-                : 'text-[var(--text-secondary)]'
-            "
-          >
-            {{ opt.label }}
-          </button>
+    <!-- 2. Photo Frame Playback Options (Grouped Inset List) -->
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">相框轮播与角标</h3>
+      <div class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
+        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <span class="text-sm font-medium text-[var(--text-primary)]">轮播间隔</span>
+          <div class="segmented-track inline-flex flex-wrap items-center rounded-full p-1">
+            <button
+              v-for="opt in intervalOptions"
+              :key="opt.value"
+              type="button"
+              @click="patchUiOption({ photo_interval_seconds: opt.value }, `轮播间隔已设为：${opt.label}`)"
+              class="h-8 rounded-full px-3 text-xs font-medium transition-colors"
+              :class="draft.ui.photo_interval_seconds === opt.value ? 'segmented-pill-active font-semibold' : 'text-[var(--text-secondary)]'"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
         </div>
-      </div>
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <div class="space-y-2">
-          <p class="text-xs text-[var(--text-secondary)]">轮播顺序</p>
-          <div class="flex flex-wrap gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <span class="text-sm font-medium text-[var(--text-primary)]">轮播顺序</span>
+          <div class="segmented-track inline-flex items-center rounded-full p-1">
             <button
               v-for="opt in orderOptions"
               :key="opt.value"
               type="button"
               @click="patchUiOption({ photo_order: opt.value }, `轮播顺序已设为：${opt.label}`)"
-              class="glass-card rounded-xl px-4 py-2 text-xs font-medium transition-colors"
-              :class="
-                draft.ui.photo_order === opt.value
-                  ? 'glass-card-strong border-[var(--accent)] text-[var(--accent)]'
-                  : 'text-[var(--text-secondary)]'
-              "
+              class="h-8 rounded-full px-3.5 text-xs font-medium transition-colors"
+              :class="draft.ui.photo_order === opt.value ? 'segmented-pill-active font-semibold' : 'text-[var(--text-secondary)]'"
             >
               {{ opt.label }}
             </button>
           </div>
         </div>
 
-        <div class="space-y-2">
-          <p class="text-xs text-[var(--text-secondary)]">画面适配</p>
-          <div class="flex flex-wrap gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <span class="text-sm font-medium text-[var(--text-primary)]">画面适配</span>
+          <div class="segmented-track inline-flex items-center rounded-full p-1">
             <button
               v-for="opt in fitOptions"
               :key="opt.value"
               type="button"
               @click="patchUiOption({ photo_fit: opt.value }, `画面适配已设为：${opt.label}`)"
-              class="glass-card rounded-xl px-4 py-2 text-xs font-medium transition-colors"
-              :class="
-                draft.ui.photo_fit === opt.value
-                  ? 'glass-card-strong border-[var(--accent)] text-[var(--accent)]'
-                  : 'text-[var(--text-secondary)]'
-              "
+              class="h-8 rounded-full px-3.5 text-xs font-medium transition-colors"
+              :class="draft.ui.photo_fit === opt.value ? 'segmented-pill-active font-semibold' : 'text-[var(--text-secondary)]'"
             >
               {{ opt.label }}
             </button>
           </div>
         </div>
-      </div>
 
-      <div class="flex flex-wrap gap-6 pt-1 text-sm">
-        <label class="flex cursor-pointer items-center gap-2.5">
-          <input
-            :checked="draft.ui.photo_show_clock"
-            type="checkbox"
-            class="h-4 w-4 accent-[var(--accent)]"
-            @change="toggleUiCheckbox('photo_show_clock', $event)"
+        <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
+          <span class="text-sm font-medium text-[var(--text-primary)]">左下角显示时间与日期</span>
+          <AppleSwitch
+            :model-value="draft.ui.photo_show_clock"
+            label="左下角显示时间与日期"
+            @change="toggleOverlaySwitch('photo_show_clock', $event)"
           />
-          <span>左下角显示时间与日期</span>
-        </label>
-        <label class="flex cursor-pointer items-center gap-2.5">
-          <input
-            :checked="draft.ui.photo_show_weather"
-            type="checkbox"
-            class="h-4 w-4 accent-[var(--accent)]"
-            @change="toggleUiCheckbox('photo_show_weather', $event)"
+        </div>
+
+        <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
+          <span class="text-sm font-medium text-[var(--text-primary)]">右上角显示实时天气</span>
+          <AppleSwitch
+            :model-value="draft.ui.photo_show_weather"
+            label="右上角显示实时天气"
+            @change="toggleOverlaySwitch('photo_show_weather', $event)"
           />
-          <span>右上角显示天气</span>
-        </label>
+        </div>
       </div>
-    </div>
+    </section>
 
     <!-- 3. Local Photo Album Manager -->
-    <div class="border-t border-[var(--border-subtle)] pt-5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
+    <section class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-1">
         <div>
-          <h3 class="text-sm font-semibold text-[var(--text-primary)]">
-            相册照片管理（{{ store.photoStats.count }} 张 · {{ photoSizeLabel }}）
+          <h3 class="text-xs font-semibold tracking-wide text-[var(--text-muted)]">
+            相册管理（{{ store.photoStats.count }} 张 · {{ photoSizeLabel }}）
           </h3>
-          <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            用手机浏览器打开 <span class="font-mono text-[var(--accent)]">{{ lanAddress }}</span> 可直接批量上传；系统自动纠偏压缩护盘。
+          <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
+            手机访问 <span class="font-mono text-[var(--accent-text)]">{{ lanAddress }}</span> 可直接批量传图
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -374,25 +344,25 @@ onUnmounted(clearTimerAndConfirm);
             type="button"
             :disabled="uploadingPhotos"
             @click="triggerPhotoPicker"
-            class="flex h-11 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
+            class="flex h-10 items-center gap-1.5 rounded-full bg-[var(--accent-fill)] px-4 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
           >
-            <Upload :size="16" />
+            <Upload :size="15" />
             <span>{{ uploadingPhotos ? "上传中…" : "上传照片" }}</span>
           </button>
           <button
             v-if="store.photos.length > 0"
             type="button"
             @click="clearAllPhotos"
-            class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs"
+            class="surface-group flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs"
             :class="confirmClear ? 'border-rose-500 text-rose-400' : 'text-[var(--text-secondary)]'"
           >
-            <Trash2 :size="15" />
+            <Trash2 :size="14" />
             <span>{{ confirmClear ? "再点确认清空" : "清空" }}</span>
           </button>
         </div>
       </div>
 
-      <div v-if="galleryVisible && store.photos.length > 0" class="mt-4 grid grid-cols-3 gap-2.5 sm:grid-cols-4">
+      <div v-if="galleryVisible && store.photos.length > 0" class="surface-group grid grid-cols-3 gap-2.5 rounded-[22px] p-3 sm:grid-cols-4">
         <div
           v-for="photo in store.photos"
           :key="photo.id"
@@ -409,6 +379,7 @@ onUnmounted(clearTimerAndConfirm);
           />
           <button
             type="button"
+            aria-label="删除照片"
             :disabled="deletingPhotoIds.has(photo.id)"
             @click.stop="removePhoto(photo.id)"
             title="删除照片"
@@ -418,9 +389,9 @@ onUnmounted(clearTimerAndConfirm);
           </button>
         </div>
       </div>
-      <p v-else-if="!store.photos.length" class="mt-4 text-xs text-[var(--text-muted)]">
-        暂无照片。点击「上传照片」或将图片放到设备 <span class="font-mono">backend/photos/</span> 目录即可自动识别。
-      </p>
-    </div>
+      <div v-else-if="!store.photos.length" class="surface-group rounded-[22px] px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+        暂无照片，点击右上角「上传照片」即可添加到电子相框。
+      </div>
+    </section>
   </div>
 </template>

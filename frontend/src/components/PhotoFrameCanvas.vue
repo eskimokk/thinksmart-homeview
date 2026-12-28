@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
-import { CloudSun, ImagePlus, Pause, Play, Clock } from "lucide-vue-next";
+import { Clock, CloudSun, Image, ImagePlus, LoaderCircle, Pause, Play, SkipBack, SkipForward } from "lucide-vue-next";
 import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
@@ -11,6 +11,8 @@ const layerUrls = ref<[string, string]>(["", ""]);
 let pendingLayer: 0 | 1 | null = null;
 const loadedUrls = ["", ""];
 let slideTimer: number | null = null;
+let consecutiveFailures = 0;
+
 const photoVisible = computed(() =>
   store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame" && store.screenOn,
 );
@@ -44,6 +46,12 @@ const fitClass = computed(() =>
   store.config.ui.photo_fit === "contain" ? "object-contain" : "object-cover",
 );
 
+const currentPhotoIndexLabel = computed(() => {
+  if (store.photos.length <= 1 || !store.currentPhoto) return "";
+  const idx = store.photos.findIndex((p) => p.id === store.currentPhoto?.id);
+  return idx >= 0 ? `${idx + 1} / ${store.photos.length}` : "";
+});
+
 function showPhotoUrl(url: string) {
   if (!url) {
     layerUrls.value = ["", ""];
@@ -65,8 +73,6 @@ function showPhotoUrl(url: string) {
   if (layerUrls.value[nextLayer] !== url) loadedUrls[nextLayer] = "";
   layerUrls.value[nextLayer] = url;
 }
-
-let consecutiveFailures = 0;
 
 function photoLoaded(layer: 0 | 1) {
   consecutiveFailures = 0;
@@ -117,6 +123,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 function handlePointerDown(event: PointerEvent) {
+  store.revealPhotoChrome();
   if (store.photos.length <= 1 || isInteractiveTarget(event.target)) {
     pointerStart = null;
     return;
@@ -175,6 +182,16 @@ async function toggleMusic(event: Event) {
   await store.togglePlayPause();
 }
 
+function stepPrev(event: Event) {
+  event.stopPropagation();
+  void store.prevTrack();
+}
+
+function stepNext(event: Event) {
+  event.stopPropagation();
+  void store.nextTrack();
+}
+
 function openPhotoSettings(event: Event) {
   event.stopPropagation();
   store.settingsSection = "standby";
@@ -201,6 +218,14 @@ watch(
 );
 
 watch(
+  photoVisible,
+  (visible) => {
+    if (visible) store.revealPhotoChrome();
+  },
+  { immediate: true },
+);
+
+watch(
   () => store.photoControlTick.seq,
   restartTimer,
 );
@@ -216,7 +241,10 @@ function deactivatePhotoFrame() {
   stopTimer();
 }
 
-onActivated(restartTimer);
+onActivated(() => {
+  restartTimer();
+  store.revealPhotoChrome();
+});
 onDeactivated(deactivatePhotoFrame);
 onUnmounted(deactivatePhotoFrame);
 </script>
@@ -229,7 +257,7 @@ onUnmounted(deactivatePhotoFrame);
     @pointercancel="handlePointerCancel"
     @click="handleFrameTap"
   >
-    <!-- Dual-layer opacity crossfade photo stage (Cairo/WebKitGTK friendly, zero heavy blur/zoom) -->
+    <!-- Full-bleed dual-layer crossfade photo stage (extends edge-to-edge under floating rail) -->
     <template v-if="store.photos.length > 0">
       <img
         v-if="layerUrls[0]"
@@ -238,7 +266,7 @@ onUnmounted(deactivatePhotoFrame);
         @error="photoFailed(0)"
         alt=""
         draggable="false"
-        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-250"
+        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300"
         :class="[fitClass, activeLayer === 0 ? 'opacity-100' : 'opacity-0']"
       />
       <img
@@ -248,35 +276,34 @@ onUnmounted(deactivatePhotoFrame);
         @error="photoFailed(1)"
         alt=""
         draggable="false"
-        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-250"
+        class="pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300"
         :class="[fitClass, activeLayer === 1 ? 'opacity-100' : 'opacity-0']"
       />
 
-      <!-- Subtle top-right & bottom-edge gradient scrims so overlays stay readable over bright photos -->
+      <!-- Top & bottom subtle gradient scrims so Clear Glass pills remain legible over bright photos -->
       <div
-        v-if="store.config.ui.photo_show_weather"
         class="pointer-events-none absolute inset-x-0 top-0 h-32 bg-gradient-to-b from-black/45 via-black/15 to-transparent"
       />
       <div
         v-if="store.config.ui.photo_show_clock || store.music.track"
-        class="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-black/65 via-black/25 to-transparent"
+        class="pointer-events-none absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-black/68 via-black/26 to-transparent"
       />
     </template>
 
     <!-- Empty gallery graceful guide -->
     <div
       v-else
-      class="flex h-full w-full flex-col items-center justify-center gap-5 px-8 text-center"
+      class="flex h-full w-full flex-col items-center justify-center gap-5 px-8 text-center md:pl-[112px]"
       @click.stop
     >
-      <div class="flex h-20 w-20 items-center justify-center rounded-3xl bg-white/10 text-[var(--accent)]">
+      <div class="flex h-20 w-20 items-center justify-center rounded-3xl bg-white/10 text-[var(--accent-text)]">
         <ImagePlus :size="38" />
       </div>
       <div class="space-y-2">
         <h2 class="text-2xl font-semibold text-white">还没有电子相框照片</h2>
-        <p class="max-w-xl text-sm text-white/70">
+        <p class="max-w-xl text-sm text-white/75">
           使用手机或电脑浏览器访问
-          <span class="font-mono text-[var(--accent)]">
+          <span class="font-mono text-[var(--accent-text)]">
             http://{{ store.systemInfo?.ip || "设备IP" }}:{{ store.systemInfo?.port || 8765 }}
           </span>
           ，进入「设置 → 待机与相框」即可批量上传相册照片。
@@ -286,7 +313,7 @@ onUnmounted(deactivatePhotoFrame);
         <button
           type="button"
           @click="openPhotoSettings"
-          class="flex h-12 items-center gap-2 rounded-2xl bg-[var(--accent)] px-6 text-sm font-semibold text-white active:scale-95"
+          class="flex h-12 items-center gap-2 rounded-2xl bg-[var(--accent-fill)] px-6 text-sm font-semibold text-white active:scale-95"
         >
           <ImagePlus :size="18" />
           <span>前往相册设置</span>
@@ -302,66 +329,125 @@ onUnmounted(deactivatePhotoFrame);
       </div>
     </div>
 
-    <!-- Plan B: Top-Right compact weather pill -->
+    <!-- Auto-fading Top-Center Mode Switcher & Photo Counter (appears on touch, fades out after 5s) -->
+    <div
+      data-no-swipe
+      class="pointer-events-none absolute inset-x-0 top-5 z-20 flex items-center justify-center gap-2.5 transition-opacity duration-300"
+      :class="store.photoChromeVisible || store.photos.length === 0 ? 'opacity-100' : 'opacity-0'"
+    >
+      <div
+        class="surface-clear-media pointer-events-auto inline-flex items-center rounded-full p-1 text-white"
+        role="tablist"
+        aria-label="待机模式切换"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="false"
+          @click="switchBackToClock"
+          class="flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-white/80 hover:text-white"
+        >
+          <Clock :size="14" />
+          <span>时钟</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="true"
+          class="flex h-8 items-center gap-1.5 rounded-full bg-white/22 px-3.5 text-xs font-semibold text-white"
+        >
+          <Image :size="14" />
+          <span>相框</span>
+        </button>
+      </div>
+
+      <span
+        v-if="currentPhotoIndexLabel"
+        class="surface-clear-media tabular-clock rounded-full px-3 py-1.5 text-xs font-medium text-white/90"
+      >
+        {{ currentPhotoIndexLabel }}
+      </span>
+    </div>
+
+    <!-- Top-Right Clear Glass Weather Pill (with 56% dark scrim for legibility over bright skies) -->
     <div
       v-if="store.config.ui.photo_show_weather"
-      class="pointer-events-none absolute top-6 right-7 z-10 flex items-center gap-2.5 rounded-2xl border border-white/15 bg-black/40 px-4 py-2 text-white shadow-lg"
+      class="surface-clear-media pointer-events-none absolute top-5 right-6 z-10 flex items-center gap-2.5 rounded-full px-4 py-2 text-white"
     >
-      <CloudSun :size="22" class="shrink-0 text-[var(--accent)]" />
+      <CloudSun :size="20" class="shrink-0 text-[var(--accent-text)]" />
       <span class="text-sm font-medium">{{ store.weather?.city || store.config.weather.city }}</span>
       <span class="tabular-clock text-base font-semibold">
         {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
       </span>
-      <span v-if="store.weather?.condition" class="text-xs text-white/80">
+      <span v-if="store.weather?.condition" class="text-xs text-white/85">
         {{ store.weather.condition }}
       </span>
       <span v-if="store.weather?.stale" class="text-xs text-white/70">缓存</span>
     </div>
 
-    <!-- Plan B: Bottom-Left compact clock & date + Bottom-Center mini music bar -->
+    <!-- Bottom-Left Clock & Date + Bottom-Right Balanced Clear Glass Music Pill -->
     <div class="pointer-events-none absolute inset-x-7 bottom-6 z-10 flex items-end justify-between gap-6">
       <div
         v-if="store.config.ui.photo_show_clock"
         class="shrink-0 text-white"
-        style="text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72)"
+        style="text-shadow: 0 2px 16px rgba(0, 0, 0, 0.78)"
       >
-        <div class="tabular-clock text-4xl font-light leading-none tracking-tight">{{ timeHHMM }}</div>
-        <p class="mt-1.5 text-xs font-medium text-white/85">{{ dateStr }}</p>
+        <div class="tabular-clock text-[46px] font-medium leading-none tracking-tight">{{ timeHHMM }}</div>
+        <p class="mt-1.5 text-xs font-medium text-white/90">{{ dateStr }}</p>
       </div>
       <div v-else />
 
-      <!-- Bottom-Center / Right-aligned compact now-playing bar when music is active -->
       <div
         v-if="store.music.track"
         role="button"
         tabindex="0"
         data-no-swipe
         @click.stop="store.vinylPlayerOpen = true"
-        class="pointer-events-auto flex max-w-lg flex-1 cursor-pointer items-center gap-3.5 rounded-3xl border border-white/15 bg-black/55 px-4 py-2.5 text-white shadow-xl transition-transform active:scale-[0.99]"
+        class="surface-clear-media pointer-events-auto flex w-full max-w-[440px] cursor-pointer items-center gap-3 rounded-[26px] px-3.5 py-2.5 text-white transition-transform active:scale-[0.99]"
       >
         <VinylDisc
           :cover="store.music.track.cover"
           :gradient="store.currentTrackCoverGradient"
-          :playing="store.music.is_playing"
+          :playing="store.displayPlaying"
         />
         <div class="min-w-0 flex-1">
           <p class="truncate text-sm font-semibold text-white">{{ store.music.track.name }}</p>
-          <p class="truncate text-xs text-white/75">
-            {{ store.music.track.artists }} · 点击展开歌词
+          <p class="truncate text-xs text-white/80">
+            {{ store.music.track.artists }}
           </p>
         </div>
-        <button
-          type="button"
-          @click="toggleMusic"
-          class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-sm"
-        >
-          <Pause v-if="store.displayPlaying" :size="18" />
-          <Play v-else :size="18" class="translate-x-0.5 fill-current" />
-        </button>
+        <div class="flex shrink-0 items-center gap-1" @click.stop>
+          <button
+            type="button"
+            aria-label="上一首"
+            :disabled="store.playbackPending"
+            @click="stepPrev"
+            class="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50"
+          >
+            <LoaderCircle v-if="store.steppingDirection === 'prev'" :size="16" class="animate-spin" />
+            <SkipBack v-else :size="18" class="fill-current" />
+          </button>
+          <button
+            type="button"
+            :aria-label="store.displayPlaying ? '暂停' : '播放'"
+            @click="toggleMusic"
+            class="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-sm active:scale-95"
+          >
+            <Pause v-if="store.displayPlaying" :size="18" />
+            <Play v-else :size="18" class="translate-x-0.5 fill-current" />
+          </button>
+          <button
+            type="button"
+            aria-label="下一首"
+            :disabled="store.playbackPending"
+            @click="stepNext"
+            class="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50"
+          >
+            <LoaderCircle v-if="store.steppingDirection === 'next'" :size="16" class="animate-spin" />
+            <SkipForward v-else :size="18" class="fill-current" />
+          </button>
+        </div>
       </div>
-
-      <!-- Spacer to balance centered music bar when clock is visible and music is playing -->
-      <div v-if="store.music.track && store.config.ui.photo_show_clock" class="hidden w-24 shrink-0 xl:block" />
     </div>
   </section>
 </template>

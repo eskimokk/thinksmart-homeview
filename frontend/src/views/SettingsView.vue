@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, ref, watch } from "vue";
-import { CloudSun, Cpu, Disc3, Home, Image, Mic, Palette, Save, Volume2, Wifi } from "lucide-vue-next";
+import { CloudSun, Cpu, Disc3, Home, Image, Mic, Palette, RotateCcw, Save, Volume2, Wifi } from "lucide-vue-next";
 import { clonePlain, getLanPin, setLanPin, type AppConfig, type DeepPartial } from "../api/client";
 import SettingsAppearanceSection from "../components/settings/SettingsAppearanceSection.vue";
 import SettingsAudioSection from "../components/settings/SettingsAudioSection.vue";
@@ -18,12 +18,12 @@ const store = useAppStore();
 const menuItems: Array<{ key: SettingsSectionKey; label: string; icon: typeof Palette }> = [
   { key: "appearance", label: "外观与显示", icon: Palette },
   { key: "standby", label: "待机与相框", icon: Image },
-  { key: "network", label: "网络", icon: Wifi },
+  { key: "network", label: "网络与访问", icon: Wifi },
   { key: "audio", label: "声音与蓝牙", icon: Volume2 },
   { key: "netease", label: "网易云音乐", icon: Disc3 },
   { key: "weather", label: "天气", icon: CloudSun },
-  { key: "home_assistant", label: "Home Assistant", icon: Home },
-  { key: "voice", label: "语音与大模型", icon: Mic },
+  { key: "home_assistant", label: "智能家居", icon: Home },
+  { key: "voice", label: "语音助手", icon: Mic },
   { key: "system", label: "系统与电源", icon: Cpu },
 ];
 
@@ -41,11 +41,24 @@ const draft = ref<AppConfig>(clonePlain(store.config));
 const baseline = ref<AppConfig>(clonePlain(store.config));
 const haEntitiesText = ref(store.config.home_assistant.entities.join(", "));
 const clientPin = ref(getLanPin());
+const savedClientPin = ref(getLanPin());
 const saving = ref(false);
 const notice = ref("");
+let noticeTimer: number | null = null;
 const panelScroll = ref<HTMLElement | null>(null);
 const sectionScroll = new Map<SettingsSectionKey, number>();
 let restoringScroll = false;
+
+function showNotice(msg: string) {
+  notice.value = msg;
+  if (noticeTimer !== null) window.clearTimeout(noticeTimer);
+  if (msg) {
+    noticeTimer = window.setTimeout(() => {
+      notice.value = "";
+      noticeTimer = null;
+    }, 4500);
+  }
+}
 
 function rememberScroll() {
   if (!restoringScroll && store.activeTab === "settings" && panelScroll.value) {
@@ -99,16 +112,27 @@ const lanUrl = computed(() => {
   return `http://${ip}:${port}`;
 });
 
+function parseHaEntities(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function buildFieldLevelDiff(): { diff: DeepPartial<AppConfig>; hasChanges: boolean } {
   const diff: Record<string, Record<string, unknown>> = {};
   let hasChanges = false;
+  const parsedEntities = parseHaEntities(haEntitiesText.value);
+
   for (const secKey of CONFIG_KEYS) {
     const draftSec = draft.value[secKey] as unknown as Record<string, unknown>;
     const baseSec = baseline.value[secKey] as unknown as Record<string, unknown>;
     for (const field of Object.keys(draftSec)) {
-      if (JSON.stringify(draftSec[field]) !== JSON.stringify(baseSec[field])) {
+      const nextVal =
+        secKey === "home_assistant" && field === "entities" ? parsedEntities : draftSec[field];
+      if (JSON.stringify(nextVal) !== JSON.stringify(baseSec[field])) {
         if (!diff[secKey]) diff[secKey] = {};
-        diff[secKey][field] = clonePlain(draftSec[field]);
+        diff[secKey][field] = clonePlain(nextVal);
         hasChanges = true;
       }
     }
@@ -116,24 +140,26 @@ function buildFieldLevelDiff(): { diff: DeepPartial<AppConfig>; hasChanges: bool
   return { diff: diff as DeepPartial<AppConfig>, hasChanges };
 }
 
+const hasDirtyChanges = computed(() => {
+  if (clientPin.value.trim() !== savedClientPin.value) return true;
+  return buildFieldLevelDiff().hasChanges;
+});
+
+function discardChanges() {
+  draft.value = clonePlain(baseline.value);
+  haEntitiesText.value = baseline.value.home_assistant.entities.join(", ");
+  clientPin.value = savedClientPin.value;
+  showNotice("已恢复为上次保存的配置");
+}
+
 async function saveDirtySections() {
   saving.value = true;
-  notice.value = "";
   try {
-    const prevPin = getLanPin();
     const nextPin = clientPin.value.trim();
-    const pinChanged = nextPin !== prevPin;
+    const pinChanged = nextPin !== savedClientPin.value;
     setLanPin(nextPin);
+    savedClientPin.value = nextPin;
 
-    const parsedEntities = haEntitiesText.value
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (JSON.stringify(parsedEntities) !== JSON.stringify(baseline.value.home_assistant.entities)) {
-      draft.value.home_assistant.entities = parsedEntities;
-    }
-
-    // Compute field-level diff against baseline BEFORE refreshing so untouched masked "" secrets are never patched
     const { diff, hasChanges } = buildFieldLevelDiff();
 
     if (pinChanged) {
@@ -143,13 +169,14 @@ async function saveDirtySections() {
     if (hasChanges) {
       await store.patchConfig(diff);
       baseline.value = clonePlain(store.config);
+      draft.value = clonePlain(store.config);
+      haEntitiesText.value = store.config.home_assistant.entities.join(", ");
     } else if (pinChanged) {
-      // Hydrate unmasked server secrets immediately after unlocking LAN PIN
       await store.refreshConfig();
     }
-    notice.value = "配置已保存并实时同步";
+    showNotice("配置已保存并实时同步");
   } catch (err) {
-    notice.value = err instanceof Error ? `保存失败：${err.message}` : "保存失败";
+    showNotice(err instanceof Error ? `保存失败：${err.message}` : "保存失败");
   } finally {
     saving.value = false;
   }
@@ -162,80 +189,103 @@ onActivated(() => {
 </script>
 
 <template>
-  <section class="flex h-full w-full flex-col overflow-hidden p-6 md:p-8">
-    <header class="mb-5 flex flex-wrap items-center justify-between gap-3">
+  <section class="flex h-full w-full flex-col overflow-hidden px-6 py-5 md:px-8 md:py-6">
+    <header class="mb-5 flex min-h-[52px] flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-2xl font-semibold text-[var(--text-primary)]">系统设置</h2>
+        <h2 class="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">系统设置</h2>
         <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
-          手机局域网配置地址：<span class="font-mono text-[var(--accent)]">{{ lanUrl }}</span>
+          手机局域网配置：<span class="font-mono text-[var(--accent-text)]">{{ lanUrl }}</span>
         </p>
       </div>
 
-      <div class="flex items-center gap-3">
-        <span v-if="notice" class="text-xs text-[var(--accent)]">{{ notice }}</span>
-        <button
-          type="button"
-          :disabled="saving"
-          @click="saveDirtySections"
-          class="flex h-12 items-center gap-2 rounded-2xl bg-[var(--accent)] px-6 text-sm font-semibold text-white active:scale-95 disabled:opacity-60"
+      <div class="flex items-center gap-2.5">
+        <span
+          v-if="notice"
+          class="surface-group max-w-[360px] truncate rounded-full px-3.5 py-1.5 text-xs font-medium text-[var(--accent-text)]"
         >
-          <Save :size="18" />
-          <span>{{ saving ? "保存中…" : "保存配置" }}</span>
-        </button>
+          {{ notice }}
+        </span>
+
+        <!-- Only surface Discard / Save buttons when manual-commit edits are actually pending -->
+        <template v-if="hasDirtyChanges">
+          <button
+            type="button"
+            :disabled="saving"
+            @click="discardChanges"
+            class="surface-group flex h-11 items-center gap-1.5 rounded-full px-4 text-xs font-medium text-[var(--text-secondary)] active:scale-95 disabled:opacity-50"
+          >
+            <RotateCcw :size="15" />
+            <span>放弃</span>
+          </button>
+          <button
+            type="button"
+            :disabled="saving"
+            @click="saveDirtySections"
+            class="flex h-11 items-center gap-2 rounded-full bg-[var(--accent-fill)] px-5 text-sm font-semibold text-white shadow-md active:scale-95 disabled:opacity-60"
+          >
+            <Save :size="16" />
+            <span>{{ saving ? "保存中…" : "保存更改" }}</span>
+          </button>
+        </template>
       </div>
     </header>
 
-    <div class="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-[260px_1fr]">
-      <nav class="flex gap-2.5 overflow-x-auto md:flex-col md:overflow-y-auto md:pr-1">
+    <div class="grid min-h-0 flex-1 grid-cols-1 gap-5 md:grid-cols-[232px_1fr]">
+      <!-- Clean Grouped Settings Sidebar (single container, no glass-on-glass borders) -->
+      <nav
+        aria-label="设置分类"
+        class="surface-group flex gap-1.5 overflow-x-auto rounded-[24px] p-2 md:h-fit md:max-h-full md:flex-col md:overflow-y-auto"
+      >
         <button
           v-for="item in menuItems"
           :key="item.key"
           type="button"
           @click="store.settingsSection = item.key"
-          class="flex h-[60px] shrink-0 items-center gap-3.5 rounded-2xl px-4 text-sm font-medium transition-colors"
+          class="flex h-[48px] shrink-0 items-center gap-3 rounded-[16px] px-3.5 text-sm font-medium transition-colors"
           :class="
             store.settingsSection === item.key
-              ? 'glass-card-strong text-[var(--accent)]'
-              : 'glass-card text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+              : 'text-[var(--text-secondary)] hover:bg-white/5 hover:text-[var(--text-primary)]'
           "
         >
-          <component :is="item.icon" :size="20" />
+          <component :is="item.icon" :size="19" />
           <span class="truncate">{{ item.label }}</span>
         </button>
       </nav>
 
-      <div ref="panelScroll" class="glass-card min-h-0 overflow-y-auto rounded-3xl p-6" @scroll.passive="rememberScroll">
+      <!-- Detail Pane: Clean Scrollable Canvas Hosting Grouped Inset Lists -->
+      <div ref="panelScroll" class="min-h-0 overflow-y-auto pr-1 pb-6" @scroll.passive="rememberScroll">
         <KeepAlive :max="9">
           <SettingsAppearanceSection
             v-if="store.settingsSection === 'appearance'"
             :draft="draft"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsStandbySection
             v-else-if="store.settingsSection === 'standby'"
             :draft="draft"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsNetworkSection
             v-else-if="store.settingsSection === 'network'"
             v-model:client-pin="clientPin"
             :draft="draft"
             :lan-url="lanUrl"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsAudioSection
             v-else-if="store.settingsSection === 'audio'"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsNeteaseSection
             v-else-if="store.settingsSection === 'netease'"
             :draft="draft"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsWeatherSection
             v-else-if="store.settingsSection === 'weather'"
             :draft="draft"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsHaSection
             v-else-if="store.settingsSection === 'home_assistant'"
@@ -245,12 +295,12 @@ onActivated(() => {
           <SettingsVoiceSection
             v-else-if="store.settingsSection === 'voice'"
             :draft="draft"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
           <SettingsSystemSection
             v-else
             :lan-url="lanUrl"
-            @notify="notice = $event"
+            @notify="showNotice"
           />
         </KeepAlive>
       </div>

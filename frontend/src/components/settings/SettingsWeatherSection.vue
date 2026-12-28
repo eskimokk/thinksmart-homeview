@@ -46,69 +46,83 @@ async function handleRefreshWeather() {
 
 <template>
   <div class="space-y-6 text-sm">
-    <div>
-      <h3 class="font-semibold text-[var(--text-primary)]">Open-Meteo 实时天气（免 API Key）</h3>
-      <p class="mt-1 text-xs text-[var(--text-muted)]">选择常用城市快捷填充，或手动填写任意经纬度后保存。</p>
-      <div class="mt-3 flex flex-wrap gap-2">
+    <section class="space-y-2.5">
+      <div class="px-1">
+        <h3 class="text-xs font-semibold tracking-wide text-[var(--text-muted)]">常用城市（点击即刻切换）</h3>
+      </div>
+      <div class="surface-group flex flex-wrap gap-2 rounded-[22px] p-4">
         <button
           v-for="p in cityPresets"
           :key="p.city"
           type="button"
           @click="applyCityPreset(p)"
-          class="glass-card rounded-xl px-4 py-2.5 text-xs font-medium transition-colors"
-          :class="draft.weather.city === p.city ? 'border-[var(--accent)] text-[var(--accent)]' : 'text-[var(--text-secondary)]'"
+          class="h-10 rounded-full px-4 text-xs font-medium transition-colors active:scale-95"
+          :class="
+            draft.weather.city === p.city
+              ? 'bg-[var(--accent-fill)] font-semibold text-white'
+              : 'surface-field text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          "
         >
           {{ p.city }}
         </button>
       </div>
-    </div>
+    </section>
 
-    <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-      <label class="space-y-1">
-        <span class="text-xs text-[var(--text-secondary)]">城市显示名</span>
-        <input v-model="draft.weather.city" class="glass-card h-12 w-full rounded-xl px-3.5 outline-none" />
-      </label>
-      <label class="space-y-1">
-        <span class="text-xs text-[var(--text-secondary)]">纬度 (Latitude)</span>
-        <input
-          v-model.number="draft.weather.latitude"
-          type="number"
-          step="0.0001"
-          class="glass-card h-12 w-full rounded-xl px-3.5 outline-none"
-        />
-      </label>
-      <label class="space-y-1">
-        <span class="text-xs text-[var(--text-secondary)]">经度 (Longitude)</span>
-        <input
-          v-model.number="draft.weather.longitude"
-          type="number"
-          step="0.0001"
-          class="glass-card h-12 w-full rounded-xl px-3.5 outline-none"
-        />
-      </label>
-    </div>
-
-    <div class="glass-card flex items-center justify-between rounded-2xl px-4 py-3.5">
-      <div>
-        <p class="text-xs text-[var(--text-muted)]">当前天气实况预览</p>
-        <p class="mt-0.5 text-sm font-medium text-[var(--text-primary)]">
-          {{ store.weather?.city || draft.weather.city }} ·
-          {{ store.weather?.condition || "暂未获取" }} ·
-          {{ store.weather?.temp != null ? `${store.weather.temp}°C` : "--" }}
-          <span v-if="store.weather?.humidity != null" class="text-xs text-[var(--text-secondary)]">
-            （湿度 {{ store.weather.humidity }}%）
-          </span>
-        </p>
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">自定义城市与坐标</h3>
+      <div class="surface-group grid grid-cols-1 gap-3 rounded-[22px] p-4 sm:grid-cols-3">
+        <label class="space-y-1">
+          <span class="text-xs text-[var(--text-secondary)]">城市显示名</span>
+          <input v-model="draft.weather.city" class="surface-field h-11 w-full rounded-xl px-3.5 text-sm text-[var(--text-primary)] outline-none" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-xs text-[var(--text-secondary)]">纬度</span>
+          <input
+            v-model.number="draft.weather.latitude"
+            type="number"
+            step="0.0001"
+            class="surface-field h-11 w-full rounded-xl px-3.5 font-mono text-sm text-[var(--text-primary)] outline-none"
+          />
+        </label>
+        <label class="space-y-1">
+          <span class="text-xs text-[var(--text-secondary)]">经度</span>
+          <input
+            v-model.number="draft.weather.longitude"
+            type="number"
+            step="0.0001"
+            class="surface-field h-11 w-full rounded-xl px-3.5 font-mono text-sm text-[var(--text-primary)] outline-none"
+          />
+        </label>
       </div>
-      <button
-        type="button"
-        :disabled="refreshing"
-        @click="handleRefreshWeather"
-        class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs text-[var(--text-secondary)] active:scale-95 disabled:opacity-60"
-      >
-        <RefreshCw :size="16" :class="refreshing ? 'animate-spin' : ''" />
-        <span>{{ refreshing ? "刷新中…" : "立即刷新" }}</span>
-      </button>
-    </div>
+    </section>
+
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">当前实况</h3>
+      <div class="surface-group flex items-center justify-between gap-3 rounded-[22px] px-4 py-3.5">
+        <div>
+          <p class="text-sm font-medium text-[var(--text-primary)]">
+            {{ store.weather?.city || draft.weather.city }} ·
+            {{ store.weather?.condition || "暂未获取" }} ·
+            {{ store.weather?.temp != null ? `${store.weather.temp}°C` : "--" }}
+            <span v-if="store.weather?.humidity != null" class="text-xs font-normal text-[var(--text-secondary)]">
+              （湿度 {{ store.weather.humidity }}%）
+            </span>
+          </p>
+          <p v-if="store.weather?.tomorrow" class="mt-0.5 text-xs text-[var(--text-muted)]">
+            明日：{{ store.weather.tomorrow.condition }}
+            {{ store.weather.tomorrow.temp_min }}° / {{ store.weather.tomorrow.temp_max }}°
+          </p>
+        </div>
+        <button
+          type="button"
+          :disabled="refreshing"
+          @click="handleRefreshWeather"
+          class="surface-field flex h-10 shrink-0 items-center gap-1.5 rounded-full px-4 text-xs text-[var(--text-secondary)] active:scale-95 disabled:opacity-60"
+        >
+          <RefreshCw :size="15" :class="refreshing ? 'animate-spin' : ''" />
+          <span>{{ refreshing ? "刷新中…" : "立即刷新" }}</span>
+        </button>
+      </div>
+    </section>
   </div>
 </template>

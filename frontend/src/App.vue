@@ -25,6 +25,11 @@ const activeView = computed(() => {
   return StandbyView;
 });
 
+// In Photo Frame mode, extend rich photography full-bleed beneath the floating left pill rail
+const isFullBleedPhoto = computed(
+  () => store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame",
+);
+
 onMounted(() => {
   store.startLifecycle();
 });
@@ -36,18 +41,23 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="relative flex h-full w-full flex-col-reverse overflow-hidden md:flex-row"
+    class="relative flex h-full w-full flex-col-reverse overflow-hidden md:block"
     :class="themeBgClass"
+    @pointerdown.passive="isFullBleedPhoto && store.revealPhotoChrome()"
   >
     <AmbientCoverBackdrop
-      v-if="store.resolvedTheme === 'ambient' && store.music.track?.cover"
+      v-if="store.resolvedTheme === 'ambient' && store.music.track?.cover && !isFullBleedPhoto"
       v-show="store.screenOn"
       :cover="store.music.track.cover"
     />
 
-    <NavRail v-show="store.screenOn" />
+    <NavRail v-show="store.screenOn" :floating-over-media="isFullBleedPhoto" />
 
-    <main v-show="store.screenOn" class="relative z-10 min-h-0 min-w-0 flex-1 overflow-hidden">
+    <main
+      v-show="store.screenOn"
+      class="relative z-10 min-h-0 min-w-0 flex-1 overflow-hidden md:h-full md:w-full"
+      :class="isFullBleedPhoto ? 'md:pl-0' : 'md:pl-[104px]'"
+    >
       <KeepAlive :max="3">
         <component :is="activeView" />
       </KeepAlive>

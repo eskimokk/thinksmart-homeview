@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Keyboard, Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
+import { CloudSun, Disc3, Keyboard, Mic, Pin, Radio, Send, Sparkles, Square, Sun, Volume2, X } from "lucide-vue-next";
 import { apiPost, apiUpload } from "../api/client";
 import { useAppStore } from "../stores/app";
 
@@ -14,7 +14,9 @@ let sessionGen = 0;
 
 async function syncStageInsets() {
   await nextTick();
-  if (store.vinylPlayerOpen) {
+  const isFullBleedPhoto =
+    store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame";
+  if (store.vinylPlayerOpen || isFullBleedPhoto) {
     stageInsets.value = { left: 0, right: 0 };
     return;
   }
@@ -25,9 +27,12 @@ async function syncStageInsets() {
   }
   const rect = mainEl.getBoundingClientRect();
   if (rect.width <= 0) return;
+  const styles = window.getComputedStyle(mainEl);
+  const padL = parseFloat(styles.paddingLeft) || 0;
+  const padR = parseFloat(styles.paddingRight) || 0;
   stageInsets.value = {
-    left: Math.max(0, Math.round(rect.left)),
-    right: Math.max(0, Math.round(window.innerWidth - rect.right)),
+    left: Math.max(0, Math.round(rect.left + padL)),
+    right: Math.max(0, Math.round(window.innerWidth - rect.right + padR)),
   };
 }
 
@@ -76,6 +81,33 @@ const primaryText = computed(() => {
 const isGenericListening = computed(
   () => isActiveListening.value && GENERIC_LISTEN_TEXTS.has(store.voice.text.trim()),
 );
+
+// Compact inline result snippet (Apple Intelligence Snippets style) for key tools
+const resultSnippet = computed<{ kind: "weather" | "music" | "volume" | "brightness"; label: string } | null>(() => {
+  if (!isDone.value || !store.voice.actions?.length) return null;
+  for (let i = store.voice.actions.length - 1; i >= 0; i -= 1) {
+    const act = store.voice.actions[i];
+    const res = act.result || {};
+    if (act.tool === "weather_get" && res.temp != null) {
+      const city = String(res.city || "");
+      const cond = String(res.condition || "");
+      return { kind: "weather", label: `${city} · ${Math.round(Number(res.temp))}° ${cond}`.trim() };
+    }
+    if (["music_play", "music_next", "music_prev"].includes(act.tool)) {
+      const track = res.track as { name?: string; artists?: string } | undefined;
+      if (track?.name) {
+        return { kind: "music", label: track.artists ? `${track.name} · ${track.artists}` : track.name };
+      }
+    }
+    if (act.tool === "audio_set_volume" && typeof res.volume === "number") {
+      return { kind: "volume", label: `音量 ${res.volume}%` };
+    }
+    if (act.tool === "display_set_brightness" && typeof res.brightness === "number") {
+      return { kind: "brightness", label: `亮度 ${res.brightness}%` };
+    }
+  }
+  return null;
+});
 
 // Dynamic orb scale driven by live browser mic level when available.
 const orbScaleStyle = computed(() => {
@@ -230,7 +262,7 @@ async function finishBrowserRecording(sendAudio: boolean) {
       text?: string;
       reply?: string;
       actions?: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
-    }>("/api/voice/audio", form);
+    }>("/api/voice/audio", form, 140000);
     if (gen !== sessionGen) return;
     if (data.silent_dismiss) {
       store.closeVoiceOverlay();
@@ -258,34 +290,34 @@ async function toggleBrowserMic() {
     await finishBrowserRecording(true);
     return;
   }
+  const gen = ++sessionGen;
   if (recordingMode.value === "device") {
     await apiPost("/api/voice/listen/stop").catch(() => {});
+    if (gen !== sessionGen) return;
     recordingMode.value = "none";
   }
 
-  const gen = ++sessionGen;
+  let stream: MediaStream | null = null;
+  let context: AudioContext | null = null;
+  let installed = false;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (gen !== sessionGen) {
-      stream.getTracks().forEach((t) => t.stop());
-      return;
-    }
-    mediaStream = stream;
-    audioCtx = new AudioContext();
-    if (!audioCtx.audioWorklet) {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (gen !== sessionGen) return;
+    context = new AudioContext();
+    if (!context.audioWorklet) {
       throw new Error("当前浏览器不支持 AudioWorklet 录音");
     }
     const workletUrl = URL.createObjectURL(new Blob([PCM_WORKLET_SOURCE], { type: "application/javascript" }));
     try {
-      await audioCtx.audioWorklet.addModule(workletUrl);
+      await context.audioWorklet.addModule(workletUrl);
     } finally {
       URL.revokeObjectURL(workletUrl);
     }
-    if (gen !== sessionGen) {
-      cleanupBrowserMic();
-      return;
-    }
+    if (gen !== sessionGen) return;
 
+    mediaStream = stream;
+    audioCtx = context;
+    installed = true;
     const source = audioCtx.createMediaStreamSource(mediaStream);
     workletNode = new AudioWorkletNode(audioCtx, "thinksmart-pcm-capture");
     silentGain = audioCtx.createGain();
@@ -330,13 +362,18 @@ async function toggleBrowserMic() {
     workletNode.connect(silentGain);
     silentGain.connect(audioCtx.destination);
   } catch (err) {
-    cleanupBrowserMic();
-    recordingMode.value = "none";
     if (gen !== sessionGen) return;
+    if (installed) cleanupBrowserMic();
+    recordingMode.value = "none";
     store.setVoiceState({
       state: "done",
       reply: `无法打开浏览器麦克风：${err instanceof Error ? err.message : "请检查权限或使用本机直录"}`,
     });
+  } finally {
+    if (!installed) {
+      stream?.getTracks().forEach((track) => track.stop());
+      void context?.close().catch(() => {});
+    }
   }
 }
 
@@ -407,6 +444,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  sessionGen += 1;
   window.removeEventListener("resize", syncStageInsets);
   cleanupBrowserMic();
 });
@@ -465,8 +503,8 @@ onUnmounted(() => {
               />
             </button>
 
-            <!-- Single Clean Text Line -->
-            <div class="min-w-0 flex-1">
+            <!-- Single Clean Text Line + Optional Compact Snippet Chip (tap in done state to pin) -->
+            <div class="min-w-0 flex-1" @click="isDone && store.pauseVoiceAutoHide()">
               <p
                 class="leading-snug font-medium tracking-tight"
                 :class="[
@@ -476,6 +514,25 @@ onUnmounted(() => {
               >
                 {{ primaryText }}
               </p>
+              <div v-if="resultSnippet || store.voicePinned" class="mt-1.5 flex flex-wrap items-center gap-2">
+                <span
+                  v-if="resultSnippet"
+                  class="inline-flex items-center gap-1.5 rounded-full bg-white/12 px-2.5 py-0.5 text-xs font-medium text-white/90"
+                >
+                  <CloudSun v-if="resultSnippet.kind === 'weather'" :size="13" class="text-sky-300" />
+                  <Disc3 v-else-if="resultSnippet.kind === 'music'" :size="13" class="text-rose-300" />
+                  <Volume2 v-else-if="resultSnippet.kind === 'volume'" :size="13" class="text-emerald-300" />
+                  <Sun v-else :size="13" class="text-amber-300" />
+                  <span class="truncate max-w-[260px]">{{ resultSnippet.label }}</span>
+                </span>
+                <span
+                  v-if="store.voicePinned"
+                  class="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[12px] text-white/70"
+                >
+                  <Pin :size="11" />
+                  <span>已固定</span>
+                </span>
+              </div>
             </div>
 
             <!-- Live Listening Waveform or Thinking Shimmer Dots -->

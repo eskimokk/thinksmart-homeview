@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onUnmounted } from "vue";
-import { Check, Sparkles, SunMoon } from "lucide-vue-next";
+import { Check, ChevronRight, Sparkles, SunMoon } from "lucide-vue-next";
 import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
+import AppleSwitch from "../AppleSwitch.vue";
 import { useAppStore } from "../../stores/app";
 
 const props = defineProps<{ draft: AppConfig }>();
@@ -52,26 +53,27 @@ onUnmounted(() => {
 
 <template>
   <div class="space-y-6">
-    <div>
-      <h3 class="text-sm font-semibold text-[var(--text-primary)]">视觉风格（横屏 1280×800，点击即刻生效）</h3>
-      <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+    <!-- Section 1: Theme Style -->
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">视觉风格（点击即刻生效）</h3>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <button
           type="button"
           @click="selectThemeMode('ambient')"
-          class="glass-card relative flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all active:scale-[0.99]"
+          class="surface-group relative flex cursor-pointer items-start gap-3.5 rounded-[22px] p-4 text-left transition-colors active:scale-[0.99]"
           :class="
             draft.ui.theme_mode === 'ambient'
-              ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-              : 'hover:border-white/25'
+              ? 'border-[var(--accent-text)] bg-[var(--accent-soft)]'
+              : ''
           "
         >
-          <Sparkles :size="22" class="mt-0.5 shrink-0 text-[var(--accent)]" />
+          <Sparkles :size="22" class="mt-0.5 shrink-0 text-[var(--accent-text)]" />
           <div class="min-w-0 flex-1 pr-6">
             <p class="text-sm font-semibold text-[var(--text-primary)]">专辑封面氛围光</p>
             <p class="mt-1 text-xs text-[var(--text-secondary)]">
-              自动提取当前播放歌曲的专辑封面主色调，渲染成整屏柔和渐变氛围光（切歌时会跟着换色）。
+              提取当前播放歌曲封面主色调，呈现整屏柔和渐变光晕。
             </p>
-            <div class="mt-2.5 flex items-center gap-2 text-[16px] text-[var(--text-muted)]">
+            <div class="mt-2.5 flex items-center gap-2 text-xs text-[var(--text-muted)]">
               <span
                 class="h-3.5 w-10 rounded-full border border-white/20"
                 style="
@@ -82,12 +84,12 @@ onUnmounted(() => {
                   );
                 "
               />
-              <span>当前取色：{{ store.music.track?.name || "默认星夜" }}</span>
+              <span class="truncate">{{ store.music.track?.name || "默认星夜" }}</span>
             </div>
           </div>
           <span
             v-if="draft.ui.theme_mode === 'ambient'"
-            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent)] text-white"
+            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white"
           >
             <Check :size="14" />
           </span>
@@ -96,109 +98,129 @@ onUnmounted(() => {
         <button
           type="button"
           @click="selectThemeMode('auto_day_night')"
-          class="glass-card relative flex cursor-pointer items-start gap-3 rounded-2xl p-4 text-left transition-all active:scale-[0.99]"
+          class="surface-group relative flex cursor-pointer items-start gap-3.5 rounded-[22px] p-4 text-left transition-colors active:scale-[0.99]"
           :class="
             draft.ui.theme_mode === 'auto_day_night'
-              ? 'glass-card-strong border-[var(--accent)] ring-2 ring-[var(--accent)]/60'
-              : 'hover:border-white/25'
+              ? 'border-[var(--accent-text)] bg-[var(--accent-soft)]'
+              : ''
           "
         >
-          <SunMoon :size="22" class="mt-0.5 shrink-0 text-[var(--accent)]" />
+          <SunMoon :size="22" class="mt-0.5 shrink-0 text-[var(--accent-text)]" />
           <div class="min-w-0 flex-1 pr-6">
             <p class="text-sm font-semibold text-[var(--text-primary)]">日夜自动切换</p>
             <p class="mt-1 text-xs text-[var(--text-secondary)]">
-              白天高对比暖白护眼，夜间自动切入低眩光暗夜主题。
+              白天暖白护眼，夜间自动切入低眩光暗夜主题。
             </p>
           </div>
           <span
             v-if="draft.ui.theme_mode === 'auto_day_night'"
-            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent)] text-white"
+            class="absolute top-3.5 right-3.5 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white"
           >
             <Check :size="14" />
           </span>
         </button>
       </div>
 
-      <div v-if="draft.ui.theme_mode === 'auto_day_night'" class="mt-3 grid grid-cols-2 gap-3">
-        <label class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-sm">
-          <span class="text-[var(--text-secondary)]">日间开始（点）</span>
+      <div v-if="draft.ui.theme_mode === 'auto_day_night'" class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
+        <div class="flex min-h-[56px] items-center justify-between px-4 py-3 text-sm">
+          <span class="text-[var(--text-primary)]">日间开始时间（小时）</span>
           <input
             v-model.number="draft.ui.day_start_hour"
             type="number"
             min="0"
             max="23"
-            class="w-16 rounded-lg bg-black/20 px-2 py-1 text-right text-[var(--text-primary)] outline-none"
+            class="surface-field w-20 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none"
           />
-        </label>
-        <label class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-sm">
-          <span class="text-[var(--text-secondary)]">夜间开始（点）</span>
+        </div>
+        <div class="flex min-h-[56px] items-center justify-between px-4 py-3 text-sm">
+          <span class="text-[var(--text-primary)]">夜间开始时间（小时）</span>
           <input
             v-model.number="draft.ui.night_start_hour"
             type="number"
             min="0"
             max="23"
-            class="w-16 rounded-lg bg-black/20 px-2 py-1 text-right text-[var(--text-primary)] outline-none"
+            class="surface-field w-20 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none"
           />
-        </label>
-      </div>
-    </div>
-
-    <div class="space-y-4 border-t border-[var(--border-subtle)] pt-5">
-      <div>
-        <div class="flex justify-between text-sm">
-          <span class="text-[var(--text-secondary)]">屏幕亮度</span>
-          <span class="tabular-clock font-medium text-[var(--text-primary)]">{{ draft.screen.brightness }}%</span>
         </div>
-        <input
-          v-model.number="draft.screen.brightness"
-          type="range"
-          min="5"
-          max="100"
-          @input="previewBrightness"
-          @change="applyBrightness()"
-          class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent)]"
-        />
       </div>
+    </section>
 
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-sm">
-          <span class="text-[var(--text-secondary)]">自动息屏（秒，0 为常亮）</span>
+    <!-- Section 2: Brightness & Auto-Sleep Grouped List -->
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">显示与亮屏</h3>
+      <div class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
+        <div class="px-4 py-3.5">
+          <div class="flex justify-between text-sm">
+            <span class="font-medium text-[var(--text-primary)]">屏幕亮度</span>
+            <span class="tabular-clock font-semibold text-[var(--text-primary)]">{{ draft.screen.brightness }}%</span>
+          </div>
+          <input
+            v-model.number="draft.screen.brightness"
+            type="range"
+            min="5"
+            max="100"
+            @input="previewBrightness"
+            @change="applyBrightness()"
+            class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent-fill)]"
+          />
+        </div>
+
+        <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
+          <div>
+            <p class="text-sm font-medium text-[var(--text-primary)]">走近桌面自动亮屏</p>
+            <p class="text-xs text-[var(--text-muted)]">息屏时红外传感器检测到靠近自动点亮</p>
+          </div>
+          <AppleSwitch v-model="draft.screen.proximity_wake" label="走近桌面自动亮屏" />
+        </div>
+
+        <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
+          <div>
+            <p class="text-sm font-medium text-[var(--text-primary)]">环境光自动调光</p>
+            <p class="text-xs text-[var(--text-muted)]">
+              根据室内光线平滑调整亮度
+              <span v-if="store.systemInfo?.illuminance_raw != null" class="font-mono">
+                · 当前 {{ store.systemInfo.illuminance_raw }} lx
+              </span>
+            </p>
+          </div>
+          <AppleSwitch v-model="draft.screen.auto_brightness" label="环境光自动调光" />
+        </div>
+
+        <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
+          <div>
+            <p class="text-sm font-medium text-[var(--text-primary)]">无操作自动息屏（秒）</p>
+            <p class="text-xs text-[var(--text-muted)]">设为 0 表示常亮不息屏</p>
+          </div>
           <input
             v-model.number="draft.screen.auto_sleep_seconds"
             type="number"
             min="0"
             step="30"
-            class="w-20 rounded-lg bg-black/20 px-2 py-1 text-right text-[var(--text-primary)] outline-none"
+            class="surface-field w-24 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none"
           />
-        </label>
-
-        <label class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-sm">
-          <span class="text-[var(--text-secondary)]">VCNL4200 接近阈值</span>
-          <input
-            v-model.number="draft.screen.proximity_threshold"
-            type="number"
-            min="5"
-            max="5000"
-            class="w-20 rounded-lg bg-black/20 px-2 py-1 text-right text-[var(--text-primary)] outline-none"
-          />
-        </label>
+        </div>
       </div>
+    </section>
 
-      <div class="flex flex-wrap gap-6 pt-1 text-sm">
-        <label class="flex cursor-pointer items-center gap-2.5">
-          <input v-model="draft.screen.proximity_wake" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
-          <span>走近桌面自动亮屏</span>
-        </label>
-        <label class="flex cursor-pointer items-center gap-2.5">
-          <input v-model="draft.screen.auto_brightness" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
-          <span>
-            环境光自动亮度（VCNL4200
-            <span v-if="store.systemInfo?.illuminance_raw != null" class="font-mono text-xs text-[var(--text-muted)]">
-              · 当前照度 {{ store.systemInfo.illuminance_raw }}
-            </span>）
-          </span>
-        </label>
+    <!-- Progressive Disclosure: Hardware Sensor Calibration -->
+    <details class="surface-group group rounded-[22px] px-4 py-3 text-sm">
+      <summary class="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+        <span>高级传感器参数</span>
+        <ChevronRight :size="16" class="transition-transform group-open:rotate-90" />
+      </summary>
+      <div class="mt-3 flex items-center justify-between border-t border-[var(--separator)] pt-3">
+        <div>
+          <p class="text-sm text-[var(--text-primary)]">VCNL4200 接近触发阈值</p>
+          <p class="text-xs text-[var(--text-muted)]">数值越小越灵敏，默认 35</p>
+        </div>
+        <input
+          v-model.number="draft.screen.proximity_threshold"
+          type="number"
+          min="5"
+          max="5000"
+          class="surface-field w-24 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none"
+        />
       </div>
-    </div>
+    </details>
   </div>
 </template>

@@ -172,7 +172,7 @@ onUnmounted(deactivatePanel);
           type="button"
           :disabled="syncing"
           @click="syncAndReturn"
-          class="h-10 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white disabled:opacity-60"
+          class="h-10 rounded-full bg-[var(--accent-fill)] px-5 text-xs font-semibold text-white disabled:opacity-60"
         >
           {{ syncing ? "同步中…" : returnLabel }}
         </button>
@@ -209,7 +209,7 @@ onUnmounted(deactivatePanel);
         <button
           type="button"
           @click="fetchQrCode"
-          class="h-11 rounded-full bg-[#fc3d49] px-6 text-sm font-semibold text-white active:scale-95"
+          class="h-11 rounded-full bg-[var(--accent-fill)] px-6 text-sm font-semibold text-white active:scale-95"
         >
           {{ qrImage ? "刷新二维码" : "获取二维码" }}
         </button>

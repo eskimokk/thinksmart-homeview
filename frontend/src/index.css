@@ -34,35 +34,62 @@
   color-scheme: dark;
   /* Apple macOS / Apple Music Neutral Graphite Dark Base (zero cold blue cast) */
   --bg-base: #111113;
-  --surface: rgba(32, 32, 36, 0.54);
+  --surface: rgba(28, 28, 32, 0.72);
   --surface-strong: rgba(255, 255, 255, 0.13);
-  --border-subtle: rgba(255, 255, 255, 0.12);
+  --surface-group: rgba(28, 28, 32, 0.76);
+  --surface-group-hover: rgba(44, 44, 50, 0.82);
+  --surface-field: rgba(14, 14, 17, 0.56);
+  --surface-chrome: rgba(22, 22, 27, 0.82);
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --border-chrome: rgba(255, 255, 255, 0.18);
+  --separator: rgba(255, 255, 255, 0.09);
   --text-primary: #f5f5f7;
-  --text-secondary: rgba(245, 245, 247, 0.68);
-  --text-muted: rgba(245, 245, 247, 0.44);
-  --accent: #fa2d48;
-  --netease-red: #fa2d48;
-  --netease-red-soft: rgba(250, 45, 72, 0.16);
-  --music-sidebar: rgba(24, 24, 27, 0.66);
-  --music-canvas: rgba(18, 18, 20, 0.48);
-  --music-dock: rgba(22, 22, 25, 0.86);
+  --text-secondary: rgba(245, 245, 247, 0.74);
+  --text-muted: rgba(245, 245, 247, 0.58);
+  /* WCAG AA compliant accent tokens: #d9263e fill (4.89:1 w/ white), #ff4f66 text (5.31:1 on #1c1c1f) */
+  --accent: #ff4f66;
+  --accent-fill: #d9263e;
+  --accent-text: #ff4f66;
+  --accent-soft: rgba(217, 38, 62, 0.18);
+  --netease-red: #d9263e;
+  --netease-red-soft: rgba(217, 38, 62, 0.18);
+  --signal-positive: #30d158;
+  --switch-off: rgba(120, 120, 128, 0.36);
+  --segment-track: rgba(255, 255, 255, 0.09);
+  --segment-active: rgba(255, 255, 255, 0.18);
+  --music-canvas: rgba(18, 18, 20, 0.42);
+  --music-dock: rgba(20, 20, 24, 0.88);
   --ambient-primary: 224, 114, 96;
   --ambient-secondary: 164, 94, 132;
 }
 
 [data-theme="day"] {
   color-scheme: light;
-  /* Apple signature warm alabaster light mode (#f5f5f7) */
-  --bg-base: #f5f5f7;
-  --surface: rgba(255, 255, 255, 0.84);
+  /* Apple signature warm alabaster light mode (#f2f2f7 grouped backdrop + #ffffff cards) */
+  --bg-base: #f2f2f7;
+  --surface: rgba(255, 255, 255, 0.86);
   --surface-strong: #ffffff;
+  --surface-group: #ffffff;
+  --surface-group-hover: #f7f7fa;
+  --surface-field: rgba(118, 118, 128, 0.1);
+  --surface-chrome: rgba(255, 255, 255, 0.9);
   --border-subtle: rgba(0, 0, 0, 0.075);
+  --border-chrome: rgba(0, 0, 0, 0.09);
+  --separator: rgba(60, 60, 67, 0.14);
   --text-primary: #1d1d1f;
-  --text-secondary: rgba(29, 29, 31, 0.64);
-  --text-muted: rgba(29, 29, 31, 0.42);
-  --accent: #fa2d48;
-  --music-sidebar: rgba(242, 242, 246, 0.92);
-  --music-canvas: rgba(255, 255, 255, 0.78);
+  --text-secondary: rgba(29, 29, 31, 0.72);
+  --text-muted: rgba(29, 29, 31, 0.62);
+  --accent: #c91f37;
+  --accent-fill: #d9263e;
+  --accent-text: #c91f37;
+  --accent-soft: rgba(201, 31, 55, 0.12);
+  --netease-red: #d9263e;
+  --netease-red-soft: rgba(201, 31, 55, 0.12);
+  --signal-positive: #34c759;
+  --switch-off: rgba(120, 120, 128, 0.24);
+  --segment-track: rgba(118, 118, 128, 0.12);
+  --segment-active: #ffffff;
+  --music-canvas: rgba(242, 242, 247, 0.72);
   --music-dock: rgba(255, 255, 255, 0.94);
 }
 
@@ -70,14 +97,28 @@
   color-scheme: dark;
   /* Pure neutral low-glare dark mode (zero blue tint, bed-side friendly) */
   --bg-base: #0b0b0d;
-  --surface: rgba(28, 28, 30, 0.78);
-  --surface-strong: rgba(44, 44, 46, 0.92);
+  --surface: rgba(24, 24, 27, 0.84);
+  --surface-strong: rgba(44, 44, 48, 0.92);
+  --surface-group: #161619;
+  --surface-group-hover: #202024;
+  --surface-field: #0f0f12;
+  --surface-chrome: rgba(22, 22, 25, 0.92);
   --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-chrome: rgba(255, 255, 255, 0.14);
+  --separator: rgba(255, 255, 255, 0.08);
   --text-primary: #e5e5ea;
-  --text-secondary: rgba(229, 229, 234, 0.62);
-  --text-muted: rgba(229, 229, 234, 0.4);
-  --accent: #ff453a;
-  --music-sidebar: rgba(18, 18, 20, 0.94);
+  --text-secondary: rgba(229, 229, 234, 0.72);
+  --text-muted: rgba(229, 229, 234, 0.56);
+  --accent: #ff5a52;
+  --accent-fill: #d9263e;
+  --accent-text: #ff5a52;
+  --accent-soft: rgba(255, 90, 82, 0.16);
+  --netease-red: #d9263e;
+  --netease-red-soft: rgba(255, 90, 82, 0.16);
+  --signal-positive: #30d158;
+  --switch-off: rgba(120, 120, 128, 0.34);
+  --segment-track: rgba(255, 255, 255, 0.08);
+  --segment-active: rgba(255, 255, 255, 0.16);
   --music-canvas: rgba(12, 12, 14, 0.92);
   --music-dock: rgba(18, 18, 20, 0.96);
 }
@@ -228,35 +269,172 @@ button, [role="button"] {
   mask-image: linear-gradient(180deg, transparent 0%, #000 16%, #000 84%, transparent 100%);
 }
 
-/* Apple-style translucent glass cards with crisp hairline top highlight */
-.glass-card {
+/* ============================================================================
+   Two-Layer Material System (Apple HIG Materials — zero CSS filter:blur())
+   1. Functional Chrome Layer (.surface-chrome): floating rail, now-playing pill,
+      HUD, keyboard, popovers — crisp specular highlight + elevated shadow.
+   2. Content Layer (.surface-group, .surface-field): clean grouped containers
+      with subtle hairlines, eliminating glass-on-glass clutter.
+   ============================================================================ */
+
+.surface-chrome {
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 45%),
-    var(--surface);
-  border: 1px solid var(--border-subtle);
+    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 42%),
+    var(--surface-chrome);
+  border: 1px solid var(--border-chrome);
   box-shadow:
-    0 6px 20px rgba(0, 0, 0, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    0 14px 36px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+[data-theme="day"] .surface-chrome {
+  background: var(--surface-chrome);
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+/* Clear glass variant over visually rich photo frame media (35%+ dark scrim for legibility) */
+.surface-clear-media {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0) 45%),
+    rgba(12, 12, 16, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+/* Grouped content surfaces (iOS/iPadOS Settings & Lists) */
+.surface-group {
+  background: var(--surface-group);
+  border: 1px solid var(--border-subtle);
+}
+
+[data-theme="day"] .surface-group {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+}
+
+.surface-field {
+  background: var(--surface-field);
+  border: 1px solid var(--border-subtle);
+}
+
+.surface-field:focus-within,
+input.surface-field:focus,
+textarea.surface-field:focus {
+  border-color: var(--accent-text);
+}
+
+.segmented-track {
+  background: var(--segment-track);
+  border: 1px solid var(--border-subtle);
+}
+
+.segmented-pill-active {
+  background: var(--segment-active);
+  color: var(--text-primary);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme="day"] .segmented-pill-active {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+.kb-key {
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.kb-key-alt {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+[data-theme="day"] .kb-key {
+  background: #ffffff;
+  border-color: rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+[data-theme="day"] .kb-key-alt {
+  background: rgba(118, 118, 128, 0.14);
+  border-color: rgba(0, 0, 0, 0.06);
+}
+
+/* Miniature Siri Liquid Glass Orb on Floating NavRail */
+.nav-siri-orb {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  border-radius: 9999px;
+  overflow: hidden;
+  clip-path: circle(50% at 50% 50%);
+  background:
+    radial-gradient(circle at 30% 30%, rgba(56, 232, 255, 0.92) 0%, rgba(56, 232, 255, 0) 54%),
+    radial-gradient(circle at 74% 44%, rgba(255, 64, 142, 0.94) 0%, rgba(255, 64, 142, 0) 56%),
+    radial-gradient(circle at 46% 78%, rgba(168, 85, 247, 0.92) 0%, rgba(168, 85, 247, 0) 58%),
+    radial-gradient(circle at 45% 45%, #2a2154 0%, #12102a 100%);
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  box-shadow:
+    0 6px 18px rgba(168, 85, 247, 0.34),
+    inset 0 2px 4px rgba(255, 255, 255, 0.55),
+    inset 0 -3px 6px rgba(56, 232, 255, 0.32);
+}
+
+.nav-siri-orb::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 7px;
+  width: 22px;
+  height: 10px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0) 100%);
+  transform: rotate(-18deg);
+  pointer-events: none;
+}
+
+/* Legacy glass aliases kept refined for secondary overlays */
+.glass-card {
+  background: var(--surface-group);
+  border: 1px solid var(--border-subtle);
 }
 
 .glass-card-strong {
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 50%),
     var(--surface-strong);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-chrome);
   box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.18),
+    0 8px 24px rgba(0, 0, 0, 0.18),
     inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 [data-theme="day"] .glass-card {
-  background: var(--surface);
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.035);
+  background: var(--surface-group);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
 }
 
 [data-theme="day"] .glass-card-strong {
   background: var(--surface-strong);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.065);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.07);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vinyl-spinning,
+  .siri-capsule-halo,
+  .siri-orb-aura,
+  .siri-orb-ring,
+  .siri-orb-ribbon,
+  .siri-orb-heart,
+  .siri-wave-bar,
+  .siri-think-dot {
+    animation: none !important;
+  }
 }
 
 .tabular-clock {

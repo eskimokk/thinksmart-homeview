@@ -140,96 +140,98 @@ onActivated(() => {
 
 <template>
   <div class="space-y-6 text-sm">
-    <div>
-      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-1">
         <div>
-          <h3 class="font-semibold text-[var(--text-primary)]">Wi-Fi 网络（支持 5 GHz / 屏幕软键盘离线配网）</h3>
-          <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            若使用蓝牙音箱，推荐优先连接 5 GHz Wi-Fi 避免 2.4 GHz 射频共存干扰。
+          <h3 class="text-xs font-semibold tracking-wide text-[var(--text-muted)]">Wi-Fi 网络（推荐 5 GHz）</h3>
+          <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
+            连接蓝牙音箱时优先选用 5 GHz Wi-Fi，可减少 2.4 GHz 干扰。
           </p>
         </div>
         <div class="flex items-center gap-2">
           <button
             type="button"
             @click="enterHiddenMode"
-            class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs text-[var(--text-secondary)]"
+            class="surface-group flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs text-[var(--text-secondary)]"
           >
-            <Plus :size="16" />
+            <Plus :size="15" />
             <span>隐藏网络</span>
           </button>
           <button
             type="button"
             :disabled="wifiLoading || wifiConnecting"
             @click="scanWifi(true)"
-            class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs text-[var(--text-secondary)] disabled:opacity-60"
+            class="surface-group flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs text-[var(--text-secondary)] disabled:opacity-60"
           >
-            <RefreshCw :size="16" :class="wifiLoading ? 'animate-spin' : ''" />
+            <RefreshCw :size="15" :class="wifiLoading ? 'animate-spin' : ''" />
             <span>{{ wifiLoading ? "扫描中…" : "刷新" }}</span>
           </button>
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <div class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
         <button
           v-for="net in wifiList"
           :key="net.ssid"
           type="button"
           @click="selectNetwork(net)"
-          class="glass-card flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-left text-sm"
-          :class="!isHiddenMode && selectedSsid === net.ssid ? 'border-[var(--accent)] glass-card-strong' : ''"
+          class="flex min-h-[54px] w-full items-center justify-between gap-2 px-4 py-3 text-left text-sm transition-colors hover:bg-white/5"
+          :class="!isHiddenMode && selectedSsid === net.ssid ? 'bg-[var(--accent-soft)]' : ''"
         >
-          <div class="flex min-w-0 items-center gap-2">
-            <Unlock v-if="net.open" :size="14" class="shrink-0 text-[var(--text-muted)]" />
-            <Lock v-else :size="14" class="shrink-0 text-[var(--text-muted)]" />
-            <span class="truncate font-medium">{{ net.ssid }}</span>
+          <div class="flex min-w-0 items-center gap-2.5">
+            <Unlock v-if="net.open" :size="15" class="shrink-0 text-[var(--text-muted)]" />
+            <Lock v-else :size="15" class="shrink-0 text-[var(--text-muted)]" />
+            <span class="truncate font-medium text-[var(--text-primary)]">{{ net.ssid }}</span>
             <span
               v-if="net.band"
-              class="shrink-0 rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[14px] text-[var(--text-secondary)]"
+              class="shrink-0 rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[12px] text-[var(--text-secondary)]"
             >
               {{ net.band }}
             </span>
           </div>
-          <span class="shrink-0 text-xs text-[var(--text-muted)]">
+          <span class="shrink-0 text-xs" :class="net.in_use ? 'font-semibold text-[var(--signal-positive)]' : 'text-[var(--text-muted)]'">
             {{ net.in_use ? "已连接 · " : "" }}{{ net.signal }}%
           </span>
         </button>
+
+        <div v-if="wifiScanFailed" class="px-4 py-4 text-xs text-amber-400">
+          扫描失败，请点击右上角刷新重试或手动输入隐藏网络。
+        </div>
+        <div v-else-if="!wifiLoading && wifiList.length === 0" class="px-4 py-5 text-xs text-[var(--text-muted)]">
+          未扫描到附近 Wi-Fi，可点击「刷新」重试或使用「隐藏网络」。
+        </div>
       </div>
 
-      <p v-if="wifiScanFailed" class="mt-3 text-xs text-amber-500">扫描失败，请重试或手动输入隐藏网络。</p>
-      <p v-else-if="!wifiLoading && wifiList.length === 0" class="mt-3 text-xs text-[var(--text-muted)]">
-        未扫描到附近 Wi-Fi，可点击右上角「刷新」重新扫描或使用「隐藏网络」手动输入。
-      </p>
-
-      <div v-if="isHiddenMode" class="mt-4 flex flex-wrap items-center gap-2">
+      <div v-if="isHiddenMode" class="flex flex-wrap items-center gap-2">
         <input
           v-model="selectedSsid"
           type="text"
-          placeholder="点击输入隐藏 Wi-Fi 名称 (SSID)"
+          placeholder="输入隐藏 Wi-Fi 名称 (SSID)"
           @click="maybeOpenKioskKeyboard('ssid')"
-          class="glass-card h-12 flex-1 rounded-xl px-4 text-sm outline-none"
+          class="surface-field h-12 flex-1 rounded-2xl px-4 text-sm text-[var(--text-primary)] outline-none"
         />
         <button
           type="button"
           @click="openKeyboard('ssid')"
-          class="glass-card flex h-12 items-center gap-1.5 rounded-xl px-4 text-xs"
+          class="surface-group flex h-12 items-center gap-1.5 rounded-2xl px-4 text-xs text-[var(--text-secondary)]"
         >
-          <Keyboard :size="18" />
-          <span>输入名称</span>
+          <Keyboard :size="17" />
+          <span>触控键盘</span>
         </button>
       </div>
 
-      <div v-if="selectedSsid || isHiddenMode" class="mt-3 flex flex-wrap items-center gap-2">
+      <div v-if="selectedSsid || isHiddenMode" class="flex flex-wrap items-center gap-2">
         <input
           v-if="!selectedNet?.open"
           v-model="wifiPassword"
           type="password"
-          :placeholder="selectedSsid ? `点击输入 ${selectedSsid} 的密码（已保存可留空）` : '点击输入密码（开放网络可留空）'"
+          :placeholder="selectedSsid ? `输入 ${selectedSsid} 的密码（已保存可留空）` : '输入密码（开放网络可留空）'"
           @click="maybeOpenKioskKeyboard('password')"
-          class="glass-card h-12 flex-1 rounded-xl px-4 text-sm outline-none"
+          class="surface-field h-12 flex-1 rounded-2xl px-4 text-sm text-[var(--text-primary)] outline-none"
         />
         <div
           v-else
-          class="glass-card flex h-12 flex-1 items-center rounded-xl px-4 text-xs text-[var(--text-secondary)]"
+          class="surface-group flex h-12 flex-1 items-center rounded-2xl px-4 text-xs text-[var(--text-secondary)]"
         >
           {{ selectedSsid }} 为开放网络，无需密码可直接连接
         </div>
@@ -237,44 +239,44 @@ onActivated(() => {
           v-if="!selectedNet?.open"
           type="button"
           @click="openKeyboard('password')"
-          class="glass-card flex h-12 items-center gap-1.5 rounded-xl px-4 text-xs"
+          class="surface-group flex h-12 items-center gap-1.5 rounded-2xl px-4 text-xs text-[var(--text-secondary)]"
         >
-          <Keyboard :size="18" />
+          <Keyboard :size="17" />
           <span>触控键盘</span>
         </button>
         <button
           type="button"
           :disabled="!selectedSsid || wifiConnecting"
           @click="connectWifi()"
-          class="h-12 rounded-xl bg-[var(--accent)] px-6 text-sm font-semibold text-white disabled:opacity-50"
+          class="h-12 rounded-2xl bg-[var(--accent-fill)] px-6 text-sm font-semibold text-white active:scale-95 disabled:opacity-50"
         >
           {{ wifiConnecting ? "连接中…" : "连接" }}
         </button>
       </div>
-    </div>
+    </section>
 
-    <div class="space-y-3 border-t border-[var(--border-subtle)] pt-5">
-      <div>
-        <h3 class="font-semibold text-[var(--text-primary)]">局域网远程访问保护（可选）</h3>
-        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          手机浏览器访问 <span class="font-mono text-[var(--accent)]">{{ lanUrl }}</span> 修改配置或关机时的简单 PIN 校验，留空表示不校验。
+    <section class="space-y-2.5">
+      <div class="px-1">
+        <h3 class="text-xs font-semibold tracking-wide text-[var(--text-muted)]">局域网访问保护（可选）</h3>
+        <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
+          手机访问 <span class="font-mono text-[var(--accent-text)]">{{ lanUrl }}</span> 更改设置时的 PIN 校验，留空不校验。
         </p>
       </div>
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div class="surface-group grid grid-cols-1 gap-3 rounded-[22px] p-4 sm:grid-cols-2">
         <input
           v-model="draft.server.lan_pin"
           type="password"
-          placeholder="服务端局域网写保护 PIN"
-          class="glass-card h-11 rounded-xl px-3 outline-none"
+          placeholder="服务端保护 PIN"
+          class="surface-field h-11 rounded-xl px-3.5 text-sm text-[var(--text-primary)] outline-none"
         />
         <input
           v-model="clientPin"
           type="password"
           placeholder="当前浏览器携带的 PIN"
-          class="glass-card h-11 rounded-xl px-3 outline-none"
+          class="surface-field h-11 rounded-xl px-3.5 text-sm text-[var(--text-primary)] outline-none"
         />
       </div>
-    </div>
+    </section>
 
     <TouchKeyboard
       v-model="keyboardValue"

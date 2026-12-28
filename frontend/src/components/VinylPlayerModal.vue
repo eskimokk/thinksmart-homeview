@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import {
+  Bluetooth,
+  Check,
   ChevronDown,
   Heart,
   ListMusic,
@@ -12,10 +14,11 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
-  Sparkles,
+  Speaker,
   Volume2,
   X,
 } from "lucide-vue-next";
+import { apiGet, apiPost, requireOperationSuccess, type AudioSink, type OperationResult } from "../api/client";
 import { usePlayerControls } from "../composables/usePlayerControls";
 import { findDemoTrack } from "../data/musicPreview";
 import VinylDisc from "./VinylDisc.vue";
@@ -29,8 +32,72 @@ const rightPanel = ref<"lyrics" | "queue" | "similar">("lyrics");
 const lyricContainer = ref<HTMLElement | null>(null);
 const visited = ref(store.vinylPlayerOpen);
 const playerVisible = computed(() => store.vinylPlayerOpen && store.screenOn);
+
+// 1-tap Audio Output Switcher (Task-specific option right in the player header)
+const showOutputPopover = ref(false);
+const audioSinks = ref<AudioSink[]>([]);
+const switchingSinkId = ref("");
+
+const activeSinkLabel = computed(() => {
+  const def = audioSinks.value.find((s) => s.is_default);
+  if (def) return def.is_bluetooth ? def.description : "本机扬声器";
+  return store.config.music.audio_device.includes("bluez_output") ? "蓝牙音箱" : "本机扬声器";
+});
+
+const isBluetoothOutput = computed(() => {
+  const def = audioSinks.value.find((s) => s.is_default);
+  return def ? def.is_bluetooth : store.config.music.audio_device.includes("bluez_output");
+});
+
+const queuePositionLabel = computed(() => {
+  const total = store.music.queue.length;
+  if (!total) return "";
+  const idx = store.music.queue_index >= 0 ? store.music.queue_index + 1 : 1;
+  return `第 ${idx} / ${total} 首`;
+});
+
+async function refreshAudioSinks() {
+  try {
+    const res = await apiGet<{ sinks: AudioSink[] }>("/api/system/audio/sinks");
+    audioSinks.value = res.sinks || [];
+  } catch {
+    // keep previous list
+  }
+}
+
+async function toggleOutputPopover() {
+  showOutputPopover.value = !showOutputPopover.value;
+  if (showOutputPopover.value) {
+    await refreshAudioSinks();
+  }
+}
+
+async function pickSink(sink: AudioSink) {
+  if (switchingSinkId.value) return;
+  switchingSinkId.value = sink.id;
+  try {
+    const res = await apiPost<OperationResult>("/api/system/audio/output", {
+      sink_id: sink.id,
+      sink_name: sink.name,
+      mpv_device: sink.mpv_device,
+    });
+    requireOperationSuccess(res, "音频输出切换失败");
+    await refreshAudioSinks();
+    showOutputPopover.value = false;
+  } catch {
+    // ignore transient error; user can retry or open full audio settings
+  } finally {
+    switchingSinkId.value = "";
+  }
+}
+
 watch(() => store.vinylPlayerOpen, (open) => {
-  if (open) visited.value = true;
+  if (open) {
+    visited.value = true;
+    void refreshAudioSinks();
+  } else {
+    showOutputPopover.value = false;
+  }
 });
 
 const activeLyricIndex = computed(() => {
@@ -88,26 +155,76 @@ const currentTags = computed(() => {
       v-show="playerVisible"
       class="vinyl-ambient-backdrop fixed inset-0 z-30 flex flex-col justify-between px-8 py-6 text-white"
     >
-      <!-- Top Header -->
-      <header class="flex items-center justify-between">
+      <!-- Top Header: Dismiss + Queue Context + 1-Tap Audio Output Switcher -->
+      <header class="relative z-30 flex items-center justify-between gap-3">
         <button
           type="button"
+          aria-label="收起播放页"
           @click="store.vinylPlayerOpen = false"
-          class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/10 text-white/80 transition-colors hover:bg-white/20 active:scale-95"
+          class="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/10 text-white/85 transition-colors hover:bg-white/20 active:scale-95"
           title="收起播放页"
         >
           <ChevronDown :size="24" />
         </button>
 
-        <div class="flex items-center gap-2 text-xs text-white/60">
-          <Sparkles :size="14" class="text-white/70" />
-          <span>沉浸黑胶 · 封面氛围光</span>
-          <span v-if="store.isDemoMusic" class="rounded-full bg-white/10 px-2.5 py-0.5 text-[16px] text-white/75">
+        <div class="flex items-center gap-2.5 text-xs text-white/75">
+          <span v-if="queuePositionLabel" class="tabular-clock font-medium">{{ queuePositionLabel }}</span>
+          <span v-if="store.isDemoMusic" class="rounded-full bg-white/12 px-2.5 py-0.5 text-xs text-white/85">
             预览演示
           </span>
         </div>
 
-        <div class="w-11" />
+        <div class="relative">
+          <button
+            type="button"
+            @click="toggleOutputPopover"
+            class="flex h-10 items-center gap-2 rounded-full bg-white/12 px-3.5 text-xs font-medium text-white/90 transition-colors hover:bg-white/20 active:scale-95"
+            title="切换音频输出设备"
+          >
+            <Bluetooth v-if="isBluetoothOutput" :size="15" class="text-sky-300" />
+            <Speaker v-else :size="15" class="text-white/80" />
+            <span class="max-w-[140px] truncate">{{ activeSinkLabel }}</span>
+          </button>
+
+          <div
+            v-if="showOutputPopover"
+            class="fixed inset-0 z-30"
+            @click="showOutputPopover = false"
+          />
+          <div
+            v-if="showOutputPopover"
+            class="surface-chrome absolute top-12 right-0 z-40 w-64 rounded-2xl p-2 text-left text-white"
+            @click.stop
+          >
+            <p class="px-2.5 py-1.5 text-[12px] font-medium text-white/60">切换音频输出</p>
+            <div class="space-y-1">
+              <button
+                v-for="sink in audioSinks"
+                :key="sink.id"
+                type="button"
+                :disabled="Boolean(switchingSinkId)"
+                @click="pickSink(sink)"
+                class="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2.5 text-xs transition-colors hover:bg-white/10"
+                :class="sink.is_default ? 'bg-white/14 font-semibold text-white' : 'text-white/80'"
+              >
+                <span class="flex min-w-0 items-center gap-2">
+                  <Bluetooth v-if="sink.is_bluetooth" :size="14" class="shrink-0 text-sky-300" />
+                  <Speaker v-else :size="14" class="shrink-0 text-white/75" />
+                  <span class="truncate">{{ sink.description }}</span>
+                </span>
+                <LoaderCircle v-if="switchingSinkId === sink.id" :size="14" class="shrink-0 animate-spin" />
+                <Check v-else-if="sink.is_default" :size="14" class="shrink-0 text-[var(--accent-text)]" />
+              </button>
+              <button
+                type="button"
+                @click="showOutputPopover = false; store.settingsSection = 'audio'; store.activeTab = 'settings'; store.vinylPlayerOpen = false"
+                class="mt-1 flex w-full items-center justify-center rounded-xl border-t border-white/10 pt-2 pb-1 text-xs text-white/70 hover:text-white"
+              >
+                更多声音与蓝牙设置…
+              </button>
+            </div>
+          </div>
+        </div>
       </header>
 
       <!-- Main 2-Column Content (Matches NetEase macOS Fullscreen Vinyl + Lyrics Layout) -->
@@ -275,7 +392,7 @@ const currentTags = computed(() => {
               <div class="flex min-w-0 items-center gap-3">
                 <div
                   class="h-10 w-10 shrink-0 overflow-hidden rounded-xl"
-                  :style="song.cover ? {} : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#fc3d49,#fb923c)' }"
+                  :style="song.cover ? {} : { background: findDemoTrack(song.id)?.coverGradient || 'linear-gradient(135deg,#d9263e,#fb923c)' }"
                 >
                   <img v-if="song.cover" :src="coverThumbnail(song.cover, 96)" alt="" loading="lazy" decoding="async" class="h-full w-full object-cover" />
                 </div>
@@ -311,9 +428,9 @@ const currentTags = computed(() => {
           <div
             class="group relative flex h-4 flex-1 cursor-pointer items-center"
           >
-            <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
+              <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
               <div
-                class="h-full rounded-full bg-[#fc3d49]"
+                class="h-full rounded-full bg-[var(--accent-fill)]"
                 :style="{ width: `${progressPct}%` }"
               />
             </div>
@@ -344,14 +461,14 @@ const currentTags = computed(() => {
             >
               <Heart
                 :size="20"
-                :class="store.isLiked(store.music.track?.id) ? 'fill-[#fc3d49] text-[#fc3d49]' : ''"
+                :class="store.isLiked(store.music.track?.id) ? 'fill-[var(--accent-text)] text-[var(--accent-text)]' : ''"
               />
             </button>
             <button
               type="button"
               @click="store.cyclePlayMode()"
               class="flex h-11 w-11 items-center justify-center rounded-full hover:bg-white/10 active:scale-95"
-              :class="store.playMode === 'list' ? 'text-white/60' : 'text-[#ff6b76]'"
+              :class="store.playMode === 'list' ? 'text-white/60' : 'text-[var(--accent-text)]'"
               :title="`播放模式：${playModeLabel}（点击切换）`"
             >
               <Repeat1 v-if="store.playMode === 'single'" :size="18" />
@@ -374,7 +491,7 @@ const currentTags = computed(() => {
             <button
               type="button"
               @click="store.togglePlayPause()"
-              class="flex h-14 w-14 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-lg shadow-[#fc3d49]/30 transition-transform active:scale-95"
+              class="flex h-14 w-14 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-lg transition-transform active:scale-95"
             >
               <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="22" class="animate-spin" />
               <Pause v-else-if="store.displayPlaying" :size="24" />

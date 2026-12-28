@@ -141,89 +141,92 @@ watch(() => store.systemInfo?.volume, (value) => {
 
 <template>
   <div class="space-y-6">
-    <div>
-      <div class="flex items-center justify-between text-sm">
-        <span class="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-          <Volume2 :size="16" class="text-[var(--accent)]" /> 扬声器主音量（wpctl）
-        </span>
-        <span class="tabular-clock font-medium">{{ volume }}%</span>
+    <section class="space-y-2.5">
+      <h3 class="px-1 text-xs font-semibold tracking-wide text-[var(--text-muted)]">主音量</h3>
+      <div class="surface-group rounded-[22px] px-4 py-3.5">
+        <div class="flex items-center justify-between text-sm">
+          <span class="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+            <Volume2 :size="17" class="text-[var(--accent-text)]" /> 扬声器音量
+          </span>
+          <span class="tabular-clock font-semibold text-[var(--text-primary)]">{{ volume }}%</span>
+        </div>
+        <input
+          v-model.number="volume"
+          type="range"
+          min="0"
+          max="100"
+          @pointerdown="draggingVolume = true"
+          @input="previewVolume"
+          @change="commitVolume"
+          @pointercancel="draggingVolume = false"
+          class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent-fill)]"
+        />
       </div>
-      <input
-        v-model.number="volume"
-        type="range"
-        min="0"
-        max="100"
-        @pointerdown="draggingVolume = true"
-        @input="previewVolume"
-        @change="commitVolume"
-        @pointercancel="draggingVolume = false"
-        class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent)]"
-      />
-    </div>
+    </section>
 
-    <div class="border-t border-[var(--border-subtle)] pt-5">
-      <div class="mb-3">
-        <h3 class="flex items-center gap-2 text-sm font-semibold">
-          <Speaker :size="16" class="text-[var(--accent)]" /> 音频输出设备（本机扬声器 / 蓝牙音箱）
+    <section class="space-y-2.5">
+      <div class="px-1">
+        <h3 class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
+          <Speaker :size="14" class="text-[var(--accent-text)]" /> 音频输出设备
         </h3>
-        <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-          本机扬声器使用 PipeWire S16LE 音频输出；蓝牙音箱使用 A2DP。
+        <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
+          切换本机扬声器或已连接的蓝牙音箱，音乐会自动切流。
         </p>
       </div>
 
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <div class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
         <button
           v-for="sink in audioSinks"
           :key="sink.id"
           type="button"
           :disabled="Boolean(sinkBusyId)"
           @click="selectAudioSink(sink)"
-          class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-left text-sm transition-colors disabled:opacity-60"
-          :class="sink.is_default ? 'border-[var(--accent)] glass-card-strong' : ''"
+          class="flex min-h-[58px] w-full items-center justify-between px-4 py-3 text-left text-sm transition-colors hover:bg-white/5 disabled:opacity-60"
+          :class="sink.is_default ? 'bg-[var(--accent-soft)]' : ''"
         >
           <div class="min-w-0 pr-2">
             <p class="truncate font-medium text-[var(--text-primary)]">{{ sink.description }}</p>
-            <p class="truncate text-[16px] text-[var(--text-muted)]">
-              {{ sink.is_bluetooth ? "蓝牙 A2DP 直连" : "本机扬声器" }}
+            <p class="truncate text-xs text-[var(--text-muted)]">
+              {{ sink.is_bluetooth ? "蓝牙 A2DP 无线输出" : "本机内置扬声器" }}
             </p>
           </div>
           <span v-if="sinkBusyId === sink.id" class="shrink-0 text-xs text-[var(--text-muted)]">切换中…</span>
-          <span v-else-if="sink.is_default" class="shrink-0 text-xs font-semibold text-[var(--accent)]">当前</span>
+          <span v-else-if="sink.is_default" class="shrink-0 text-xs font-semibold text-[var(--accent-text)]">当前使用</span>
         </button>
       </div>
-    </div>
+    </section>
 
-    <div class="border-t border-[var(--border-subtle)] pt-5">
-      <div class="mb-3 flex items-center justify-between">
+    <section class="space-y-2.5">
+      <div class="flex items-center justify-between px-1">
         <div>
-          <h3 class="flex items-center gap-2 text-sm font-semibold">
-            <Bluetooth :size="16" class="text-[var(--accent)]" /> 蓝牙音箱配对与连接
+          <h3 class="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-[var(--text-muted)]">
+            <Bluetooth :size="14" class="text-[var(--accent-text)]" /> 蓝牙音箱配对与连接
           </h3>
-          <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            连接蓝牙音箱后将自动切换播放输出；断开后自动回落本机扬声器。
+          <p class="mt-0.5 text-xs text-[var(--text-secondary)]">
+            连接后自动切换输出；断开后自动回落本机扬声器。
           </p>
         </div>
         <button
           type="button"
           :disabled="btScanning"
           @click="scanBluetooth"
-          class="glass-card flex h-9 items-center gap-1.5 rounded-xl px-3 text-xs text-[var(--text-secondary)]"
+          class="surface-group flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs text-[var(--text-secondary)] disabled:opacity-60"
         >
           <RefreshCw :size="14" :class="btScanning ? 'animate-spin' : ''" />
           <span>{{ btScanning ? "扫描中…" : "扫描蓝牙" }}</span>
         </button>
       </div>
 
-      <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <div class="surface-group divide-y divide-[var(--separator)] overflow-hidden rounded-[22px]">
         <div
           v-for="dev in btDevices"
           :key="dev.mac"
-          class="glass-card flex items-center justify-between gap-2 rounded-2xl px-4 py-3 text-sm"
-          :class="dev.connected ? 'border-[var(--accent)] glass-card-strong' : ''"
+          class="flex min-h-[58px] items-center justify-between gap-3 px-4 py-3 text-sm"
+          :class="dev.connected ? 'bg-[var(--accent-soft)]' : ''"
         >
           <div class="min-w-0">
             <p class="truncate font-medium text-[var(--text-primary)]">{{ dev.name }}</p>
-            <p class="truncate font-mono text-[16px] text-[var(--text-muted)]">
+            <p class="truncate font-mono text-xs text-[var(--text-muted)]">
               {{ dev.mac }} · {{ dev.connected ? "已连接" : dev.paired ? "已配对" : "未配对" }}
             </p>
           </div>
@@ -231,13 +234,16 @@ watch(() => store.systemInfo?.volume, (value) => {
             type="button"
             :disabled="Boolean(btBusyMac)"
             @click="toggleBluetoothDevice(dev)"
-            class="shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-55"
-            :class="dev.connected ? 'bg-white/10 text-[var(--text-secondary)]' : 'bg-[var(--accent)] text-white'"
+            class="h-10 shrink-0 rounded-full px-4 text-xs font-semibold transition-colors active:scale-95 disabled:opacity-55"
+            :class="dev.connected ? 'surface-field text-[var(--text-secondary)]' : 'bg-[var(--accent-fill)] text-white'"
           >
             {{ btBusyMac === dev.mac ? "处理中…" : dev.connected ? "断开" : "连接" }}
           </button>
         </div>
+        <div v-if="!btDevices.length" class="px-4 py-5 text-xs text-[var(--text-muted)]">
+          暂无蓝牙设备，点击右上角「扫描蓝牙」发现附近音箱。
+        </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>

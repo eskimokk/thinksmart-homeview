@@ -97,9 +97,15 @@ export interface WeatherState {
   city: string;
   temp?: number;
   humidity?: number;
+  wind_kmh?: number;
   condition?: string;
   temp_max?: number;
   temp_min?: number;
+  tomorrow?: {
+    condition?: string;
+    temp_max?: number;
+    temp_min?: number;
+  } | null;
   stale?: boolean;
   error?: string;
 }
@@ -205,15 +211,33 @@ export function getWsUrl(): string {
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const UPLOAD_TIMEOUT_MS = 60000;
+const POST_TIMEOUTS: Record<string, number> = {
+  "/api/system/wifi/connect": 100000,
+  "/api/system/bluetooth/connect": 60000,
+  "/api/system/bluetooth/disconnect": 45000,
+  "/api/system/audio/output": 60000,
+  "/api/music/play": 90000,
+  "/api/music/next": 90000,
+  "/api/music/prev": 90000,
+  "/api/music/toggle": 45000,
+  "/api/voice/command": 110000,
+  "/api/voice/listen/start": 140000,
+  "/api/voice/wake-ack/regenerate": 65000,
+  "/api/voice/asr-ack/regenerate": 65000,
+};
 
-async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+async function fetchJson<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    const resp = await fetch(path, { ...init, signal: controller.signal });
+    if (!resp.ok) throw await responseError(resp, init.method || "GET", path);
+    return await resp.json() as T;
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error("请求超时，请检查网络连接");
+      throw new Error(init.method === "GET"
+        ? "请求超时，请检查网络连接"
+        : "等待设备响应超时，请确认操作结果后再重试");
     }
     throw err;
   } finally {
@@ -227,7 +251,7 @@ async function request<T>(
   body?: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
-  const resp = await fetchWithTimeout(
+  return fetchJson<T>(
     path,
     {
       method,
@@ -237,8 +261,6 @@ async function request<T>(
     },
     timeoutMs,
   );
-  if (!resp.ok) throw await responseError(resp, method, path);
-  return resp.json() as Promise<T>;
 }
 
 async function responseError(resp: Response, method: string, path: string): Promise<Error> {
@@ -252,7 +274,7 @@ async function responseError(resp: Response, method: string, path: string): Prom
 }
 
 export const apiGet = <T>(path: string) => request<T>("GET", path);
-export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body);
+export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body, POST_TIMEOUTS[path]);
 export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
 export const apiDelete = <T>(path: string) => request<T>("DELETE", path);
@@ -269,8 +291,6 @@ export function requireOperationSuccess(result: OperationResult, fallback: strin
   }
 }
 
-export async function apiUpload<T>(path: string, form: FormData, timeoutMs = UPLOAD_TIMEOUT_MS): Promise<T> {
-  const resp = await fetchWithTimeout(path, { method: "POST", headers: buildAuthHeaders(), body: form }, timeoutMs);
-  if (!resp.ok) throw await responseError(resp, "POST", path);
-  return resp.json() as Promise<T>;
+export function apiUpload<T>(path: string, form: FormData, timeoutMs = UPLOAD_TIMEOUT_MS): Promise<T> {
+  return fetchJson<T>(path, { method: "POST", headers: buildAuthHeaders(), body: form }, timeoutMs);
 }
