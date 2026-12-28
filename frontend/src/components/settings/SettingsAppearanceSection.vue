@@ -12,13 +12,21 @@ const store = useAppStore();
 let isDraggingBrightness = false;
 let hadPreviewInGesture = false;
 let brightnessInFlight = false;
-let queuedBrightness: { percent: number; preview: boolean } | null = null;
+let pendingPreviewPercent: number | null = null;
+let pendingCommitPercent: number | null = null;
+let inFlightCommitPercent: number | null = null;
+let lastConfirmedCommitPercent: number | null = null;
 let gestureLastPreviewPercent = -1;
 let unmounted = false;
 
 watch(
   [() => store.config.screen.brightness, () => store.systemInfo?.brightness],
-  () => {
+  ([cfgBrightness]) => {
+    if (lastConfirmedCommitPercent !== null && cfgBrightness === lastConfirmedCommitPercent) {
+      lastConfirmedCommitPercent = null;
+    } else if (!isDraggingBrightness && pendingCommitPercent === null && inFlightCommitPercent === null) {
+      lastConfirmedCommitPercent = null;
+    }
     if (!isDraggingBrightness) {
       gestureLastPreviewPercent = -1;
     }
@@ -31,16 +39,34 @@ async function selectThemeMode(mode: "ambient" | "auto_day_night") {
   emit("notify", mode === "ambient" ? "已切换为：专辑封面氛围光" : "已切换为：日夜自动切换");
 }
 
+function nextBrightnessRequest(): { percent: number; preview: boolean } | null {
+  if (pendingPreviewPercent !== null) {
+    const percent = pendingPreviewPercent;
+    pendingPreviewPercent = null;
+    return { percent, preview: true };
+  }
+  if (!isDraggingBrightness && pendingCommitPercent !== null) {
+    const percent = pendingCommitPercent;
+    pendingCommitPercent = null;
+    return { percent, preview: false };
+  }
+  return null;
+}
+
 async function drainBrightnessQueue() {
   if (brightnessInFlight) return;
   brightnessInFlight = true;
   try {
-    while (queuedBrightness && !unmounted) {
-      const req = queuedBrightness;
-      queuedBrightness = null;
+    while (!unmounted) {
+      const req = nextBrightnessRequest();
+      if (!req) break;
 
       if (req.preview && req.percent === gestureLastPreviewPercent) {
         continue;
+      }
+
+      if (!req.preview) {
+        inFlightCommitPercent = req.percent;
       }
 
       try {
@@ -52,40 +78,36 @@ async function drainBrightnessQueue() {
         if (req.preview) {
           gestureLastPreviewPercent = req.percent;
         } else {
+          lastConfirmedCommitPercent = req.percent;
           gestureLastPreviewPercent = -1;
           if (!store.wsConnected && !unmounted) {
             await store.refreshConfig();
           }
         }
       } catch (err) {
-        // Preview failure must never drop a newer queued preview or final commit
-        if (queuedBrightness) {
+        // Preview failure must never drop a newer preview or pending final commit
+        if (pendingPreviewPercent !== null || (!isDraggingBrightness && pendingCommitPercent !== null)) {
           continue;
         }
-        if (!isDraggingBrightness && !unmounted) {
+        if (!isDraggingBrightness && pendingCommitPercent === null && !unmounted) {
           await store.refreshConfig();
           props.draft.screen.brightness = store.config.screen.brightness;
         }
-        if (!unmounted) {
+        if (!unmounted && (!req.preview || !isDraggingBrightness)) {
           emit("notify", err instanceof Error ? err.message : "亮度调整失败");
+        }
+      } finally {
+        if (!req.preview) {
+          inFlightCommitPercent = null;
         }
       }
     }
   } finally {
     brightnessInFlight = false;
-    if (queuedBrightness && !unmounted) {
+    if (!unmounted && (pendingPreviewPercent !== null || (!isDraggingBrightness && pendingCommitPercent !== null))) {
       void drainBrightnessQueue();
     }
   }
-}
-
-function enqueueBrightness(percent: number, preview: boolean) {
-  const preserveCommit = Boolean(queuedBrightness && !queuedBrightness.preview && !isDraggingBrightness);
-  queuedBrightness = {
-    percent,
-    preview: preview && !preserveCommit,
-  };
-  void drainBrightnessQueue();
 }
 
 function onBrightnessPointerDown() {
@@ -94,16 +116,26 @@ function onBrightnessPointerDown() {
   gestureLastPreviewPercent = -1;
 }
 
+function onBrightnessPointerUp() {
+  isDraggingBrightness = false;
+  if (pendingCommitPercent !== null) {
+    void drainBrightnessQueue();
+  }
+}
+
 function onBrightnessInput() {
   hadPreviewInGesture = true;
-  enqueueBrightness(props.draft.screen.brightness, true);
+  pendingPreviewPercent = props.draft.screen.brightness;
+  void drainBrightnessQueue();
 }
 
 function onBrightnessCommit() {
   isDraggingBrightness = false;
   hadPreviewInGesture = false;
   gestureLastPreviewPercent = -1;
-  enqueueBrightness(props.draft.screen.brightness, false);
+  pendingPreviewPercent = null;
+  pendingCommitPercent = props.draft.screen.brightness;
+  void drainBrightnessQueue();
 }
 
 function onBrightnessPointerCancel() {
@@ -111,16 +143,27 @@ function onBrightnessPointerCancel() {
   isDraggingBrightness = false;
   hadPreviewInGesture = false;
   gestureLastPreviewPercent = -1;
+  pendingPreviewPercent = null;
+  const recoveryTarget =
+    pendingCommitPercent ??
+    inFlightCommitPercent ??
+    lastConfirmedCommitPercent ??
+    store.config.screen.brightness;
   if (shouldRestorePreview) {
-    const authoritative = store.config.screen.brightness;
-    props.draft.screen.brightness = authoritative;
-    enqueueBrightness(authoritative, true);
+    props.draft.screen.brightness = recoveryTarget;
+    if (pendingCommitPercent === null) {
+      pendingPreviewPercent = recoveryTarget;
+    }
+  }
+  if (pendingCommitPercent !== null || pendingPreviewPercent !== null) {
+    void drainBrightnessQueue();
   }
 }
 
 onUnmounted(() => {
   unmounted = true;
-  queuedBrightness = null;
+  pendingPreviewPercent = null;
+  pendingCommitPercent = null;
 });
 </script>
 
@@ -233,6 +276,7 @@ onUnmounted(() => {
             min="5"
             max="100"
             @pointerdown="onBrightnessPointerDown"
+            @pointerup="onBrightnessPointerUp"
             @input="onBrightnessInput"
             @change="onBrightnessCommit"
             @pointercancel="onBrightnessPointerCancel"
