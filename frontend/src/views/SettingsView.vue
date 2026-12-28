@@ -45,22 +45,31 @@ const saving = ref(false);
 const notice = ref("");
 const panelScroll = ref<HTMLElement | null>(null);
 const sectionScroll = new Map<SettingsSectionKey, number>();
+let restoringScroll = false;
 
 function rememberScroll() {
-  if (store.activeTab === "settings" && panelScroll.value) {
+  if (!restoringScroll && store.activeTab === "settings" && panelScroll.value) {
     sectionScroll.set(store.settingsSection, panelScroll.value.scrollTop);
   }
 }
 
 async function restoreScroll() {
   const section = store.settingsSection;
+  restoringScroll = true;
   await nextTick();
-  if (store.activeTab === "settings" && store.settingsSection === section && panelScroll.value) {
-    panelScroll.value.scrollTop = sectionScroll.get(section) ?? 0;
+  try {
+    if (store.activeTab === "settings" && store.settingsSection === section && panelScroll.value) {
+      panelScroll.value.scrollTop = sectionScroll.get(section) ?? 0;
+    }
+  } finally {
+    restoringScroll = false;
   }
 }
 
 watch(() => store.settingsSection, restoreScroll);
+watch(() => store.screenOn, (on) => {
+  if (on && store.activeTab === "settings") void restoreScroll();
+});
 
 // Sync live backend/WebSocket config changes field-by-field without clobbering dirty user edits
 watch(

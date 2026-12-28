@@ -114,6 +114,11 @@ fi
 if [ -f "$HOME/.config/pipewire/pipewire.conf.d/99-thinksmart-aec.conf" ]; then
   echo "WARN: Legacy 99-thinksmart-aec.conf detected (can crash q6asm-dai on cd-18781y; remove it)"
 fi
+if command -v parec >/dev/null && ldconfig -p | grep 'libspeexdsp.so.1' >/dev/null; then
+  echo "OK: native speaker monitor and SpeexDSP software AEC dependencies installed"
+else
+  echo "WARN: software AEC dependencies unavailable (raw microphone fallback)"
+fi
 if [ -f "$HOME/.config/systemd/user/tas5782m-preinit.service" ]; then
   if grep -q "Front_Left.wav" "$HOME/.config/systemd/user/tas5782m-preinit.service"; then
     echo "WARN: tas5782m-preinit.service still plays Front_Left.wav at boot (re-run apply-device-config.sh for silent warmup)"
@@ -183,6 +188,22 @@ if [ -r /etc/greetd/config.toml ] && grep -Fq 'command = "/bin/bash /home/ubuntu
   echo "OK: greetd uses /bin/bash to launch Sway"
 else
   echo "WARN: install the updated deploy/greetd/config.toml before rebooting"
+fi
+if systemctl is-active --quiet greetd.service; then
+  sway_socket="$(find "/run/user/$(id -u)" -maxdepth 1 -type s -name 'sway-ipc*.sock' -print -quit 2>/dev/null || true)"
+  if [ -n "$sway_socket" ] && SWAYSOCK="$sway_socket" swaymsg -t get_inputs -r 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+try:
+    devices = json.load(sys.stdin)
+except (ValueError, TypeError):
+    sys.exit(1)
+sys.exit(not (any(d.get("type") == "touch" for d in devices)
+              and any(d.get("name") == "gpio-keys" for d in devices)))
+'; then
+    echo "OK: Sway has registered the touchscreen and GPIO keys"
+  else
+    echo "WARN: Sway input devices missing (check ensure-sway-inputs.sh and sudoers)"
+  fi
 fi
 if /usr/bin/python3 -c "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('WebKit', '6.0'); from gi.repository import Gtk, WebKit" 2>/dev/null; then
   echo "OK: WebKitGTK 6.0 (python3-gi + Gtk 4.0 + WebKit 6.0)"

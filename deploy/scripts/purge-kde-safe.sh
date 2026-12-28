@@ -50,7 +50,7 @@ sudo apt-mark manual \
   wireplumber bluez libspa-0.2-bluetooth greetd sway swaybg mpv \
   python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-cjk \
-  pulseaudio-utils libportaudio2 python3-venv rsync zram-tools \
+  pulseaudio-utils libspeexdsp1 libportaudio2 python3-venv rsync zram-tools \
   iw wireless-regdb sudo curl ca-certificates alsa-utils alsa-ucm-conf 2>/dev/null || true
 
 echo "==> [3/4] Purging KDE Plasma / SDDM / Baloo / DrKonqi / Apport..."

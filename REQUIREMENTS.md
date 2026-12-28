@@ -74,7 +74,7 @@
 
 ### 3.3 双麦语音交互与元数据唯一事实源（Voice）
 * **远场双麦声学前端与语音会话打断（Linux 真机 3–5 米远场目标）**：
-  * **PipeWire 2 声道采集**：保留双麦立体声相位差，使用 Rickx 的 HiFi 路由与 S16LE；当前真机禁用不稳定的 echo-cancel 模块。
+  * **PipeWire 2 声道采集**：保留双麦立体声相位差，使用 Rickx 的 HiFi 路由与 S16LE；本机扬声器通过原生扬声器 monitor 与 SpeexDSP 软件 AEC 获取并处理播放参考，回声消除覆盖待机唤醒和识别；可在设置中关闭，链路失效时自动回落至原始麦克风。
   * **唤醒与定向解耦（Wake-Word DOA Lock）**：
     * 待机唤醒（KWS）使用左麦单路作为默认低 CPU 模式，可选双麦独立并行（任一命中即唤醒）或双麦混合单路；三种模式均保留双麦采集与预卷缓冲，唤醒后继续使用双麦远场识别；
     * 唤醒命中瞬间，利用 1 秒双通道环形缓冲中刚说出的「你好小刘」执行 **GCC-PHAT 声源时延估计**，精准锁定说话人方向；
@@ -121,3 +121,13 @@
 7. **Home Assistant**：启用开关、HA URL、长期访问令牌、实体列表与连通状态测试刷新。
 8. **语音与大模型**：语音总开关、常驻唤醒开关、语音打断（Barge-in）开关、双麦远场阵列/GTCRN ENC 降噪开关与 KWS 输入模式/麦距配置、实时唤醒与声学前端状态胶囊、TTS 开关、阿里云百炼业务空间专属域名与双协议流式 ASR 模型选择、大模型配置（同为百炼空间时自动复用 Key）、`qwen3-tts-flash` 音色选择与「唤醒后固定应答词」「识别后固定应答词」一键重生成试听、自动同步自 `voice_capabilities.yaml` 的全量语音能力清单。
 9. **系统与电源**：局域网访问地址、平台与传感器后端、eMMC 根分区占用进度条、重启与二次确认安全关机（`systemctl halt`）。
+
+## 4. 下一大版本待评估
+
+### 4.1 本地语音意图判断
+
+2026-12-28 资料评估。目标是识别快捷规则漏掉、但可由本机执行的口语表达，例如「声音有点吵，帮我压一点」。
+
+* **模型选择**。真机优先比较中文字符 n-gram 线性分类器与 MiniRBT-H256（约 1,040 万参数）。TypeSafe Jev 通过托管 API 提供，可作准确率对照。Chinese Decision 0.8B 和 Qwen-Audio-Jev-Tiny 的量化权重约为 812 MB 和 0.9 GB，接近此前真机测得的 1,073 MiB 最低可用内存，优先考虑在资源更充足的局域网主机上评估。[fastText](https://fasttext.cc/docs/en/supervised-tutorial.html) · [MiniRBT](https://github.com/iflytek/MiniRBT) · [TypeSafe Jev](https://docs.typesafe.ai/models) · [Chinese Decision](https://huggingface.co/quincyqiang/chinese-decision-0.8b) · [Qwen-Audio-Jev-Tiny ONNX](https://huggingface.co/ahmadw/Qwen-Audio-3.1-Jev-Tiny-ONNX-INT8)
+* **接入位置**。在 ASR 最终转写后先匹配现有快捷规则。若规则未命中，在播放「请稍等」前判断是否属于允许的单一本机动作。音量百分比等参数由代码解析和校验。否定、多动作、参数不全或置信度不足时交给现有云端流程。
+* **验证方式**。先只记录分类结果，用未命中规则的真实转写衡量新增的正确执行覆盖率和误执行率。样本覆盖否定句、复合指令、缺失参数和音乐播放期间的转写。真机预算为分类与校验耗时 P95 不超过 80 ms、新增常驻内存不超过 100 MiB，同时检查 CPU 占用及端到端反馈。公开评测只作参考，预算尚待真机验证。[中文跨模型评测](https://github.com/CodyQin/zh-decision-bench)

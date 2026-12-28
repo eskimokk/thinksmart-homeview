@@ -35,10 +35,15 @@ capabilities:
         city:
           type: string
           description: "可选城市名称，如 上海、北京、深圳；留空则查默认城市"
-    fast_path:
-      patterns:
-        - "^(查天气|查一下天气|今天天气|今天天气怎么样|现在天气|天气怎么样|天气)$"
-      args: {}
+        day:
+          type: string
+          enum: ["today", "tomorrow"]
+          description: "查询今天（today，默认）还是明天（tomorrow）天气"
+    fast_path_rules:
+      - pattern: "^(查天气|查一下天气|今天天气|今天天气怎么样|现在天气|天气怎么样|天气)$"
+        args: { day: "today" }
+      - pattern: "^(明天天气|明天天气怎么样|明日天气|明日天气怎么样)$"
+        args: { day: "tomorrow" }
 
   - id: weather_set_city
     module: weather
@@ -69,6 +74,10 @@ capabilities:
     parameters:
       type: object
       properties: {}
+    fast_path:
+      patterns:
+        - "^(现在几点了?|几点了?|现在什么时间|现在时间|现在是什么时间|今天星期几|今天周几|今天几号|今天几月几号|今天日期|现在日期)$"
+      args: {}
 
   # ----------------------------------------------------------------------------
   # 2. 界面导航 & 外观与显示
@@ -98,11 +107,23 @@ capabilities:
         vinyl_open:
           type: boolean
           description: "是否打开(true)或关闭(false)全屏黑胶歌词页"
-    fast_path:
-      patterns:
-        - "^(打开黑胶|打开黑胶唱盘|展开黑胶|看歌词)$"
-      args:
-        vinyl_open: true
+    fast_path_rules:
+      - pattern: "^(打开黑胶|打开黑胶唱盘|展开黑胶|看歌词|打开歌词)$"
+        args: { vinyl_open: true }
+      - pattern: "^(关闭黑胶|关闭黑胶唱盘|收起黑胶|退出黑胶|关闭歌词|收起歌词)$"
+        args: { vinyl_open: false }
+      - pattern: "^(回到待机页面|回到待机|返回待机|回到桌面|打开待机页面|切换到待机页面)$"
+        args: { tab: "standby" }
+      - pattern: "^(打开音乐界面|打开音乐页面|打开音乐页|进入音乐界面|切换到音乐界面|回到音乐界面)$"
+        args: { tab: "music" }
+      - pattern: "^(打开设置|打开设置页面|进入设置|进入设置页面|切换到设置)$"
+        args: { tab: "settings" }
+      - pattern: "^(打开|进入)(蓝牙设置|声音设置|音频设置|声音与蓝牙)$"
+        args: { tab: "settings", settings_section: "audio" }
+      - pattern: "^(打开|进入)(网络设置|WiFi设置|wifi设置|Wi-Fi设置)$"
+        args: { tab: "settings", settings_section: "network" }
+      - pattern: "^(打开|进入)(语音设置|语音与大模型|大模型设置)$"
+        args: { tab: "settings", settings_section: "voice" }
 
   - id: ui_set_theme_mode
     module: appearance
@@ -188,9 +209,13 @@ capabilities:
           type: integer
           description: "相对增减值，如 +20 或 -20"
     fast_path_rules:
-      - pattern: "(亮一点|调亮|屏幕亮)"
+      - pattern: "^(?:把|将)?(?:屏幕)?亮度(?:调|调整|设|设置|调节|降低|提高|调低|调高)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
+        args: {}
+      - pattern: "^(?:把|将)?(?:调|调整|设|设置|调节|降低|提高|调低|调高)(?:屏幕)?亮度(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
+        args: {}
+      - pattern: "^(?:亮一点|亮点|调亮|屏幕亮一点|屏幕亮点|(?:把|将)?(?:屏幕)?亮度调高(?:一点|点)?|(?:提高|增加|调高|调大)(?:屏幕)?亮度(?:一点|点)?|(?:把|将)?屏幕调亮(?:一点|点)?)$"
         args: { delta: 20 }
-      - pattern: "(暗一点|调暗|屏幕暗)"
+      - pattern: "^(?:暗一点|暗点|调暗|屏幕暗一点|屏幕暗点|(?:把|将)?(?:屏幕)?亮度调低(?:一点|点)?|(?:降低|减小|调低|调小)(?:屏幕)?亮度(?:一点|点)?|(?:把|将)?屏幕调暗(?:一点|点)?)$"
         args: { delta: -20 }
 
   - id: display_sleep
@@ -207,7 +232,7 @@ capabilities:
       properties: {}
     fast_path:
       patterns:
-        - "^(息屏|关闭屏幕|黑屏|睡吧)$"
+        - "^(息屏|关闭屏幕|黑屏|睡吧?)$"
       args: {}
 
   - id: display_wake
@@ -222,6 +247,10 @@ capabilities:
     parameters:
       type: object
       properties: {}
+    fast_path:
+      patterns:
+        - "^(亮屏|打开屏幕|点亮屏幕|唤醒屏幕|开屏)$"
+      args: {}
 
   # ----------------------------------------------------------------------------
   # 3. 声音与蓝牙音箱
@@ -247,9 +276,13 @@ capabilities:
           type: integer
           description: "相对增减值，如 +15 或 -15"
     fast_path_rules:
-      - pattern: "(大声|声音大|音量大|调大音量)"
+      - pattern: "^(?:把|将)?(?:音量|声音)(?:调|调整|设|设置|调节|降低|提高|调低|调高|调小|调大)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
+        args: {}
+      - pattern: "^(?:把|将)?(?:调|调整|设|设置|调节|降低|提高|调低|调高|调小|调大)(?:音量|声音)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
+        args: {}
+      - pattern: "^(?:大声(?:一点|点)?|(?:把|将)?(?:声音|音量)(?:调大|调高|提高|增大|大一点|大点|高一点|高点)(?:一点|点|一些)?|(?:调大|调高|提高|增大|增加)(?:音量|声音)(?:一点|点|一些)?)$"
         args: { delta: 15 }
-      - pattern: "(小声|声音小|音量小|调小音量)"
+      - pattern: "^(?:小声(?:一点|点)?|(?:把|将)?(?:声音|音量)(?:调小|调低|降低|减小|减低|小一点|小点|低一点|低点)(?:一点|点|一些)?|(?:调小|调低|降低|减小|减低|减少)(?:音量|声音)(?:一点|点|一些)?)$"
         args: { delta: -15 }
 
   - id: audio_switch_output
@@ -270,9 +303,9 @@ capabilities:
           description: "目标设备：'bluetooth' 表示蓝牙音箱，'builtin' 表示本机扬声器，或直接填蓝牙音箱名称关键词"
       required: ["target"]
     fast_path_rules:
-      - pattern: "(切回|切换到|用).*(本机|内置|自带).*(扬声器|喇叭|播放)"
+      - pattern: "^(切回|切换到|切到|用)(本机|内置|自带)(扬声器|喇叭)(播放)?$"
         args: { target: "builtin" }
-      - pattern: "(切到|切换|连接|连上|放到).*(蓝牙|音箱)"
+      - pattern: "^(切到|切换到|切换|连接|连上|放到)(蓝牙|蓝牙音箱)(播放)?$"
         args: { target: "bluetooth" }
 
   - id: audio_list_devices
@@ -313,17 +346,22 @@ capabilities:
     title: "暂停或继续播放音乐"
     ui_sync: "音乐页底部播放栏 / 黑胶唱盘页 / 待机页迷你播放条"
     enabled_when: always
-    description: "暂停当前正在播放的音乐，或恢复播放。"
+    description: "暂停当前正在播放的音乐，或恢复播放。明确要求暂停时传 action=pause，明确继续/恢复时传 action=resume。"
     examples:
       - "暂停播放"
       - "继续播放"
     parameters:
       type: object
-      properties: {}
-    fast_path:
-      patterns:
-        - "^(暂停|暂停播放|继续|继续播放|播放音乐)$"
-      args: {}
+      properties:
+        action:
+          type: string
+          enum: ["pause", "resume", "toggle"]
+          description: "pause 仅暂停，resume 仅恢复，toggle 切换"
+    fast_path_rules:
+      - pattern: "^(暂停|暂停播放|暂停音乐)$"
+        args: { action: "pause" }
+      - pattern: "^(继续|继续播放|播放音乐|恢复播放)$"
+        args: { action: "resume" }
 
   - id: music_next
     module: music
@@ -370,6 +408,10 @@ capabilities:
     parameters:
       type: object
       properties: {}
+    fast_path:
+      patterns:
+        - "^(停止播放|停止音乐|停止播放音乐|别放歌了|别放音乐了|关掉音乐|关闭音乐|不放歌了)$"
+      args: {}
 
   - id: music_set_play_mode
     module: music
@@ -415,7 +457,7 @@ capabilities:
           type: boolean
           description: "true 为收藏，false 为取消收藏"
       required: [liked]
-    fast_path:
+    fast_path_rules:
       - pattern: "^(收藏这首歌|喜欢这首歌)$"
         args: { liked: true }
       - pattern: "^(取消收藏这首歌|取消喜欢这首歌)$"
@@ -483,19 +525,23 @@ capabilities:
 
   - id: voice_set_audio_options
     module: voice
-    title: "设置唤醒麦克风、背景降噪、双麦波束成形或语音打断"
+    title: "设置唤醒麦克风、回声消除、背景降噪、双麦波束成形或语音打断"
     ui_sync: "设置 → 语音与大模型 → 远场双麦声学前端与语音打断"
     enabled_when: always
-    description: "设置远场语音前端：kws_input_mode（左麦单路、双麦独立并行或双麦混合单路，仅影响待机唤醒）、enc_enabled（GTCRN 背景降噪）、barge_in_enabled（有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
+    description: "设置远场语音前端：aec_enabled（内置扬声器回声消除，覆盖待机唤醒和识别）、kws_input_mode（左麦单路、双麦独立并行或双麦混合单路，仅影响待机唤醒）、enc_enabled（GTCRN 背景降噪）、barge_in_enabled（有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
     examples:
       - "开启背景降噪"
       - "关闭语音打断"
       - "打开语音打断"
       - "切换到左麦唤醒"
       - "开启双麦唤醒"
+      - "开启回声消除"
     parameters:
       type: object
       properties:
+        aec_enabled:
+          type: boolean
+          description: "是否启用内置扬声器回声消除"
         kws_input_mode:
           type: string
           enum: ["mono", "dual_channel", "broadside"]
@@ -510,6 +556,10 @@ capabilities:
           type: boolean
           description: "是否开启双麦阵列波束成形"
     fast_path_rules:
+      - pattern: "^(开启|打开)回声消除$"
+        args: { aec_enabled: true }
+      - pattern: "^(关闭|关掉)回声消除$"
+        args: { aec_enabled: false }
       - pattern: "^(切换到|启用|开启|打开)左麦(单路)?唤醒$"
         args: { kws_input_mode: "mono" }
       - pattern: "^(切换到|启用|开启|打开)双麦(独立|并行)?唤醒$"

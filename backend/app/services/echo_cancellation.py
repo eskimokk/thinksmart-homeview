@@ -1,0 +1,266 @@
+"""Software AEC for the native ThinkSmart DMIC and speaker monitor."""
+
+import asyncio
+import ctypes
+from collections import deque
+import logging
+import time
+from typing import NamedTuple
+
+import numpy as np
+
+logger = logging.getLogger("thinksmart.aec")
+RATE = 16000
+FRAME = 320
+HISTORY = RATE * 4
+PCM_POINTER = ctypes.POINTER(ctypes.c_int16)
+
+
+class CapturedAudio(NamedTuple):
+    samples: np.ndarray
+    received_at: float
+
+
+class SpeexEchoCanceller:
+    """Two microphone channels, two render channels, 20 ms blocks."""
+
+    def __init__(self, channels: int):
+        self.lib = ctypes.CDLL("libspeexdsp.so.1")
+        self.lib.speex_echo_state_init_mc.argtypes = [ctypes.c_int] * 4
+        self.lib.speex_echo_state_init_mc.restype = ctypes.c_void_p
+        self.lib.speex_echo_ctl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        self.lib.speex_echo_cancellation.argtypes = [ctypes.c_void_p, PCM_POINTER, PCM_POINTER, PCM_POINTER]
+        self.lib.speex_echo_cancellation.restype = None
+        self.lib.speex_echo_state_reset.argtypes = [ctypes.c_void_p]
+        self.lib.speex_echo_state_reset.restype = None
+        self.lib.speex_echo_state_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.speex_echo_state_destroy.restype = None
+        self.state = self.lib.speex_echo_state_init_mc(FRAME, RATE * 320 // 1000, channels, 2)
+        if not self.state:
+            raise RuntimeError("SpeexDSP echo state allocation failed")
+        rate = ctypes.c_int(RATE)
+        if self.lib.speex_echo_ctl(self.state, 24, ctypes.byref(rate)) != 0:
+            raise RuntimeError("SpeexDSP sample rate configuration failed")
+
+    def __del__(self):
+        if getattr(self, "state", None):
+            self.lib.speex_echo_state_destroy(self.state)
+
+    def process(self, samples: np.ndarray, reference: np.ndarray, reset: bool = False) -> np.ndarray:
+        if reset:
+            self.lib.speex_echo_state_reset(self.state)
+        if len(samples) % FRAME:
+            return samples
+        mic = np.ascontiguousarray(np.clip(samples * 32768, -32768, 32767), dtype=np.int16)
+        out = np.empty_like(mic)
+        for i in range(0, len(mic), FRAME):
+            self.lib.speex_echo_cancellation(
+                self.state,
+                mic[i:i + FRAME].ctypes.data_as(PCM_POINTER),
+                reference[i:i + FRAME].ctypes.data_as(PCM_POINTER),
+                out[i:i + FRAME].ctypes.data_as(PCM_POINTER),
+            )
+        return out.astype(np.float32) / 32768
+
+
+class SpeakerEchoCancellation:
+    """Subscribe to the native monitor without creating or reconfiguring audio devices."""
+
+    def __init__(self, sink: str, channels: int):
+        self.sink = sink
+        self.canceller = SpeexEchoCanceller(channels)
+        self.reference = np.zeros((HISTORY, 2), dtype=np.int16)
+        self.written = 0
+        self.last_reference_at = 0.0
+        self.cursor: int | None = None
+        self.last_capture_at = 0.0
+        self.reference_delay = 0.080
+        self.calibration_frames: deque[np.ndarray] = deque(maxlen=20)
+        self.calibration_at = 0.0
+        self.echo_lag_samples: int | None = None
+        self.echo_correlation: float | None = None
+        self.previous_lag: int | None = None
+        self.active = False
+        self.task: asyncio.Task | None = None
+        self.process: asyncio.subprocess.Process | None = None
+        self.raw_energy = 0.0
+        self.clean_energy = 0.0
+        self.energy_frames = 0
+        self.last_log_at = time.monotonic()
+        self.last_energy_ratio_db: float | None = None
+        self.processed_blocks = 0
+        self.alignment_resets = 0
+        self.processing_ms = 0.0
+        self.silent_samples = 0
+        self.reset_pending = True
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(self._read_reference())
+
+    async def _read_reference(self) -> None:
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                "parec", "--raw", f"--device={self.sink}.monitor", "--rate=16000",
+                "--channels=2", "--format=s16le", "--latency-msec=40",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert self.process.stdout is not None
+            while True:
+                data = await self.process.stdout.readexactly(FRAME * 4)
+                samples = np.frombuffer(data, dtype="<i2").reshape(-1, 2)
+                positions = np.arange(self.written, self.written + FRAME) % HISTORY
+                self.reference[positions] = samples
+                self.written += FRAME
+                self.last_reference_at = time.monotonic()
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            logger.warning("Speaker monitor unavailable: %s", exc)
+        finally:
+            self.active = False
+            if self.process is not None and self.process.returncode is None:
+                try:
+                    self.process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    try:
+                        self.process.kill()
+                        await self.process.wait()
+                    except ProcessLookupError:
+                        pass
+
+    async def close(self) -> None:
+        if self.task is not None:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        self.active = False
+
+    def _measure_echo_lag(self, anchor: int) -> tuple[int, float] | None:
+        """Estimate residual acoustic lag using the last two seconds of capture.
+
+        The newest 200 ms are excluded so even a slightly delayed monitor can
+        be compared with the corresponding future render samples.
+        """
+        mic = np.concatenate(self.calibration_frames)[:-RATE // 5]
+        if len(mic) < RATE:
+            return None
+        anchor -= RATE // 5
+        max_lag, min_lag = RATE * 300 // 1000, -RATE // 10
+        start = anchor - len(mic) - max_lag
+        end = anchor - min_lag
+        if start < max(0, self.written - HISTORY) or end > self.written:
+            return None
+        ref = self.reference[np.arange(start, end) % HISTORY].astype(np.float32).mean(axis=1)
+        # Decimate to 4 kHz for a cheap broadband correlation search.
+        ref = ref.reshape(-1, 4).mean(axis=1)
+        mic = mic.reshape(-1, 4).mean(axis=1)
+        mic -= mic.mean()
+        ref -= ref.mean()
+        if np.mean(ref * ref) < 10000 or np.mean(mic * mic) < 1e-8:
+            return None
+        power = np.concatenate(([0.0], np.cumsum(ref.astype(np.float64) ** 2)))
+        energy = power[len(mic):] - power[:-len(mic)]
+        corr = np.abs(np.correlate(ref, mic, mode="valid")) / np.sqrt(
+            np.maximum(energy * np.sum(mic * mic), 1e-9)
+        )
+        offset = int(np.argmax(corr))
+        return max_lag - offset * 4, float(corr[offset])
+
+    async def clean(self, capture: CapturedAudio) -> np.ndarray:
+        samples, received_at = capture
+        now = time.monotonic()
+        if self.task is None or self.task.done() or now - self.last_reference_at > 0.5 or len(samples) % FRAME:
+            self.cursor = None
+            self.active = False
+            return samples
+
+        # Give the adaptive filter a causal render reference. Both streams
+        # share the native PipeWire clock; keep advancing by sample count so
+        # scheduling jitter does not shift the adaptive filter every callback.
+        estimated_end = self.written + round((received_at - self.last_reference_at - self.reference_delay) * RATE)
+        reset = (
+            self.cursor is None
+            or received_at - self.last_capture_at > 0.18
+            or abs(self.cursor + len(samples) - estimated_end) > RATE * 0.15
+        )
+        end = estimated_end if reset else self.cursor + len(samples)
+        start = end - len(samples)
+        if start < max(0, self.written - HISTORY) or end > self.written:
+            self.cursor = None
+            self.active = False
+            return samples
+        if reset:
+            self.calibration_frames.clear()
+            self.previous_lag = None
+        self.calibration_frames.append(samples[:, 0].copy() if samples.ndim == 2 else samples.copy())
+        if len(self.calibration_frames) == self.calibration_frames.maxlen and now >= self.calibration_at:
+            self.calibration_at = now + 3.0
+            result = await asyncio.to_thread(self._measure_echo_lag, end)
+            if result is not None:
+                lag, confidence = result
+                self.echo_lag_samples = lag
+                self.echo_correlation = confidence
+                if confidence >= 0.20:
+                    # Retain a causal margin. Two consistent observations
+                    # avoid realigning on unrelated near-end speech.
+                    if self.previous_lag is not None and abs(lag - self.previous_lag) < RATE * 0.02:
+                        if lag < RATE * 0.015 or lag > RATE * 0.080:
+                            shift = RATE * 40 // 1000 - lag
+                            if end + shift <= self.written and start + shift >= max(0, self.written - HISTORY):
+                                self.reference_delay -= shift / RATE
+                                start += shift
+                                end += shift
+                                reset = True
+                                self.calibration_frames.clear()
+                                logger.info("Aligned speaker reference: acoustic lag %.1f ms", lag * 1000 / RATE)
+                    self.previous_lag = None if reset else lag
+                else:
+                    self.previous_lag = None
+        reference = self.reference[np.arange(start, end) % HISTORY]
+        self.cursor = end
+        self.last_capture_at = received_at
+        self.reset_pending |= reset
+        self.alignment_resets += int(reset)
+        render_energy = float(np.mean(reference.astype(np.float32) ** 2))
+        if render_energy < 1.0:
+            self.silent_samples += len(samples)
+        else:
+            self.silent_samples = 0
+        # Once the filter tail has drained, idle digital silence needs no
+        # cancellation. Keep the monitor and sample clock alive for playback.
+        if self.silent_samples >= RATE // 2:
+            self.active = True
+            self.processing_ms *= 0.95
+            if now - self.last_log_at >= 15:
+                self.last_energy_ratio_db = None
+                self.last_log_at = now
+                self.raw_energy = self.clean_energy = 0.0
+                self.energy_frames = 0
+            return samples
+        started = time.monotonic()
+        try:
+            output = await asyncio.to_thread(self.canceller.process, samples, reference, self.reset_pending)
+            self.reset_pending = False
+        except Exception:
+            logger.exception("Software AEC failed; using raw microphones")
+            self.active = False
+            self.cursor = None
+            return samples
+        self.active = True
+        self.processed_blocks += 1
+        self.processing_ms = self.processing_ms * 0.95 + (time.monotonic() - started) * 50
+        if render_energy > 10000:
+            self.raw_energy += float(np.sum(samples * samples))
+            self.clean_energy += float(np.sum(output * output))
+            self.energy_frames += 1
+        if now - self.last_log_at >= 15:
+            self.last_energy_ratio_db = None
+            if self.energy_frames and self.clean_energy > 0 and self.raw_energy > 0:
+                self.last_energy_ratio_db = round(float(10 * np.log10(self.raw_energy / self.clean_energy)), 2)
+                logger.info("Speaker AEC: %.1f dB input/output energy ratio (%d render-active blocks)",
+                            self.last_energy_ratio_db, self.energy_frames)
+            self.last_log_at = now
+            self.raw_energy = self.clean_energy = 0.0
+            self.energy_frames = 0
+        return output

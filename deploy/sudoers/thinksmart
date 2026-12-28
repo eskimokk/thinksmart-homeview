@@ -2,3 +2,6 @@
 # Allows the unprivileged backend daemon to trigger safe halt/reboot without password prompt.
 
 ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl halt, /usr/bin/systemctl reboot
+
+# Re-emit input events when the cold-start compositor has no input devices.
+ubuntu ALL=(root) NOPASSWD: /usr/bin/udevadm trigger --action=add --subsystem-match=input --sysname-match=event\*

@@ -1,10 +1,13 @@
 import asyncio
+import re
 import time
 from typing import Any
 import httpx
 
 from app.config import config_store
 from app.http_client import get_http_client
+
+_HA_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
 
 
 class HomeAssistantClient:
@@ -69,13 +72,19 @@ class HomeAssistantClient:
     async def call_service(self, domain: str, service: str, entity_id: str) -> dict[str, Any]:
         if not self.is_configured():
             return {"ok": False, "error": "Home Assistant not configured"}
+        d, s = domain.strip().lower(), service.strip().lower()
+        if not _HA_IDENT_RE.match(d) or not _HA_IDENT_RE.match(s):
+            return {"ok": False, "error": "Invalid Home Assistant domain or service"}
         base = config_store.config.home_assistant.url.rstrip("/")
-        resp = await get_http_client().post(
-            f"{base}/api/services/{domain}/{service}",
-            headers=self._headers(),
-            json={"entity_id": entity_id},
-            timeout=5.0,
-        )
+        try:
+            resp = await get_http_client().post(
+                f"{base}/api/services/{d}/{s}",
+                headers=self._headers(),
+                json={"entity_id": entity_id},
+                timeout=5.0,
+            )
+        except httpx.HTTPError as exc:
+            return {"ok": False, "error": f"Home Assistant request failed: {exc}"}
         self.invalidate_cache()
         return {"ok": resp.status_code < 300, "status": resp.status_code}
 

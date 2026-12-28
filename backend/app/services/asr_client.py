@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import logging
+import urllib.parse
 import uuid
 import wave
 from typing import Awaitable, Callable
@@ -81,9 +82,12 @@ class AsrClient:
         host = resolve_dashscope_host(vc)
         model = vc.dashscope_model.strip() or "fun-asr-realtime"
         async with asyncio.timeout(35.0):
-            if "qwen" in model.lower():
-                return await self._stream_qwen_realtime(host, api_key, model, pcm_queue, on_partial)
-            return await self._stream_fun_asr(host, api_key, model, pcm_queue, on_partial)
+            try:
+                if "qwen" in model.lower():
+                    return await self._stream_qwen_realtime(host, api_key, model, pcm_queue, on_partial)
+                return await self._stream_fun_asr(host, api_key, model, pcm_queue, on_partial)
+            except TimeoutError as exc:
+                raise RuntimeError("云端语音识别超时，请重试") from exc
 
     async def _stream_fun_asr(
         self,
@@ -141,8 +145,10 @@ class AsrClient:
                     )
                 )
 
+            finished = False
+
             async def _receiver() -> None:
-                nonlocal latest_partial
+                nonlocal latest_partial, finished
                 async for raw_msg in ws:
                     if isinstance(raw_msg, bytes):
                         continue
@@ -159,10 +165,13 @@ class AsrClient:
                             if on_partial:
                                 await on_partial("".join(final_sentences) + latest_partial)
                     elif event == "task-finished":
+                        finished = True
                         break
                     elif event == "task-failed":
                         err = (data.get("header") or {}).get("error_message") or "unknown"
                         raise RuntimeError(f"Fun-ASR 识别异常：{err}")
+                if not finished and not (final_sentences or latest_partial):
+                    raise RuntimeError("Fun-ASR 连接提前断开")
 
             await _run_stream(_sender(), _receiver())
 
@@ -179,7 +188,7 @@ class AsrClient:
         """Aliyun Bailian Realtime WebSocket protocol (/api-ws/v1/realtime, qwen3-asr-flash-realtime)."""
         import websockets  # type: ignore
 
-        url = f"wss://{host}/api-ws/v1/realtime?model={model}"
+        url = f"wss://{host}/api-ws/v1/realtime?model={urllib.parse.quote(model, safe='')}"
         headers = {"Authorization": f"Bearer {api_key}", "OpenAI-Beta": "realtime=v1"}
 
         final_transcript = ""
@@ -216,15 +225,17 @@ class AsrClient:
                 await ws.send(json.dumps({"event_id": uuid.uuid4().hex, "type": "input_audio_buffer.commit"}))
                 await ws.send(json.dumps({"event_id": uuid.uuid4().hex, "type": "session.finish"}))
 
+            finished = False
+
             async def _receiver() -> None:
-                nonlocal final_transcript, partial_buf
+                nonlocal final_transcript, partial_buf, finished
                 async for raw_msg in ws:
                     if isinstance(raw_msg, bytes):
                         continue
                     ev = json.loads(raw_msg)
                     ev_type = ev.get("type", "")
                     if ev_type == "conversation.item.input_audio_transcription.text":
-                        text = str(ev.get("text") or ev.get("stash") or "").strip()
+                        text = f"{ev.get('text') or ''}{ev.get('stash') or ''}".strip()
                         if text:
                             partial_buf = text
                             if on_partial:
@@ -237,12 +248,16 @@ class AsrClient:
                                 await on_partial(partial_buf)
                     elif ev_type == "conversation.item.input_audio_transcription.completed":
                         final_transcript = str(ev.get("transcript", "")).strip() or partial_buf
+                        finished = True
                         break
                     elif ev_type == "session.finished":
+                        finished = True
                         break
                     elif ev_type == "error":
                         err = (ev.get("error") or {}).get("message") or str(ev)
                         raise RuntimeError(f"Qwen3-ASR 识别异常：{err}")
+                if not finished and not (final_transcript or partial_buf):
+                    raise RuntimeError("Qwen3-ASR 连接提前断开")
 
             await _run_stream(_sender(), _receiver())
 

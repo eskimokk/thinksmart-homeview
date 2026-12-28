@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import io
 import logging
@@ -32,10 +33,12 @@ PHOTO_DIR = Path(__file__).resolve().parent.parent.parent / "photos"
 ALLOWED_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 MAX_PHOTOS = 200
+MAX_UPLOAD_BATCH = 40
 MAX_TOTAL_BYTES = 150 * 1024 * 1024  # 150 MB cap to protect 8 GB eMMC
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per raw photo
 MAX_DIMENSION = 1600  # Crisp on 1280x800 while keeping ~150-250 KB/photo
 MAX_DECODE_PIXELS = 40_000_000
+MAX_THUMB_CACHE_ENTRIES = 128
 
 
 def _atomic_write_bytes(target: Path, payload: bytes) -> None:
@@ -97,6 +100,7 @@ class PhotoService:
     def __init__(self, photo_dir: Path | None = None) -> None:
         self._photo_dir = photo_dir
         self._lock = threading.RLock()
+        self._thumb_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 
     @property
     def photo_dir(self) -> Path:
@@ -182,12 +186,46 @@ class PhotoService:
             return None
         return candidate
 
+    def get_thumbnail_bytes(self, path: Path, width: int) -> bytes | None:
+        """Render and cache a lightweight JPEG thumbnail in RAM for settings grid cards."""
+        if not HAS_PIL or Image is None:
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (path.name, st.st_mtime_ns, width)
+        with self._lock:
+            cached = self._thumb_cache.get(key)
+            if cached is not None:
+                self._thumb_cache.move_to_end(key)
+                return cached
+        try:
+            with Image.open(path) as img:
+                img.thumbnail((width, width), Image.Resampling.LANCZOS)
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                out = io.BytesIO()
+                img.save(out, format="JPEG", quality=78, optimize=True)
+                payload = out.getvalue()
+        except Exception as exc:
+            logger.warning("Failed to build thumbnail for %s: %s", path.name, exc)
+            return None
+        with self._lock:
+            self._thumb_cache[key] = payload
+            self._thumb_cache.move_to_end(key)
+            while len(self._thumb_cache) > MAX_THUMB_CACHE_ENTRIES:
+                self._thumb_cache.popitem(last=False)
+        return payload
+
     def delete_photo(self, photo_id: str) -> bool:
         with self._lock:
             target = self.resolve_photo_path(photo_id)
             if target is None:
                 return False
             target.unlink(missing_ok=True)
+            for k in [k for k in self._thumb_cache if k[0] == photo_id]:
+                self._thumb_cache.pop(k, None)
             return True
 
     def clear_all(self) -> int:
@@ -199,6 +237,7 @@ class PhotoService:
                     removed += 1
                 except OSError:
                     continue
+            self._thumb_cache.clear()
             return removed
 
     async def control(self, action: str, photo_id: str = "") -> dict[str, Any]:

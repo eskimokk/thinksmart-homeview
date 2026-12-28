@@ -31,20 +31,20 @@
 
 **Lenovo ThinkSmart View（CD-18781Y）** 拥有 8 英寸 `1280×800` IPS 触控屏、10W 扬声器、双数字麦克风阵列、红外接近/环境光传感器与双频 Wi-Fi + 蓝牙，在二手市场性价比极高；但它仅配备 **2 GB RAM / 8 GB eMMC**，原厂 Teams 系统已停服，刷入完整 Android 或 KDE/GNOME 桌面又会卡顿且撑爆存储。
 
-**ThinkSmart HomeView** 专为这块硬件从零裁剪打造：抛弃重型桌面环境、Electron 与 Rust 壳，采用 **`greetd` + `sway` + `WebKitGTK 6.0` + Vue 3 SPA + Python FastAPI** 的极简同源架构，在 2 GB 内存上实现了 **Apple Music / macOS 质感**的流畅横屏体验，集成了**网易云音乐（全屏黑胶唱盘与同步歌词）**、**远场双麦语音助手**、**电子相框**、**走近自动亮屏**与**可选 Home Assistant 控制**。
+**ThinkSmart HomeView** 专为这块硬件从零裁剪打造：抛弃重型桌面环境、Electron 与 Rust 壳，采用 **`greetd` + `sway` + `WebKitGTK 6.0` + Vue 3 SPA + Python FastAPI** 的极简同源架构，在 2 GB 内存上实现了 **Apple Music / macOS 质感**的流畅横屏体验，集成了**网易云音乐（全屏黑胶唱盘与同步歌词）**、**远场双麦语音助手**、**电子相框**、**走近自动亮屏**与**Home Assistant 控制**。
 
 ---
 
 ## 核心亮点
 
 * **Apple 风格 `1280×800` 横屏体验与双主题**：
-  * **专辑封面动态氛围光**（默认）：基于当前播放歌曲封面实时取色，通过低分辨率 2D Canvas 多级预柔焦与多点径向渐变呈现柔和光晕（零 CSS `blur()`，彻底消除 Adreno 506 分块伪影）。
+  * **专辑封面动态氛围光**（默认）：基于当前播放歌曲封面实时取色，通过低分辨率 2D Canvas 多级预柔焦与多点径向渐变呈现柔和光晕。
   * **日夜自动切换**：按自定义时段在暖雪白日间与零偏蓝纯黑夜间之间自动切换；手机浏览器同局域网打开同一地址即可辅助输入、传图与遥控。
 * **完整网易云音乐体验 + 蓝牙音箱双模式**：
   * 矢量二维码扫码登录与本地会话持久化，支持每日推荐、私人 FM、雷达歌单、红心收藏（全端同步）、列表/单曲/随机洗牌队列与自动跳过无音源曲目。
   * 沉浸式**全屏旋转黑胶唱盘与同步滚动歌词**（支持点击歌词跳转进度）；真机基于 `mpv` 常驻 IPC 播放，支持语音唤醒自动压低音量（Audio Ducking）及一键/语音切换**本机扬声器 / 蓝牙 A2DP 音箱**。
 * **远场双麦语音助手 & 元数据唯一事实源（SSOT）**：
-  * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认唤醒词 **「你好小T」**，支持设置页自定义与音色重生成固定应答「我在哦」/「我看看！」）。
+  * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认唤醒词 **「你好小刘」**，支持设置页自定义与音色重生成固定应答「我在哦」/「我看看！」）。
   * 唤醒瞬间触发 **70mm 双麦 GCC-PHAT 声源定向 → Delay-and-Sum 波束成形 → 相干后滤波 → 软限幅 AGC → GTCRN 流式神经降噪 → Silero VAD + 800 ms 预卷**，误唤醒/沉默零云端连接并轻响「叮」静默退出。
   * 对接阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` / `qwen3-asr-flash-realtime`）与 `qwen3-tts-flash` 无爆音 SSE 播报；全部 **24 项语音能力**与本地零延迟短路规则统一维护在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml) 并热加载。
 * **待机时钟、电子相框与 VCNL4200 无感亮屏**：
@@ -81,7 +81,7 @@
   <tr>
     <td width="50%">
       <img src="./docs/assets/screen-voice.png" alt="双麦语音助手交互浮层" />
-      <p align="center"><sub><b>双麦远场语音助手</b> · 本地唤醒「你好小T」→ 流式 ASR → 工具调用与自然口语回复</sub></p>
+      <p align="center"><sub><b>双麦远场语音助手</b> · 本地唤醒「你好小刘」→ 流式 ASR → 工具调用与自然口语回复</sub></p>
     </td>
     <td width="50%">
       <img src="./docs/assets/screen-settings.png" alt="9 分栏系统设置中心" />
@@ -136,7 +136,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Mic["PipeWire 2ch 采音<br/>(70mm 双麦 · 1s 环形缓冲)"] --> KWS["sherpa-onnx int8<br/>本地唤醒「你好小T」"]
+    Mic["PipeWire 2ch 采音<br/>(70mm 双麦 · 1s 环形缓冲)"] --> KWS["sherpa-onnx int8<br/>本地唤醒「你好小刘」"]
     KWS -->|"压低音乐 + 亮屏 + 播「我在哦」"| Frontend["GCC-PHAT 锁方向<br/>波束成形 + GTCRN 降噪 + Silero VAD"]
     Frontend -->|"静默/误唤醒"| Dismiss["轻响「叮」静默退出<br/>零云端消耗"]
     Frontend -->|"800ms 预卷命中人声"| ASR["阿里云百炼流式 ASR<br/>Fun-ASR / Qwen3-ASR"]
@@ -154,7 +154,7 @@ flowchart LR
 
 | 场景 | 唤醒后直接说（示例） | 说明 |
 | :--- | :--- | :--- |
-| **点歌与播控** | “你好小T，放一首陈奕迅的单车” / “下一首” / “单曲循环” / “收藏这首歌” | 支持网易云搜歌、切歌、模式切换与红心同步 |
+| **点歌与播控** | “你好小刘，放一首陈奕迅的单车” / “下一首” / “单曲循环” / “收藏这首歌” | 支持网易云搜歌、切歌、模式切换与红心同步 |
 | **桌面与相框** | “打开电子相框” / “下一张照片” / “切回时钟待机” / “打开黑胶唱盘” | 本地零延迟短路，联动待机与相框控制 |
 | **屏幕与主题** | “亮度调到 50” / “亮一点” / “切换到日夜自动模式” / “息屏” | 同步更新硬件背光与全局主题 |
 | **音量与蓝牙** | “大声一点” / “切换到蓝牙音箱播放” / “切回本机扬声器” | 自动切换 PipeWire Sink 与 `mpv` 输出流 |
@@ -236,7 +236,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
    sudo apt install -y --no-install-recommends \
      greetd sway mpv python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 \
      gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-cjk \
-     pipewire-alsa pipewire-bin pulseaudio-utils libportaudio2 alsa-utils \
+     pipewire-alsa pipewire-bin pulseaudio-utils libportaudio2 libspeexdsp1 alsa-utils \
      python3-venv git rsync bluez libspa-0.2-bluetooth zram-tools
    sudo mkdir -p /etc/systemd/journald.conf.d
    printf '[Journal]\nSystemMaxUse=50M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
@@ -265,7 +265,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 部署脚本已自动处理以下 ThinkSmart View 特有硬件坑，深入原理见 [DESIGN.md](./DESIGN.md) 与 [DEPLOY.md](./DEPLOY.md)：
 
 * **Adreno 506 GPU 故障绕行**：默认启用 GTK4 NGL + `FD_MESA_DEBUG=sysmem,noubwc` + WebKit DMA-BUF 合成，叠加 `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` 避开 `SkiaGPUWorker` 硬件 Fault；内置 35s 心跳检测与 `GL_CONTEXT_LOST` 自动自愈回退。
-* **WirePlumber 0.4 音频锁定（优先级 `<90`）**：`55-thinksmart-s16.lua` 早于 `90-enable-all.lua` 强制内置功放与双麦走 `S16LE / 48 kHz / 2ch` 并防功放休眠吞音；`55-thinksmart-bluetooth.lua` 限制蓝牙仅 A2DP，防止 `bluez_input` 劫持内置双麦；同时自动规避会导致 `q6asm-dai` 崩溃的 `echo-cancel` 模块。
+* **WirePlumber 0.4 音频锁定（优先级 `<90`）**：`55-thinksmart-s16.lua` 早于 `90-enable-all.lua` 强制内置功放与双麦走 `S16LE / 48 kHz / 2ch` 并防功放休眠吞音；`55-thinksmart-bluetooth.lua` 限制蓝牙仅 A2DP，防止 `bluez_input` 劫持内置双麦；移除曾触发高通驱动故障的 PipeWire echo-cancel 模块配置。后端通过 `parec` 读取内置扬声器 monitor，使用 SpeexDSP 对双麦进行软件 AEC，保留原生 HiFi 音频路径。
 * **Wi-Fi 5 GHz 与假死自愈**：持久化 `CN` 监管域（解锁国内 5 GHz 高信道）、关闭 QCA9379 省电、禁用 SSH DSCP/IPQoS 防企业 AP 丢包，并通过 90s 网关保活定时器避免长时间空闲被踢后 `ath10k_sdio` 假死。
 * **禁用 KDE Neon 滚动源防声卡变 `auto_null`**：防止 `pipewire` 滚升至 `1.6.x` 与 Ubuntu 24.04 的 `wireplumber 0.4.17` 发生 ABI 冲突。
 * **安全关机约定**：设备无物理电源键，插电执行 `poweroff` 会立即重启；必须通过界面安全关机或 `sudo systemctl halt`，黑屏后静候 10 秒再拔电。
@@ -305,6 +305,7 @@ thinksmart-homeview/
 │       ├── routers/                       # system / weather / photos / ha / music / voice 路由
 │       └── services/
 │           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
+│           ├── echo_cancellation.py       # 独立 parec 扬声器 monitor 订阅与 SpeexDSP 软件 AEC
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
 │           ├── voice_agent.py             # 无状态元数据语音意图执行器（Function Calling + TTL 上下文缓存）
 │           ├── voice_listener.py          # 常驻 2ch 采音流、800ms 预卷按需连 ASR 与语音取消/打断生命周期管理
@@ -325,7 +326,7 @@ thinksmart-homeview/
 │       ├── api/client.ts                  # 同源 REST (GET/POST/PUT/PATCH/Upload) / WS 客户端
 │       ├── stores/                        # app.ts（系统底座/WS） / music.ts（播放与歌单） / photos.ts（相框相册）
 │       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
-│       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退引擎)
+│       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退) / coverThumbnail.ts (封面缩略图)
 │       ├── components/                    # AmbientCoverBackdrop / NavRail / PhotoFrameCanvas / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
 │       │   ├── music/                     # MusicSidebar / MusicTrackList / MusicDock 子组件
 │       │   └── settings/                  # 9 个职责单一的独立设置分栏子组件
@@ -335,7 +336,8 @@ thinksmart-homeview/
     ├── greetd/config.toml                 # tty1 自动登录拉起 launch-sway.sh
     ├── sway/config                        # DSI-1 270° 横屏、触控坐标映射与物理音量键联动
     ├── kiosk/launch-sway.sh               # 冷开机等待 /dev/dri/card0
-    ├── kiosk/launch-kiosk.py              # FD506 GPU 渲染启动与软件回退守护
+    ├── kiosk/ensure-sway-inputs.sh        # 冷开机核验并补发触摸屏/GPIO 输入设备 udev 事件
+    ├── kiosk/launch-kiosk.py              # FD506 GPU 渲染启动、日志限额与软件回退守护
     ├── kiosk/thinksmart-kiosk.py          # GTK4 + WebKitGTK 6.0 全屏 Wayland Kiosk 启动器
     ├── systemd/thinksmart-backend.service # FastAPI 用户级后台服务（等待内置 Source 就绪）
     ├── systemd/tas5782m-preinit.service   # 开机 1s 静音 S16LE 功放预热（消除开机播报 "Left"）
@@ -357,6 +359,7 @@ thinksmart-homeview/
         ├── activate-kiosk.sh              # 安全验证并从原桌面切换到 Sway + WebKitGTK 6.0 Kiosk
         ├── purge-kde-safe.sh              # 卸载 KDE/SDDM 并执行重启前防失联/防黑屏强制门禁校验
         ├── enable-usb-ncm.sh              # 将 USB 急救网卡切为 macOS 原生 CDC ECM/NCM (172.16.42.1)
+        ├── wifi-watchdog.sh               # 每 90s 网关保活与 ath10k_sdio 假死自愈探测脚本
         └── m0-smoke-test.sh               # 真机硬件与环境一键自检脚本
 ```
 

@@ -3,6 +3,9 @@ from collections import deque
 from contextlib import asynccontextmanager
 import logging
 import platform
+import re
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -10,6 +13,7 @@ from app.config import AppConfig, config_store, resolve_dashscope_host
 from app.services.asr_client import asr_client
 from app.services.audio_frontend import AudioFrontend, SAMPLE_RATE
 from app.services.capability_registry import capability_registry
+from app.services.echo_cancellation import CapturedAudio, SpeakerEchoCancellation
 from app.services.ha_client import ha_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
@@ -30,6 +34,7 @@ PRE_ROLL_BLOCKS = 8  # 800 ms for the denoiser and speech detector to recognize 
 MAX_UTTERANCE_BLOCKS = 100  # 10.0 s hard cap
 END_SILENCE_BLOCKS = 8  # 0.15 s Silero hangover + 0.8 s = ~0.95 s crisp endpoint
 START_TIMEOUT_BLOCKS = 50  # 5.0 s waiting for user speech
+_MEANINGFUL_TEXT_RE = re.compile(r"[\w\u4e00-\u9fff]")
 
 try:
     import numpy as np  # type: ignore
@@ -52,11 +57,33 @@ def _kws_signature(cfg: AppConfig) -> tuple[Any, ...]:
     return (vc.enabled, vc.kws_enabled, vc.wake_word, vc.wake_word_pinyin, vc.kws_threshold, vc.kws_model_dir)
 
 
+AEC_RECHECK_SECONDS = 10.0
+NATIVE_SINK_PREFIX = "alsa_output.platform-c051000."
+
+
+def _native_aec_output() -> bool:
+    device = config_store.config.music.audio_device.lower()
+    return device == "pipewire" or NATIVE_SINK_PREFIX in device
+
+
+def _aec_reference_sink() -> str | None:
+    if not config_store.config.voice.aec_enabled or platform.system() != "Linux" or not _native_aec_output():
+        return None
+    try:
+        sink = subprocess.run(
+            ["pactl", "get-default-sink"], capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.strip()
+        if sink.startswith(NATIVE_SINK_PREFIX):
+            return sink
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def _select_input_device_and_channels() -> tuple[int | None, int, bool]:
     """Returns (device_idx, channels, using_aec_mic). Prefers 2ch PipeWire ALSA bridge on Linux.
 
-    PipeWire echo-cancel is intentionally disabled on ThinkSmart View (Qualcomm q6asm-dai),
-    so using_aec_mic stays False unless explicitly overridden in tests or future AEC hardware.
+    Software AEC is applied after capture; keep the native PCM open.
     """
     if not HAS_SOUNDDEVICE:
         return None, 1, False
@@ -98,11 +125,13 @@ def _select_input_device_and_channels() -> tuple[int | None, int, bool]:
     return None, 1, False
 
 
-def _make_drop_oldest_callback(loop: asyncio.AbstractEventLoop, audio_q: asyncio.Queue[Any]):
+def _make_drop_oldest_callback(loop: asyncio.AbstractEventLoop, audio_q: asyncio.Queue[Any], timestamped: bool = False):
     """Thread-safe sounddevice callback that drops oldest frame on overflow instead of raising QueueFull."""
 
     def _cb(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
         frame = indata.copy()
+        if timestamped:
+            frame = CapturedAudio(frame, time.monotonic())
 
         def _enqueue() -> None:
             if audio_q.full():
@@ -179,7 +208,7 @@ def _should_end_utterance(speech_started: bool, silence_blocks: int, total_block
 
 
 class VoiceListener:
-    """Single owner of voice session lifecycle: 2ch PipeWire AEC -> Dual-Channel KWS -> Wake-Word DOA Lock ->
+    """Single owner of voice session lifecycle: 2ch native capture + software AEC -> Dual-Channel KWS -> Wake-Word DOA Lock ->
     Dual-Mic Beamforming + GTCRN ENC + Silero VAD -> Pre-roll lazy Bailian Streaming ASR + AEC-guarded Barge-in."""
 
     def __init__(self) -> None:
@@ -192,6 +221,10 @@ class VoiceListener:
         self._kws_running: bool = False
         self._kws_error: str = ""
         self._using_aec_mic: bool = False
+        self._aec_route_changed = asyncio.Event()
+        self._echo: SpeakerEchoCancellation | None = None
+        self._next_aec_check = 0.0
+        self._capture_channels = 2
 
         self._response_task: asyncio.Task[dict[str, Any]] | None = None
         self._manual_trigger_event: asyncio.Event = asyncio.Event()
@@ -201,6 +234,10 @@ class VoiceListener:
         self._last_capture: dict[str, Any] = {"state": "idle", "frames": 0, "speech_frames": 0, "input_rms_max": 0.0, "processed_rms_max": 0.0}
 
     async def on_config_updated(self, prev: AppConfig, saved: AppConfig) -> None:
+        if (prev.voice.aec_enabled, prev.music.audio_device) != (
+            saved.voice.aec_enabled, saved.music.audio_device
+        ):
+            self._aec_route_changed.set()
         if (saved.voice.mic_distance_m, saved.voice.vad_threshold) != (
             prev.voice.mic_distance_m,
             prev.voice.vad_threshold,
@@ -208,6 +245,43 @@ class VoiceListener:
             await self.sync_frontend_config()
         if _kws_signature(saved) != _kws_signature(prev):
             await self.restart_kws_daemon()
+
+    async def _close_aec(self) -> None:
+        echo, self._echo = self._echo, None
+        self._using_aec_mic = False
+        if echo is not None:
+            await echo.close()
+
+    async def _clean_capture_frame(self, frame: Any) -> Any:
+        if not isinstance(frame, CapturedAudio):
+            return frame
+        now = time.monotonic()
+        if now >= self._next_aec_check or self._aec_route_changed.is_set():
+            self._next_aec_check = now + AEC_RECHECK_SECONDS
+            self._aec_route_changed.clear()
+            sink = await asyncio.to_thread(_aec_reference_sink)
+            if self._echo is not None and (
+                self._echo.sink != sink or self._echo.task.done()
+                or now - self._echo.last_reference_at > 2.0
+            ):
+                await self._close_aec()
+            if sink and self._echo is None:
+                try:
+                    self._echo = SpeakerEchoCancellation(sink, self._capture_channels)
+                    self._echo.start()
+                    logger.info("Started software AEC for %s", sink)
+                except (OSError, RuntimeError) as exc:
+                    logger.warning("Software AEC unavailable: %s", exc)
+        if self._echo is None:
+            return frame.samples
+        try:
+            output = await self._echo.clean(frame)
+        except Exception:
+            logger.exception("AEC reference processing failed; keeping native microphone open")
+            await self._close_aec()
+            return frame.samples
+        self._using_aec_mic = self._echo.active
+        return output
 
     def _resolve_kws_dir(self) -> Path | None:
         raw = config_store.config.voice.kws_model_dir.strip()
@@ -258,10 +332,14 @@ class VoiceListener:
         vc = config_store.config.voice
         if not vc.barge_in_enabled:
             return False, "disabled"
+        if not vc.aec_enabled:
+            return False, "已关闭 AEC，播报期自动抑制防自唤醒"
         if "bluez_output" in config_store.config.music.audio_device.lower():
             return False, "蓝牙音箱模式无 AEC，播报期自动抑制防自唤醒"
+        if not _native_aec_output():
+            return False, "当前音频输出与本机扬声器 AEC 参考不匹配"
         if not self._using_aec_mic:
-            return False, "当前采音设备非 PipeWire AEC，播报期自动抑制防自唤醒"
+            return False, "当前采音无有效扬声器参考，播报期自动抑制防自唤醒"
         return True, ""
 
     def _kws_blocked(self) -> bool:
@@ -363,16 +441,20 @@ class VoiceListener:
 
         try:
             while not self._stop_event.is_set():
+                if stream_task is not None and stream_task.done():
+                    # Surface early ASR failures (bad key / network down / task-failed) immediately.
+                    break
                 try:
                     frame = await asyncio.wait_for(audio_q.get(), timeout=0.25)
                 except asyncio.TimeoutError:
-                    total_blocks += 2
+                    total_blocks += 2.5
                     if speech_started:
-                        silence_blocks += 2
-                    if _should_end_utterance(speech_started, silence_blocks, total_blocks):
+                        silence_blocks += 2.5
+                    if _should_end_utterance(speech_started, int(silence_blocks), int(total_blocks)):
                         break
                     continue
 
+                frame = await self._clean_capture_frame(frame)
                 enhanced, is_speech = await asyncio.to_thread(
                     self._frontend.process_asr_frame,
                     frame,
@@ -409,7 +491,7 @@ class VoiceListener:
                 elif pcm_bytes:
                     pre_roll.append(pcm_bytes)
 
-                if _should_end_utterance(speech_started, silence_blocks, total_blocks):
+                if _should_end_utterance(speech_started, int(silence_blocks), int(total_blocks)):
                     break
 
             if self._stop_event.is_set():
@@ -448,10 +530,9 @@ class VoiceListener:
         while True:
             while self._listening:
                 await asyncio.sleep(0.1)
-            input_dev, channels, using_aec = await asyncio.to_thread(_select_input_device_and_channels)
-            self._using_aec_mic = using_aec
+            input_dev, channels, _ = await asyncio.to_thread(_select_input_device_and_channels)
             audio_q: asyncio.Queue[Any] = asyncio.Queue(maxsize=40)
-            cb = _make_drop_oldest_callback(loop, audio_q)
+            cb = _make_drop_oldest_callback(loop, audio_q, timestamped=True)
 
             try:
                 async with _open_input_stream(
@@ -464,11 +545,16 @@ class VoiceListener:
                 ):
                     # Qualcomm capture controls may reset when the native microphone opens.
                     await hardware_service.ensure_builtin_microphone()
+                    self._capture_channels = channels
+                    self._next_aec_check = 0.0
                     self._kws_error = ""
                     self._kws_running = True
+                    self._frontend.reset_kws_context()
                     kws_streams = [spotter.create_stream(), spotter.create_stream()]
                     kws_mode = config_store.config.voice.kws_input_mode
                     kws_suppressed = False
+                    last_frame_at = loop.time()
+                    logger.info("KWS native capture: %dch", channels)
 
                     while True:
                         vc = config_store.config.voice
@@ -484,29 +570,34 @@ class VoiceListener:
                             await self._handle_utterance_in_stream(
                                 audio_q, kws_streams, spotter, wake_label="", result_future=fut
                             )
+                            last_frame_at = loop.time()
                             continue
 
+                        try:
+                            frame = await asyncio.wait_for(audio_q.get(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            if loop.time() - last_frame_at > 3.0:
+                                raise RuntimeError("麦克风采音流超过 3 秒未返回音频")
+                            continue
+                        last_frame_at = loop.time()
+                        frame = await self._clean_capture_frame(frame)
                         if self._kws_blocked():
                             if not kws_suppressed:
                                 for stream in kws_streams:
                                     spotter.reset_stream(stream)
                                 self._frontend.reset_kws_context()
                                 kws_suppressed = True
-                            await asyncio.sleep(0.1)
-                            self._drain_queue(audio_q)
                             continue
                         kws_suppressed = False
 
-                        try:
-                            frame = await asyncio.wait_for(audio_q.get(), timeout=0.25)
-                        except asyncio.TimeoutError:
-                            continue
-
-                        kws_inputs = self._frontend.prepare_kws_streams(frame, mode=vc.kws_input_mode)
+                        kws_inputs = await asyncio.to_thread(
+                            self._frontend.prepare_kws_streams, frame, vc.kws_input_mode
+                        )
                         detected = await asyncio.to_thread(_decode_kws_streams, spotter, kws_streams, kws_inputs)
                         if detected and not self._manual_trigger_event.is_set() and not self._listening and not self._kws_blocked():
                             logger.info("Wake word detected: %s", detected)
                             await self._handle_utterance_in_stream(audio_q, kws_streams, spotter, wake_label=detected)
+                            last_frame_at = loop.time()
             except asyncio.CancelledError:
                 self._kws_running = False
                 self._resolve_manual_future({"ok": False, "error": "语音监听已取消"})
@@ -516,7 +607,10 @@ class VoiceListener:
                 self._kws_error = str(exc)
                 self._resolve_manual_future({"ok": False, "error": f"音频流异常：{exc}"})
                 logger.warning("KWS audio stream error: %s", exc)
-                await asyncio.sleep(3.0)
+            finally:
+                self._kws_running = False
+                await self._close_aec()
+            await asyncio.sleep(3.0)
 
     async def _handle_utterance_in_stream(
         self,
@@ -546,8 +640,10 @@ class VoiceListener:
                 await mpv_player.duck()
                 ducked = True
                 await self.interrupt_active_response()
-                doa = self._frontend.start_asr_session(
-                    beamforming_enabled=vc.beamforming_enabled, lock_from_wake=bool(wake_label),
+                doa = await asyncio.to_thread(
+                    self._frontend.start_asr_session,
+                    vc.beamforming_enabled,
+                    bool(wake_label),
                 )
                 if wake_label:
                     logger.info("Wake-Word DOA locked: %s", doa)
@@ -556,8 +652,10 @@ class VoiceListener:
             if wake_label:
                 await hardware_service.wake_screen()
             if not self._barge_in_state()[0]:
-                await tts_service.wait_for_echo_tail()
-                self._drain_queue(audio_q)
+                await tts_service.wait_for_echo_tail(self._stop_event)
+            self._drain_queue(audio_q)
+            if self._stop_event.is_set():
+                return
             if wake_label:
                 ack_text = vc.wake_ack_text.strip() or "我在哦"
                 await ws_hub.broadcast("voice", {"state": "listening", "text": ack_text, "reply": "", "actions": []})
@@ -639,9 +737,10 @@ class VoiceListener:
             await mpv_player.unduck()
 
     async def _broadcast_failure(self, exc: Exception) -> dict[str, Any]:
-        reply = f"语音识别失败：{exc}"
+        detail = str(exc).strip() or ("请求超时" if isinstance(exc, TimeoutError) else type(exc).__name__)
+        reply = f"语音识别失败：{detail}"
         await ws_hub.broadcast("voice", {"state": "done", "text": "", "reply": reply, "actions": []})
-        return {"ok": False, "error": str(exc), "reply": reply}
+        return {"ok": False, "error": detail, "reply": reply}
 
     def get_status(self) -> dict[str, Any]:
         vc = config_store.config.voice
@@ -671,6 +770,16 @@ class VoiceListener:
                     barge_in_active=barge_in_active,
                     barge_in_suppressed_reason=suppressed_reason,
                 ),
+                "aec_enabled": vc.aec_enabled,
+                "aec_diagnostics": {
+                    "processed_blocks": self._echo.processed_blocks,
+                    "alignment_resets": self._echo.alignment_resets,
+                    "echo_lag_ms": round(self._echo.echo_lag_samples * 1000 / SAMPLE_RATE, 1) if self._echo.echo_lag_samples is not None else None,
+                    "echo_correlation": round(self._echo.echo_correlation, 3) if self._echo.echo_correlation is not None else None,
+                    "processing_ms": round(self._echo.processing_ms, 2),
+                    "render_active_energy_ratio_db": self._echo.last_energy_ratio_db,
+                } if self._echo is not None else None,
+                "aec_active": vc.aec_enabled and self._using_aec_mic and (self._kws_running or self._listening),
                 "quiet_barge_in_active": vc.enabled and vc.barge_in_enabled and self._kws_running,
             },
         }
@@ -690,7 +799,7 @@ class VoiceListener:
     async def _run_transcript_pipeline(self, text: str, play_asr_ack: bool = True) -> dict[str, Any]:
         """Shared post-ASR execution pipeline: fast-path direct run or parallel asr_ack + LLM + interruptible TTS."""
         cleaned = text.strip()
-        if not cleaned:
+        if not cleaned or not _MEANINGFUL_TEXT_RE.search(cleaned):
             return await self._dismiss_silently()
 
         is_fast = capability_registry.match_fast_path(cleaned, ha_configured=ha_client.is_configured()) is not None
@@ -780,6 +889,7 @@ class VoiceListener:
             await ws_hub.broadcast("voice", {"state": "listening", "text": partial_text, "reply": "", "actions": []})
 
         response_spawned = False
+        capture_finished = False
         ducked = False
         try:
             async with self._session_lock:
@@ -788,13 +898,16 @@ class VoiceListener:
                 await mpv_player.duck()
                 ducked = True
                 await self.interrupt_active_response()
-                self._frontend.start_asr_session(beamforming_enabled=vc.beamforming_enabled, lock_from_wake=False)
+                await asyncio.to_thread(self._frontend.start_asr_session, vc.beamforming_enabled, False)
             if self._stop_event.is_set():
                 return {"ok": False, "interrupted": True}
             if not self._barge_in_state()[0]:
-                await tts_service.wait_for_echo_tail()
-            input_dev, channels, using_aec = await asyncio.to_thread(_select_input_device_and_channels)
-            self._using_aec_mic = using_aec
+                await tts_service.wait_for_echo_tail(self._stop_event)
+            if self._stop_event.is_set():
+                return {"ok": False, "interrupted": True}
+            input_dev, channels, _ = await asyncio.to_thread(_select_input_device_and_channels)
+            if self._stop_event.is_set():
+                return {"ok": False, "interrupted": True}
             await ws_hub.broadcast("voice", {"state": "listening", "text": "本机麦克风聆听中，请说话…", "reply": "", "actions": []})
             async with _open_input_stream(
                 device=input_dev,
@@ -802,11 +915,15 @@ class VoiceListener:
                 channels=channels,
                 dtype="float32",
                 blocksize=BLOCK_SAMPLES,
-                callback=_make_drop_oldest_callback(loop, audio_q),
+                callback=_make_drop_oldest_callback(loop, audio_q, timestamped=True),
             ):
                 await hardware_service.ensure_builtin_microphone()
+                self._capture_channels = channels
+                self._next_aec_check = 0.0
                 speech_started, stream_task = await self._capture_utterance(audio_q, _on_partial)
+            await self._close_aec()
             self._listening = False
+            capture_finished = True
             if self._stop_event.is_set():
                 if stream_task:
                     stream_task.cancel()
@@ -821,7 +938,9 @@ class VoiceListener:
         except Exception as exc:
             return await self._broadcast_failure(exc)
         finally:
-            self._listening = False
+            if not capture_finished:
+                await self._close_aec()
+                self._listening = False
             if not response_spawned and ducked:
                 await mpv_player.unduck()
 

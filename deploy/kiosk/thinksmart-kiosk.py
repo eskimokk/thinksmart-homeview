@@ -84,7 +84,12 @@ class KioskApp(Gtk.Application):
         win.fullscreen()
 
         data_dir = Path.home() / ".local" / "share" / "thinksmart-kiosk" / "data"
-        cache_dir = Path.home() / ".cache" / "thinksmart-kiosk"
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        cache_dir = (
+            Path(runtime_dir) / "thinksmart-kiosk-cache"
+            if runtime_dir and Path(runtime_dir).is_dir()
+            else Path.home() / ".cache" / "thinksmart-kiosk"
+        )
         data_dir.mkdir(parents=True, exist_ok=True)
         cache_dir.mkdir(parents=True, exist_ok=True)
 

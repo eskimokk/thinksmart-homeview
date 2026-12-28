@@ -1,9 +1,28 @@
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 import yaml
 
 CAPABILITIES_PATH = Path(__file__).resolve().parent.parent.parent / "voice_capabilities.yaml"
+
+
+def _parse_percent(value: str) -> int | None:
+    if value.isdecimal():
+        percent = int(value)
+    else:
+        digits = "零一二三四五六七八九"
+        value = value.replace("〇", "零").replace("两", "二")
+        if value == "一百":
+            percent = 100
+        elif re.fullmatch(r"[一二三四五六七八九]?十[一二三四五六七八九]?", value):
+            tens, units = value.split("十")
+            percent = (digits.index(tens) if tens else 1) * 10 + (digits.index(units) if units else 0)
+        elif all(digit in digits for digit in value) and value:
+            percent = int("".join(str(digits.index(digit)) for digit in value))
+        else:
+            return None
+    return percent if 0 <= percent <= 100 else None
 
 
 class CapabilityRegistry:
@@ -102,12 +121,23 @@ class CapabilityRegistry:
 
     def match_fast_path(self, text: str, ha_configured: bool = False) -> tuple[str, dict[str, Any]] | None:
         self.reload()
-        cleaned = re.sub(r"[，。！？、,.!? ]+", "", text.strip())
+        cleaned = unicodedata.normalize("NFKC", text.strip())
+        cleaned = re.sub(r"[\s，。！？、,!?]+|(?<!\d)\.|\.(?!\d)", "", cleaned)
+        cleaned = re.sub(r"^(?:请问|请你|请|麻烦你|麻烦|帮我|给我|能不能|可以)+", "", cleaned)
+        cleaned = re.sub(r"(?:一下|吧|啊|呀|哦|呢|呗)+$", "", cleaned)
         for cap_id, pattern, args, enabled_when in self._compiled_fast_paths:
             if not self._is_enabled(enabled_when, ha_configured):
                 continue
-            if pattern.search(cleaned):
-                return cap_id, dict(args)
+            match = pattern.fullmatch(cleaned)
+            if match is None:
+                continue
+            resolved = dict(args)
+            if (value := match.groupdict().get("percent")) is not None:
+                percent = _parse_percent(value)
+                if percent is None:
+                    continue
+                resolved["percent"] = percent
+            return cap_id, resolved
         return None
 
 

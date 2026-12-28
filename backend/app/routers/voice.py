@@ -1,12 +1,12 @@
-from fastapi import APIRouter, Body, Depends, File, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.routers.system import verify_lan_pin
-from app.services.tts_service import tts_service
 from app.services.voice_agent import voice_agent
 from app.services.voice_listener import voice_listener
 
 router = APIRouter()
+MAX_VOICE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cap to protect 2 GB RAM
 
 
 class WakeAckPayload(BaseModel):
@@ -68,4 +68,10 @@ async def stop_local_listen():
 @router.post("/audio", dependencies=[Depends(verify_lan_pin)])
 async def upload_voice_audio(file: UploadFile = File(...)):
     """Accept 16kHz WAV audio recorded by the browser/phone microphone, transcribe, and execute."""
-    return await voice_listener.handle_uploaded_wav(await file.read())
+    try:
+        raw = await file.read(MAX_VOICE_UPLOAD_BYTES + 1)
+    finally:
+        await file.close()
+    if len(raw) > MAX_VOICE_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="音频文件过大（最大 10 MB）")
+    return await voice_listener.handle_uploaded_wav(raw)

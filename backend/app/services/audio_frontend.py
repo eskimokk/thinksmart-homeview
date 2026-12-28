@@ -2,7 +2,8 @@
 
 Pipeline (per DESIGN.md §3.4):
   1. PipeWire ALSA bridge captures 2ch (FL/FR) preserving inter-mic TDOA from the built-in DMICs
-     (WirePlumber locks S16LE / 48 kHz / 2ch; legacy PipeWire echo-cancel is disabled on q6asm-dai).
+     (WirePlumber locks S16LE / 48 kHz / 2ch; legacy PipeWire echo-cancel is disabled on q6asm-dai; software AEC processes the raw frames
+     with a native speaker-monitor reference before this frontend).
   2. Idle/KWS path: 1.0s 2ch ring buffer + light far-field AGC -> KWS (dual_channel / mono / broadside)
      WITHOUT adaptive beamforming or neural ENC (avoids cold-start mis-steering & idle CPU burn).
   3. On wake-word hit: Wake-Word DOA Lock runs GCC-PHAT on the 1.0s 2ch ring buffer snapshot to lock
@@ -150,8 +151,10 @@ class DualMicBeamformer:
         self.fft_size = fft_size
         self.hop_size = fft_size // 2
         self.tracking_stride = max(1, int(tracking_stride))
-        self._window = np.hanning(fft_size).astype(np.float32)
-        self._ola_norm = float(np.sum(self._window**2) / self.hop_size) or 1.0
+        # Periodic sqrt(Hann) satisfies exact COLA at 50% overlap (w^2[n] + w^2[n+hop] == 1.0),
+        # eliminating the 6 dB 125 Hz AM ripple caused by Hann^2 analysis+synthesis.
+        self._window = np.sqrt(np.hanning(fft_size + 1)[:-1]).astype(np.float32)
+        self._ola_norm = 1.0
         self._stft_omega = (2.0 * np.pi * np.fft.rfftfreq(fft_size, d=1.0)).astype(np.float32)
 
         self.max_tau_samples = (self.mic_distance_m / SPEED_OF_SOUND) * self.sample_rate
@@ -468,8 +471,9 @@ class AudioFrontend:
         self.beamformer = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=mic_distance_m)
         self.kws_agc_l = SoftFarFieldAGC(target_rms=0.07, max_gain=4.0, noise_floor=0.0008)
         self.kws_agc_r = SoftFarFieldAGC(target_rms=0.07, max_gain=4.0, noise_floor=0.0008)
-        # A short command can finish before the default slow gain increase catches up.
-        self.asr_agc = SoftFarFieldAGC(target_rms=0.08, max_gain=16.0, noise_floor=0.0006, release=0.65)
+        # Keep attack faster than release so loud speech onset clamps quickly without clipping,
+        # while still lifting 5m quiet speech (rms ~0.001) at capture start for Silero VAD.
+        self.asr_agc = SoftFarFieldAGC(target_rms=0.08, max_gain=16.0, noise_floor=0.0006, attack=0.65, release=0.45)
         self.denoiser = StreamingGTCRNDenoiser(model_path=gtcrn_model)
         self.vad = FarFieldVAD(model_path=vad_model, threshold=vad_threshold)
 
@@ -535,8 +539,14 @@ class AudioFrontend:
         """Process one capture chunk through Dual-Mic Beamformer -> Far-Field AGC -> GTCRN ENC -> Silero VAD."""
         with self._lock:
             arr = np.asarray(frame, dtype=np.float32)
+            self.input_channels = int(arr.shape[1]) if arr.ndim == 2 else 1
             if arr.ndim == 2 and arr.shape[1] >= 2 and beamforming_enabled:
                 mono = self.beamformer.process_chunk(arr[:, :2], enable_tracking=True)
+                self.last_doa_info = {
+                    "delay_samples": round(self.beamformer.locked_delay_samples, 2),
+                    "doa_deg": self.beamformer.locked_doa_deg,
+                    "confidence": round(self.beamformer.last_confidence, 2),
+                }
             elif arr.ndim == 2:
                 mono = arr[:, 0]
             else:

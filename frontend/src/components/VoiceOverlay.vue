@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { Keyboard, Mic, Radio, Send, Sparkles, Square, X } from "lucide-vue-next";
 import { apiPost, apiUpload } from "../api/client";
 import { useAppStore } from "../stores/app";
@@ -10,8 +10,10 @@ const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
 const showControls = ref(false);
 const stageInsets = ref({ left: 0, right: 0 });
+let sessionGen = 0;
 
-function syncStageInsets() {
+async function syncStageInsets() {
+  await nextTick();
   if (store.vinylPlayerOpen) {
     stageInsets.value = { left: 0, right: 0 };
     return;
@@ -87,7 +89,7 @@ watch(
   () => store.voice.visible,
   (visible) => {
     if (visible) {
-      syncStageInsets();
+      void syncStageInsets();
       showControls.value = store.voice.state === "listening" && !store.voice.text && recordingMode.value === "none";
     } else {
       showControls.value = false;
@@ -95,8 +97,8 @@ watch(
   },
 );
 
-watch(() => store.vinylPlayerOpen, () => {
-  if (store.voice.visible) syncStageInsets();
+watch([() => store.vinylPlayerOpen, () => store.screenOn], () => {
+  if (store.voice.visible && store.screenOn) void syncStageInsets();
 });
 
 watch(
@@ -200,6 +202,7 @@ function cleanupBrowserMic() {
 }
 
 async function finishBrowserRecording(sendAudio: boolean) {
+  const gen = sessionGen;
   const sampleRate = audioCtx?.sampleRate || 48000;
   const chunks = pcmChunks;
   pcmChunks = [];
@@ -228,6 +231,7 @@ async function finishBrowserRecording(sendAudio: boolean) {
       reply?: string;
       actions?: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
     }>("/api/voice/audio", form);
+    if (gen !== sessionGen) return;
     if (data.silent_dismiss) {
       store.closeVoiceOverlay();
       return;
@@ -240,6 +244,7 @@ async function finishBrowserRecording(sendAudio: boolean) {
     });
     await store.refreshSystemInfo();
   } catch (err) {
+    if (gen !== sessionGen) return;
     store.setVoiceState({
       state: "done",
       text: "",
@@ -258,8 +263,14 @@ async function toggleBrowserMic() {
     recordingMode.value = "none";
   }
 
+  const gen = ++sessionGen;
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (gen !== sessionGen) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    mediaStream = stream;
     audioCtx = new AudioContext();
     if (!audioCtx.audioWorklet) {
       throw new Error("当前浏览器不支持 AudioWorklet 录音");
@@ -269,6 +280,10 @@ async function toggleBrowserMic() {
       await audioCtx.audioWorklet.addModule(workletUrl);
     } finally {
       URL.revokeObjectURL(workletUrl);
+    }
+    if (gen !== sessionGen) {
+      cleanupBrowserMic();
+      return;
     }
 
     const source = audioCtx.createMediaStreamSource(mediaStream);
@@ -287,7 +302,7 @@ async function toggleBrowserMic() {
 
     const sampleRate = audioCtx.sampleRate;
     workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
-      if (recordingMode.value !== "browser") return;
+      if (gen !== sessionGen || recordingMode.value !== "browser") return;
       const data = ev.data;
       if (!data || !data.length) return;
       pcmChunks.push(data);
@@ -317,6 +332,7 @@ async function toggleBrowserMic() {
   } catch (err) {
     cleanupBrowserMic();
     recordingMode.value = "none";
+    if (gen !== sessionGen) return;
     store.setVoiceState({
       state: "done",
       reply: `无法打开浏览器麦克风：${err instanceof Error ? err.message : "请检查权限或使用本机直录"}`,
@@ -334,18 +350,21 @@ async function triggerDeviceMic() {
     await finishBrowserRecording(false);
   }
 
+  const gen = ++sessionGen;
   recordingMode.value = "device";
   showControls.value = false;
   store.setVoiceState({ state: "listening", text: "请说话…" });
   try {
     const res = await apiPost<{ ok?: boolean; error?: string; interrupted?: boolean; silent_dismiss?: boolean }>("/api/voice/listen/start");
+    if (gen !== sessionGen) return;
     if (res.ok === false && res.error && !res.interrupted && !res.silent_dismiss) {
       store.setVoiceState({ state: "done", reply: res.error });
     }
   } catch (err) {
+    if (gen !== sessionGen) return;
     store.setVoiceState({ state: "done", reply: err instanceof Error ? err.message : "录音失败" });
   } finally {
-    recordingMode.value = "none";
+    if (gen === sessionGen) recordingMode.value = "none";
   }
 }
 
@@ -373,6 +392,7 @@ async function submitCommand(text?: string) {
 }
 
 function handleClose() {
+  sessionGen += 1;
   if (recordingMode.value === "browser") {
     void finishBrowserRecording(false);
   } else {
@@ -473,13 +493,14 @@ onUnmounted(() => {
               <span class="siri-think-dot siri-think-dot-3" />
             </div>
 
-            <!-- Subtle Keyboard Toggle (shown when controls expanded or manual open) + Close -->
+            <!-- Subtle Keyboard Toggle (always reachable unless thinking) + Close -->
             <button
-              v-if="showControls"
+              v-if="!isThinking"
               type="button"
-              @click="showControls = false"
-              title="收起键盘"
-              class="siri-icon-btn siri-icon-btn-active flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
+              @click="showControls = !showControls"
+              :title="showControls ? '收起快捷控制' : '展开快捷指令与键盘'"
+              class="siri-icon-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
+              :class="showControls ? 'siri-icon-btn-active' : ''"
             >
               <Keyboard :size="17" />
             </button>

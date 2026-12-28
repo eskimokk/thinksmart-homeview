@@ -38,12 +38,12 @@ async def music_status():
     }
 
 
-@router.get("/qr/new")
+@router.get("/qr/new", dependencies=[Depends(verify_lan_pin)])
 async def qr_new():
     return await asyncio.to_thread(netease_service.create_qr_login)
 
 
-@router.get("/qr/check")
+@router.get("/qr/check", dependencies=[Depends(verify_lan_pin)])
 async def qr_check(unikey: str = Query(...)):
     result = await asyncio.to_thread(netease_service.check_qr_login, unikey)
     if result.get("logged_in"):

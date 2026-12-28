@@ -31,6 +31,7 @@ export interface AppConfig {
     wake_word_pinyin: string;
     kws_threshold: number;
     kws_input_mode: "dual_channel" | "mono" | "broadside";
+    aec_enabled: boolean;
     beamforming_enabled: boolean;
     mic_distance_m: number;
     enc_enabled: boolean;
@@ -202,13 +203,40 @@ export function getWsUrl(): string {
   return `${protocol}//${window.location.host}/ws${qs}`;
 }
 
-async function request<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
-  const resp = await fetch(path, {
-    method,
-    cache: "no-store",
-    headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+const DEFAULT_TIMEOUT_MS = 15000;
+const UPLOAD_TIMEOUT_MS = 60000;
+
+async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("请求超时，请检查网络连接");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function request<T>(
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const resp = await fetchWithTimeout(
+    path,
+    {
+      method,
+      cache: "no-store",
+      headers: buildAuthHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    },
+    timeoutMs,
+  );
   if (!resp.ok) throw await responseError(resp, method, path);
   return resp.json() as Promise<T>;
 }
@@ -241,8 +269,8 @@ export function requireOperationSuccess(result: OperationResult, fallback: strin
   }
 }
 
-export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
-  const resp = await fetch(path, { method: "POST", headers: buildAuthHeaders(), body: form });
+export async function apiUpload<T>(path: string, form: FormData, timeoutMs = UPLOAD_TIMEOUT_MS): Promise<T> {
+  const resp = await fetchWithTimeout(path, { method: "POST", headers: buildAuthHeaders(), body: form }, timeoutMs);
   if (!resp.ok) throw await responseError(resp, "POST", path);
   return resp.json() as Promise<T>;
 }

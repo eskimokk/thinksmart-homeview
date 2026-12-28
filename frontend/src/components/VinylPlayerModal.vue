@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Heart,
   ListMusic,
+  LoaderCircle,
   Pause,
   Play,
   Repeat,
@@ -13,6 +14,7 @@ import {
   SkipForward,
   Sparkles,
   Volume2,
+  X,
 } from "lucide-vue-next";
 import { usePlayerControls } from "../composables/usePlayerControls";
 import { findDemoTrack } from "../data/musicPreview";
@@ -35,7 +37,7 @@ const activeLyricIndex = computed(() => {
   if (!playerVisible.value) return -1;
   const lines = store.currentLyrics;
   if (!lines.length) return -1;
-  const pos = store.music.position;
+  const pos = positionForDisplay.value;
   let active = 0;
   for (let i = 0; i < lines.length; i += 1) {
     if (pos >= lines[i].time) {
@@ -122,7 +124,7 @@ const currentTags = computed(() => {
             <svg
               viewBox="0 0 140 160"
               class="pointer-events-none absolute top-3 left-1/2 h-40 w-36 origin-[16px_4px] -translate-x-4 transition-transform duration-500 ease-out"
-              :style="{ transform: store.music.is_playing ? 'rotate(-7deg)' : 'rotate(-34deg)' }"
+              :style="{ transform: store.displayPlaying ? 'rotate(-7deg)' : 'rotate(-34deg)' }"
             >
               <path
                 d="M 16 4 C 18 52, 28 84, 72 118"
@@ -211,23 +213,25 @@ const currentTags = computed(() => {
             </button>
           </div>
 
-          <!-- Panel 1: Synced Scrolling Lyrics -->
+          <!-- Panel 1: Synced Scrolling Lyrics (GPU transform scale + opacity, zero layout reflow) -->
           <div
             v-if="rightPanel === 'lyrics'"
             ref="lyricContainer"
-            class="lyric-mask relative mt-4 h-[350px] overflow-y-auto pr-4"
+            class="lyric-mask relative mt-4 min-h-0 flex-1 overflow-y-auto pr-4"
           >
-            <div v-if="store.currentLyrics.length" class="space-y-4 py-16">
+            <div v-if="store.currentLyrics.length" class="space-y-5 py-16">
               <p
                 v-for="(line, idx) in store.currentLyrics"
                 :key="`${line.time}-${idx}`"
+                role="button"
+                tabindex="0"
                 :data-lyric-idx="idx"
                 @click="store.seekPosition(line.time)"
-                class="cursor-pointer transition-all duration-300"
+                class="origin-left cursor-pointer text-[24px] leading-snug font-semibold text-white transition-[transform,opacity] duration-250 ease-out"
                 :class="
                   idx === activeLyricIndex
-                    ? 'text-[34px] font-semibold leading-snug text-white'
-                    : 'text-lg font-normal text-white/45 hover:text-white/70'
+                    ? 'scale-110 opacity-100'
+                    : 'scale-90 opacity-45 hover:opacity-75'
                 "
               >
                 {{ line.text }}
@@ -239,7 +243,7 @@ const currentTags = computed(() => {
           </div>
 
           <!-- Panel 2: Queue -->
-          <div v-else-if="rightPanel === 'queue'" class="mt-4 h-[330px] space-y-2 overflow-y-auto pr-2">
+          <div v-else-if="rightPanel === 'queue'" class="mt-4 min-h-0 flex-1 space-y-2 overflow-y-auto pr-2">
             <button
               v-for="(song, idx) in store.music.queue"
               :key="song.id"
@@ -252,14 +256,15 @@ const currentTags = computed(() => {
                 <p class="truncate text-sm font-medium">{{ song.name }}</p>
                 <p class="truncate text-xs text-white/50">{{ song.artists }} · {{ song.album || "单曲" }}</p>
               </div>
-              <span v-if="idx === store.music.queue_index" class="text-xs font-medium text-[#ff6b76]">
+              <LoaderCircle v-if="store.pendingTrackId === song.id" :size="16" class="shrink-0 animate-spin text-[#ff6b76]" />
+              <span v-else-if="idx === store.music.queue_index" class="shrink-0 text-xs font-medium text-[#ff6b76]">
                 正在播放
               </span>
             </button>
           </div>
 
           <!-- Panel 3: Similar Recommendations -->
-          <div v-else class="mt-4 h-[330px] space-y-2 overflow-y-auto pr-2">
+          <div v-else class="mt-4 min-h-0 flex-1 space-y-2 overflow-y-auto pr-2">
             <button
               v-for="song in store.similarTracks"
               :key="song.id"
@@ -279,7 +284,8 @@ const currentTags = computed(() => {
                   <p class="truncate text-xs text-white/55">{{ song.artists }} · {{ song.album || "单曲" }}</p>
                 </div>
               </div>
-              <Play :size="16" class="shrink-0 text-white/70" />
+              <LoaderCircle v-if="store.pendingTrackId === song.id" :size="16" class="shrink-0 animate-spin text-[#ff6b76]" />
+              <Play v-else :size="16" class="shrink-0 text-white/70" />
             </button>
           </div>
         </div>
@@ -287,6 +293,16 @@ const currentTags = computed(() => {
 
       <!-- Bottom Transparent Transport Bar -->
       <footer class="mx-auto w-full max-w-4xl space-y-3 pt-2">
+        <div
+          v-if="store.playError"
+          class="flex items-center justify-between gap-2 rounded-2xl border border-amber-400/35 bg-amber-500/15 px-4 py-2 text-xs text-amber-200"
+        >
+          <span class="truncate">{{ store.playError }}</span>
+          <button type="button" @click="store.clearPlayError()" class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-white/10">
+            <X :size="14" />
+          </button>
+        </div>
+
         <!-- Seekable Progress Line -->
         <div class="flex items-center gap-3">
           <span class="tabular-clock w-11 text-right text-xs text-white/55">
@@ -347,10 +363,12 @@ const currentTags = computed(() => {
           <div class="flex items-center gap-5">
             <button
               type="button"
+              :disabled="store.playbackPending"
               @click="store.prevTrack()"
-              class="flex h-12 w-12 items-center justify-center rounded-full text-white/90 hover:bg-white/10 active:scale-95"
+              class="flex h-12 w-12 items-center justify-center rounded-full text-white/90 hover:bg-white/10 active:scale-95 disabled:opacity-60"
             >
-              <SkipBack :size="24" />
+              <LoaderCircle v-if="store.steppingDirection === 'prev'" :size="20" class="animate-spin" />
+              <SkipBack v-else :size="24" />
             </button>
 
             <button
@@ -358,16 +376,19 @@ const currentTags = computed(() => {
               @click="store.togglePlayPause()"
               class="flex h-14 w-14 items-center justify-center rounded-full bg-[#fc3d49] text-white shadow-lg shadow-[#fc3d49]/30 transition-transform active:scale-95"
             >
-              <Pause v-if="store.displayPlaying" :size="24" />
+              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="22" class="animate-spin" />
+              <Pause v-else-if="store.displayPlaying" :size="24" />
               <Play v-else :size="24" class="translate-x-0.5" />
             </button>
 
             <button
               type="button"
+              :disabled="store.playbackPending"
               @click="store.nextTrack()"
-              class="flex h-12 w-12 items-center justify-center rounded-full text-white/90 hover:bg-white/10 active:scale-95"
+              class="flex h-12 w-12 items-center justify-center rounded-full text-white/90 hover:bg-white/10 active:scale-95 disabled:opacity-60"
             >
-              <SkipForward :size="24" />
+              <LoaderCircle v-if="store.steppingDirection === 'next'" :size="20" class="animate-spin" />
+              <SkipForward v-else :size="24" />
             </button>
           </div>
 

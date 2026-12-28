@@ -15,6 +15,12 @@ const ttsVoicePresets = [
   { id: "Ethan", label: "Ethan · 晨煦", desc: "清澈稳重、阳光暖男" },
 ];
 
+const kwsInputModes: Array<{ value: "mono" | "dual_channel" | "broadside"; label: string }> = [
+  { value: "mono", label: "左麦单路（默认）" },
+  { value: "dual_channel", label: "双麦独立并行" },
+  { value: "broadside", label: "双麦混合 (L+R)/2" },
+];
+
 const regeneratingKind = ref<"" | "wake" | "asr">("");
 
 const voiceStatus = ref<{
@@ -30,6 +36,8 @@ const voiceStatus = ref<{
     enc_active: boolean;
     vad_backend: string;
     kws_input_mode: string;
+    aec_enabled?: boolean;
+    aec_active?: boolean;
     barge_in_enabled: boolean;
     barge_in_active?: boolean;
     quiet_barge_in_active?: boolean;
@@ -199,7 +207,7 @@ onActivated(() => {
         <div>
           <h3 class="font-semibold text-[var(--text-primary)]">2. 远场双麦声学前端与语音打断（Linux 真机 5 米优化）</h3>
           <p class="mt-0.5 text-xs text-[var(--text-muted)]">
-            PipeWire 双麦采集 → 唤醒词 DOA 锁定 → 双麦波束成形 + 相干后滤波 → GTCRN 流式 ENC → Silero VAD。无播报的思考阶段可用唤醒词打断；播报时需手动打断或有效 AEC 链路。
+            PipeWire 双麦采集 → 扬声器参考 AEC → 唤醒词 DOA 锁定 → 双麦波束成形 + 相干后滤波 → GTCRN 流式 ENC → Silero VAD。无播报的思考阶段可用唤醒词打断；播报时需手动打断或有效 AEC 链路。
           </p>
         </div>
         <div v-if="voiceStatus?.audio_frontend" class="flex flex-wrap gap-1.5 text-[16px]">
@@ -211,6 +219,9 @@ onActivated(() => {
           </span>
           <span class="glass-card rounded-full px-2.5 py-0.5 text-[var(--text-secondary)]">
             VAD: {{ voiceStatus.audio_frontend.vad_backend }}
+          </span>
+          <span class="glass-card rounded-full px-2.5 py-0.5" :class="voiceStatus.audio_frontend.aec_active ? 'text-emerald-400' : 'text-[var(--text-muted)]'">
+            AEC: {{ voiceStatus.audio_frontend.aec_active ? "已接入扬声器参考" : voiceStatus.audio_frontend.aec_enabled ? "原始麦克风" : "已关闭" }}
           </span>
           <span v-if="voiceStatus.audio_frontend.beamforming_active" class="glass-card rounded-full px-2.5 py-0.5 text-[var(--accent)]">
             DOA {{ voiceStatus.audio_frontend.locked_doa_deg }}°
@@ -227,6 +238,10 @@ onActivated(() => {
 
       <div class="flex flex-wrap gap-5 text-xs text-[var(--text-secondary)]">
         <label class="flex cursor-pointer items-center gap-2">
+          <input v-model="draft.voice.aec_enabled" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
+          <span>本机扬声器回声消除（含待机唤醒）</span>
+        </label>
+        <label class="flex cursor-pointer items-center gap-2">
           <input v-model="draft.voice.beamforming_enabled" type="checkbox" class="h-4 w-4 accent-[var(--accent)]" />
           <span>双麦阵列波束成形（GCC-PHAT + 相干后滤波）</span>
         </label>
@@ -241,19 +256,27 @@ onActivated(() => {
       </div>
 
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <label class="space-y-1">
+        <div class="space-y-1.5 sm:col-span-3">
           <span class="text-xs text-[var(--text-secondary)]">KWS 唤醒输入模式</span>
-          <select
-            v-model="draft.voice.kws_input_mode"
-            class="glass-card h-11 w-full rounded-xl bg-transparent px-3 text-xs outline-none"
-          >
-            <option value="mono">左麦单路（默认 · 低 CPU）</option>
-            <option value="dual_channel">双麦独立并行（覆盖更广）</option>
-            <option value="broadside">双麦混合单路 (L+R)/2</option>
-          </select>
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="opt in kwsInputModes"
+              :key="opt.value"
+              type="button"
+              @click="draft.voice.kws_input_mode = opt.value"
+              class="glass-card rounded-xl px-3.5 py-2 text-xs font-medium transition-colors"
+              :class="
+                draft.voice.kws_input_mode === opt.value
+                  ? 'glass-card-strong border-[var(--accent)] text-[var(--accent)]'
+                  : 'text-[var(--text-secondary)]'
+              "
+            >
+              {{ opt.label }}
+            </button>
+          </div>
           <span class="block text-xs text-[var(--text-muted)]">只影响待机唤醒；唤醒后仍使用双麦远场识别。</span>
-        </label>
-        <label class="space-y-1">
+        </div>
+        <label class="space-y-1 sm:col-span-1">
           <span class="text-xs text-[var(--text-secondary)]">双麦物理间距（米，默认 0.07）</span>
           <input
             v-model.number="draft.voice.mic_distance_m"
@@ -264,7 +287,7 @@ onActivated(() => {
             class="glass-card h-11 w-full rounded-xl px-3 font-mono text-xs outline-none"
           />
         </label>
-        <label class="space-y-1">
+        <label class="space-y-1 sm:col-span-2">
           <span class="text-xs text-[var(--text-secondary)]">Silero VAD 阈值（5米推荐 0.40-0.45）</span>
           <input
             v-model.number="draft.voice.vad_threshold"
@@ -366,7 +389,7 @@ onActivated(() => {
 
           <button
             type="button"
-            :disabled="regeneratingKind === 'wake'"
+            :disabled="Boolean(regeneratingKind)"
             @click="regenerateAck('wake')"
             class="h-11 shrink-0 rounded-xl bg-[var(--accent)] px-5 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
           >
@@ -386,7 +409,7 @@ onActivated(() => {
 
           <button
             type="button"
-            :disabled="regeneratingKind === 'asr'"
+            :disabled="Boolean(regeneratingKind)"
             @click="regenerateAck('asr')"
             class="h-11 shrink-0 rounded-xl bg-[var(--accent)] px-5 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
           >

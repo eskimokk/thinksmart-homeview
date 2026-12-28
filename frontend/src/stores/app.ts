@@ -61,6 +61,7 @@ const DEFAULT_CONFIG: AppConfig = {
     wake_word_pinyin: "n ǐ h ǎo x iǎo l iú",
     kws_threshold: 0.25,
     kws_input_mode: "mono",
+    aec_enabled: true,
     beamforming_enabled: true,
     mic_distance_m: 0.07,
     enc_enabled: true,
@@ -95,6 +96,7 @@ export const useAppStore = defineStore("app", () => {
   const weather = ref<WeatherState | null>(null);
   const haEnabled = ref<boolean>(false);
   const haEntities = ref<HaEntity[]>([]);
+  const haBusyIds = new Set<string>();
 
   const screenOn = ref<boolean>(true);
   const wsConnected = ref<boolean>(false);
@@ -249,6 +251,11 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function refreshHa() {
+    if (!config.value.home_assistant.enabled) {
+      haEnabled.value = false;
+      haEntities.value = [];
+      return;
+    }
     try {
       const res = await apiGet<{ enabled: boolean; entities: HaEntity[] }>("/api/ha/status");
       haEnabled.value = res.enabled;
@@ -278,10 +285,18 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function toggleHaEntity(entity: HaEntity) {
+    if (haBusyIds.has(entity.entity_id)) return;
+    haBusyIds.add(entity.entity_id);
     const domain = entity.entity_id.split(".")[0];
     const service = entity.state === "on" ? "turn_off" : "turn_on";
-    await apiPost("/api/ha/call", { domain, service, entity_id: entity.entity_id });
-    await refreshHa();
+    try {
+      await apiPost("/api/ha/call", { domain, service, entity_id: entity.entity_id });
+      await refreshHa();
+    } catch {
+      // keep existing state when Home Assistant is temporarily unreachable
+    } finally {
+      haBusyIds.delete(entity.entity_id);
+    }
   }
 
   function clearVoiceHideTimer() {
@@ -427,7 +442,7 @@ export const useAppStore = defineStore("app", () => {
         }
       };
     } catch {
-      reconnectTimer = window.setTimeout(connectWebSocket, 3000);
+      if (lifecycleRunning) reconnectTimer = window.setTimeout(connectWebSocket, 3000);
     }
   }
 
@@ -459,7 +474,8 @@ export const useAppStore = defineStore("app", () => {
 
     weatherTimer = window.setInterval(() => void refreshWeather(), 15 * 60 * 1000);
     haTimer = window.setInterval(() => {
-      void refreshHa();
+      if (!screenOn.value) return;
+      if (config.value.home_assistant.enabled) void refreshHa();
       void refreshSystemInfo();
     }, 15000);
     window.addEventListener("pointerdown", reportDeviceActivity, { passive: true });
@@ -501,6 +517,7 @@ export const useAppStore = defineStore("app", () => {
     ...photoRefs,
     isLiked: musicStore.isLiked,
     toggleLike: musicStore.toggleLike,
+    clearPlayError: musicStore.clearPlayError,
     refreshMusic: musicStore.refreshMusic,
     refreshNetEaseLibrary: musicStore.refreshNetEaseLibrary,
     playTrack: musicStore.playTrack,

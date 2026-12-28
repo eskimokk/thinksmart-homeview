@@ -24,6 +24,8 @@ const store = useAppStore();
 const qrImage = ref("");
 const qrStatus = ref("");
 const qrUnikey = ref("");
+const qrExpired = ref(false);
+const syncing = ref(false);
 let qrPollTimer: number | null = null;
 let qrGeneration = 0;
 let pollingKey = "";
@@ -41,6 +43,7 @@ async function fetchQrCode() {
   stopQrPolling();
   const generation = ++qrGeneration;
   qrUnikey.value = "";
+  qrExpired.value = false;
   qrStatus.value = "正在生成网易云登录二维码…";
   qrImage.value = "";
   try {
@@ -80,12 +83,24 @@ async function checkQrStatus() {
       await store.refreshMusic();
       emit("done");
     } else if (res.code === 800) {
+      qrExpired.value = true;
       stopQrPolling();
     }
   } catch {
     // ignore transient poll error
   } finally {
     if (pollingKey === key) pollingKey = "";
+  }
+}
+
+async function syncAndReturn() {
+  if (syncing.value) return;
+  syncing.value = true;
+  try {
+    await store.refreshMusic();
+    emit("done");
+  } finally {
+    syncing.value = false;
   }
 }
 
@@ -155,10 +170,11 @@ onUnmounted(deactivatePanel);
       <div class="mt-6 flex justify-center gap-3">
         <button
           type="button"
-          @click="store.refreshMusic(); emit('done')"
-          class="h-10 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white"
+          :disabled="syncing"
+          @click="syncAndReturn"
+          class="h-10 rounded-full bg-[#fc3d49] px-5 text-xs font-semibold text-white disabled:opacity-60"
         >
-          {{ returnLabel }}
+          {{ syncing ? "同步中…" : returnLabel }}
         </button>
         <button
           type="button"
@@ -177,8 +193,16 @@ onUnmounted(deactivatePanel);
         {{ qrStatus || "请使用手机网易云音乐 App 扫描下方二维码" }}
       </p>
 
-      <div v-if="qrImage" class="mx-auto mt-5 flex h-52 w-52 items-center justify-center rounded-2xl bg-white p-3 shadow-lg">
-        <img :src="qrImage" alt="网易云登录二维码" class="h-full w-full" />
+      <div v-if="qrImage" class="relative mx-auto mt-5 flex h-52 w-52 items-center justify-center overflow-hidden rounded-2xl bg-white p-3 shadow-lg">
+        <img :src="qrImage" alt="网易云登录二维码" class="h-full w-full transition-opacity" :class="qrExpired ? 'opacity-25' : 'opacity-100'" />
+        <button
+          v-if="qrExpired"
+          type="button"
+          @click="fetchQrCode"
+          class="absolute inset-0 flex items-center justify-center bg-black/55 text-xs font-semibold text-white"
+        >
+          二维码已过期 · 点击刷新
+        </button>
       </div>
 
       <div class="mt-5 flex justify-center gap-3">

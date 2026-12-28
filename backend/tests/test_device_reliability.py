@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
@@ -19,6 +20,71 @@ from app.services.voice_listener import VoiceListener, _open_input_stream
 
 
 class DeviceReliabilityTests(unittest.TestCase):
+    def test_aec_uses_only_native_speaker_monitor(self):
+        from app.services.voice_listener import _aec_reference_sink
+
+        sink = "alsa_output.platform-c051000.sound-card.HiFi__Speaker__sink"
+        with (
+            patch("app.services.voice_listener.platform.system", return_value="Linux"),
+            patch.object(config_store.config.music, "audio_device", "pipewire"),
+            patch.object(config_store.config.voice, "aec_enabled", True),
+        ):
+            for default, expected in ((sink, sink), ("bluez_output.test", None)):
+                with patch("app.services.voice_listener.subprocess.run", return_value=SimpleNamespace(stdout=default)):
+                    self.assertEqual(_aec_reference_sink(), expected)
+
+    def test_speex_preserves_stereo_and_removes_delayed_render(self):
+        from app.services.echo_cancellation import CapturedAudio, SpeexEchoCanceller, SpeakerEchoCancellation, RATE
+        try:
+            canceller = SpeexEchoCanceller(2)
+        except OSError:
+            self.skipTest("libspeexdsp unavailable")
+        rng = np.random.default_rng(44)
+        reference = rng.integers(-10000, 10000, size=(1600 * 100, 2), dtype=np.int16)
+        echo = np.zeros(reference.shape, dtype=np.float32)
+        echo[480:] = reference[:-480].astype(np.float32) / 32768 * [0.08, 0.12]
+        near_end = rng.normal(0, 0.02, echo.shape).astype(np.float32)
+        near_end[:80000] = 0
+        mixed = echo + near_end
+        clean = np.concatenate([canceller.process(mixed[i:i+1600], reference[i:i+1600]) for i in range(0, len(echo), 1600)])
+        self.assertEqual(clean.shape, echo.shape)
+        self.assertTrue(np.all(np.mean(clean[48000:80000]**2, axis=0) < np.mean(echo[48000:80000]**2, axis=0) * 0.25))
+        gain = np.sum(clean[96000:] * near_end[96000:], axis=0) / np.sum(near_end[96000:]**2, axis=0)
+        self.assertTrue(np.all(gain > .85))
+
+        session = SpeakerEchoCancellation("native-speaker", 2)
+        session.reference[:] = reference[:len(session.reference)]
+        session.written = len(session.reference)
+        anchor = RATE * 3
+        lag = 1600
+        mic = session.reference[anchor - RATE * 2 - lag:anchor - lag].mean(axis=1) / 32768
+        session.calibration_frames.extend(mic[i:i+1600].astype(np.float32) for i in range(0, len(mic), 1600))
+        measured, confidence = session._measure_echo_lag(anchor)
+        self.assertEqual(measured, lag)
+        self.assertGreater(confidence, .9)
+
+        async def realign():
+            import time
+            session.task = asyncio.create_task(asyncio.sleep(30))
+            try:
+                now = time.monotonic()
+                session.written = anchor + 1280
+                session.last_reference_at = now
+                session.last_capture_at = now - .1
+                session.cursor = anchor - 1600
+                session.previous_lag = lag
+                session.calibration_frames.pop()
+                stereo = np.repeat(mic[-1600:, None], 2, axis=1).astype(np.float32)
+                cleaned = await session.clean(CapturedAudio(stereo, now))
+                self.assertEqual(cleaned.shape, stereo.shape)
+                self.assertEqual(session.cursor, anchor + 640 - lag)
+                self.assertEqual(session.alignment_resets, 1)
+                self.assertTrue(session.active)
+            finally:
+                await session.close()
+
+        asyncio.run(realign())
+
     def test_kiosk_gpu_environment_and_software_fallback(self):
         kiosk_path = Path(__file__).resolve().parents[2] / "deploy" / "kiosk" / "launch-kiosk.py"
         spec = importlib.util.spec_from_file_location("kiosk_launcher", kiosk_path)
@@ -769,7 +835,7 @@ class DeviceReliabilityTests(unittest.TestCase):
             with (
                 patch("app.services.mpv_player.HAS_MPV", False),
                 patch("app.services.mpv_player.ws_hub.broadcast", AsyncMock()),
-                patch.object(player, "_persist_state"),
+                patch.object(player, "_write_state_file"),
                 patch("app.services.mpv_player.netease_service.get_track_url", side_effect=lambda tid: urls.get(tid)),
             ):
                 # Play from a list replaces stale history queue and positions queue_index at track 0.
@@ -803,3 +869,77 @@ class DeviceReliabilityTests(unittest.TestCase):
                 self.assertEqual(res["track"]["id"], 103)
 
         asyncio.run(scenario())
+
+    def test_mpv_unduck_preserves_saved_volume_on_error_and_resume_stays_ducked(self):
+        async def scenario():
+            player = MpvPlayer()
+            player._loaded = True
+            player.is_playing = False
+            player._duck_depth = 1
+            player._saved_volume = None
+
+            commands = []
+
+            async def fake_send(cmd):
+                commands.append(cmd)
+                if cmd == ["get_property", "volume"]:
+                    return {"error": "success", "data": 82.0}
+                return {"error": "success"}
+
+            with (
+                patch("app.services.mpv_player.HAS_MPV", True),
+                patch("app.services.mpv_player.ws_hub.broadcast", AsyncMock()),
+                patch.object(player, "_write_state_file"),
+                patch.object(player, "_send_cmd", side_effect=fake_send),
+            ):
+                # Resuming while ducked must lower volume before unpausing.
+                await player.toggle_pause()
+                self.assertEqual(player._saved_volume, 82.0)
+                self.assertTrue(any(c[:2] == ["set_property", "volume"] and c[2] <= 20.0 for c in commands))
+
+            # If unduck IPC command fails, _saved_volume must NOT be discarded.
+            with (
+                patch("app.services.mpv_player.HAS_MPV", True),
+                patch.object(player, "_send_cmd", AsyncMock(return_value={"error": "mpv timeout"})),
+            ):
+                await player.unduck()
+                self.assertEqual(player._saved_volume, 82.0)
+
+        asyncio.run(scenario())
+
+    def test_system_router_validation_photo_thumbnails_and_deploy_guards(self):
+        import io
+        from fastapi.testclient import TestClient
+        from PIL import Image
+        from app.main import app
+        from app.services.photo_service import PhotoService
+
+        client = TestClient(app)
+        # Invalid PATCH config returns 422 instead of 500
+        resp = client.patch("/api/system/config", json={"screen": {"brightness": 999}})
+        self.assertEqual(resp.status_code, 422)
+
+        # Invalid Bluetooth MAC returns 422
+        resp = client.post("/api/system/bluetooth/connect", json={"mac": "not-a-mac"})
+        self.assertEqual(resp.status_code, 422)
+
+        # PhotoService generates resized JPEG thumbnails for settings grid
+        buf = io.BytesIO()
+        Image.new("RGB", (800, 600), "navy").save(buf, format="PNG")
+        with tempfile.TemporaryDirectory() as root:
+            svc = PhotoService(Path(root))
+            saved = svc.save_uploaded_photo(buf.getvalue(), "big.png")
+            path = svc.resolve_photo_path(saved["id"])
+            self.assertIsNotNone(path)
+            thumb_bytes = svc.get_thumbnail_bytes(path, 320)
+            self.assertIsNotNone(thumb_bytes)
+            with Image.open(io.BytesIO(thumb_bytes)) as thumb:
+                self.assertLessEqual(max(thumb.size), 320)
+
+        # Deploy guards: activate-kiosk disables system screen-wake.service & backend has StartLimitIntervalSec=0
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        activate_sh = (repo_root / "deploy" / "scripts" / "activate-kiosk.sh").read_text(encoding="utf-8")
+        self.assertIn("system_legacy=", activate_sh)
+        self.assertIn("screen-wake", activate_sh)
+        backend_unit = (repo_root / "deploy" / "systemd" / "thinksmart-backend.service").read_text(encoding="utf-8")
+        self.assertIn("StartLimitIntervalSec=0", backend_unit)

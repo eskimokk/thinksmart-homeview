@@ -112,12 +112,12 @@ sudo apt install -y --no-install-recommends \
   greetd sway mpv \
   python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-cjk \
-  pipewire-alsa pipewire-bin pulseaudio-utils libportaudio2 alsa-utils \
+  pipewire-alsa pipewire-bin pulseaudio-utils libportaudio2 libspeexdsp1 alsa-utils \
   python3-venv rsync bluez libspa-0.2-bluetooth zram-tools
 sudo apt clean
 ```
 安装 greetd 前可以用 `sudo systemctl mask --runtime greetd.service` 避免包安装时自动抢占 Plasma；激活脚本会解除临时屏蔽。
-* `sway` 替代旧版 `sway`（原生支持 `DSI-1 transform 270` 横屏、触控坐标同步映射与物理音量键绑定）；
+* `sway` 替代旧版 `cage`（原生支持 `DSI-1 transform 270` 横屏、触控坐标同步映射与物理音量键绑定）；
 * `pipewire-alsa` + `libportaudio2` 为 Linux 下 `sounddevice` 接入 PipeWire 2ch 双麦必需系统库；
 * `python3-gi` + `gir1.2-gtk-4.0` + `gir1.2-webkit-6.0` 驱动轻量全屏 Wayland Kiosk（`deploy/kiosk/thinksmart-kiosk.py`）；
 * `fonts-noto-cjk` 保障中文字体渲染不出现方块。**注意**：`rickx` 镜像为了压缩体积删除了 `/usr/share/fonts/opentype/noto/` 字体文件但保留了 `dpkg` 已安装记录，若 `fc-list :lang=zh` 为空，必须执行 `sudo apt-get purge -y fonts-noto-cjk-extra && sudo apt-get install -y --reinstall fonts-noto-cjk && sudo fc-cache -fv`（`apply-device-config.sh` 也会自动检测并修复）。
@@ -219,7 +219,7 @@ pip cache purge
 ### 依赖导入一键自检
 ```bash
 /home/ubuntu/thinksmart-desktop/backend/.venv/bin/python -c "
-import fastapi, uvicorn, httpx, pydantic, yaml, websockets
+import fastapi, uvicorn, httpx, pydantic, yaml, websockets, PIL
 import pyncm, segno, sounddevice, numpy, sherpa_onnx, smbus2
 assert hasattr(sherpa_onnx, 'OnlineSpeechDenoiser'), 'sherpa-onnx 版本过旧，需 >=1.12.0'
 assert hasattr(sherpa_onnx, 'VoiceActivityDetector')
@@ -240,7 +240,7 @@ print('ALL PYTHON DEPENDENCIES OK! sherpa-onnx =', sherpa_onnx.__version__)
 >   --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
 >   --python-version 3.12 --only-binary=:all: \
 >   fastapi "uvicorn[standard]" httpx pydantic pyyaml python-multipart websockets \
->   segno sounddevice numpy "sherpa-onnx>=1.12.0" smbus2 \
+>   pillow segno sounddevice numpy "sherpa-onnx>=1.12.0" smbus2 \
 >   requests pycryptodome mutagen colorama coloredlogs setuptools wheel
 > ```
 > 同步到真机后离线安装：
@@ -267,12 +267,12 @@ sudo systemctl reboot
 准备脚本安装文件及权限，保留当前显示管理器；激活脚本先验证配置、Python 环境和后端健康，再试启动 Sway 并确认 Kiosk 窗口已出现。验证失败则恢复原显示管理器和先前运行的传感器服务。只有提示新界面验证完成后才重启。
 
 上述脚本完成以下真机必需项：
-1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot`，并禁用/屏蔽上游系统级 `screen-wake.service`（防止其绕过后端改写背光导致息屏黑屏常亮）。
+1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev,input` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot` 与 `udevadm trigger`（供冷开机输入设备补发），并禁用/屏蔽上游系统级 `screen-wake.service`（防止其绕过后端改写背光导致息屏黑屏常亮）。
 2. **内存与磁盘保护**：配置 1 GB `zram`（lz4）、`journald` 50 MB 日志上限，启用 `deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启后生效，避免破坏当前会话 `/tmp` 套接字；大包解压/安装可用 `TMPDIR=/var/tmp`），安装 `/etc/systemd/coredump.conf.d/99-no-coredump.conf` 并关闭 `apport` 与 KDE `baloo` 防止崩溃转储拖垮 2 GB RAM 与 8 GB eMMC，写入 `/etc/sysctl.d/99-quiet-console.conf` 防止内核警告刷屏覆盖画面。
 3. **Wi-Fi 省电关闭、CN 监管域持久化与 SSH 防丢包**：写入 `/etc/NetworkManager/conf.d/99-wifi-powersave-off.conf`（`wifi.powersave = 2`）、`/etc/modprobe.d/99-thinksmart-regdom.conf`（`options cfg80211 ieee80211_regdom=CN`）与 `/etc/ssh/sshd_config.d/99-thinksmart-ipqos.conf`（`IPQoS none`，防止企业 Wi-Fi WMM / `ath10k_sdio` 丢弃 DSCP `af21`/`cs1` 导致 SSH 握手超时或卡顿）。
    * `thinksmart-wifi-watchdog.timer` 每 90 秒探测网关，在连续失败且邻居无法解析时恢复连接；配置 `Asia/Shanghai` 时区与 `99-thinksmart-timesync.conf` 的 NTP 源，避免原镜像时间偏差。
-4. **WirePlumber 0.4 `S16LE` 锁定与蓝牙防劫持（优先级 `<90`）**：安装 `deploy/wireplumber/55-thinksmart-s16.lua` 与 `deploy/wireplumber/55-thinksmart-bluetooth.lua`（优先级 `55`，确保在 `90-enable-all.lua` 之前加载），修复上游 `99-cd18781y-alsa.lua` 节点名落空且晚于 `90-enable-all.lua` 导致的 `S24` 近乎无声与功放休眠吞音问题，限制蓝牙仅用 A2DP 角色并禁用 `bluez_input.*`；同时清理旧 `99-thinksmart-s16.lua` 与会导致高通 `q6asm-dai` 崩溃的旧 `99-thinksmart-aec.conf`，并立即重启 WirePlumber 生效。
-5. **Kiosk 横屏与物理音量键**：安装 `deploy/sway/config`（`DSI-1 transform 270` + `input type:touch map_to_output DSI-1` + 物理音量键调用 `/api/system/volume/step` 触发顶部音量胶囊 HUD）、`deploy/kiosk/launch-sway.sh`（等待 `/dev/dri/card0`）、GPU 启动守护器 `deploy/kiosk/launch-kiosk.py`（默认 GTK4 NGL + WebKit ALWAYS/DMA-BUF GPU 合成，`FD_MESA_DEBUG=sysmem,noubwc` + 4 线程 Skia CPU 瓦片光栅化彻底规避 Adreno 506 `SkiaGPUWorker` GPU Fault，检测到心跳超时或 Sway `GL_CONTEXT_LOST` 自动恢复）、禁用抢占 `tty1` 的 `getty@tty1.service` 并启用 `greetd`。
+4. **WirePlumber 0.4 `S16LE` 锁定与蓝牙防劫持（优先级 `<90`）**：安装 `deploy/wireplumber/55-thinksmart-s16.lua` 与 `deploy/wireplumber/55-thinksmart-bluetooth.lua`（优先级 `55`，确保在 `90-enable-all.lua` 之前加载），修复上游 `99-cd18781y-alsa.lua` 节点名落空且晚于 `90-enable-all.lua` 导致的 `S24` 近乎无声与功放休眠吞音问题，限制蓝牙仅用 A2DP 角色并禁用 `bluez_input.*`；同时清理旧 `99-thinksmart-s16.lua` 与会导致高通 `q6asm-dai` 崩溃的旧 `99-thinksmart-aec.conf`，并立即重启 WirePlumber 生效。安装 `pulseaudio-utils` 与 `libspeexdsp1`；后端独立订阅内置扬声器 monitor 并在采音后执行软件 AEC，保留原生 HiFi 输出。
+5. **Kiosk 横屏与物理音量键**：安装 `deploy/sway/config`（`DSI-1 transform 270` + `input type:touch map_to_output DSI-1` + 物理音量键调用 `/api/system/volume/step` 触发顶部音量胶囊 HUD）、`deploy/kiosk/launch-sway.sh`（等待 `/dev/dri/card0` 和 udev 事件）、`ensure-sway-inputs.sh`（冷启动若 Sway 未注册触摸屏或 GPIO 按键，则重新发送 input 设备 add 事件）、GPU 启动守护器 `deploy/kiosk/launch-kiosk.py`（默认 GTK4 NGL + WebKit ALWAYS/DMA-BUF GPU 合成，`FD_MESA_DEBUG=sysmem,noubwc` + 4 线程 Skia CPU 瓦片光栅化彻底规避 Adreno 506 `SkiaGPUWorker` GPU Fault，检测到心跳超时或 Sway `GL_CONTEXT_LOST` 自动恢复）、禁用抢占 `tty1` 的 `getty@tty1.service` 并启用 `greetd`。
 6. **后台自启**：启用 `loginctl enable-linger ubuntu` 与 `thinksmart-backend.service`（最多等待 30 秒内置 Source 就绪）。
 
 ---
@@ -305,7 +305,7 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 * `"audio_frontend.enc_active": true`（GTCRN 就绪）
 * `"audio_frontend.vad_backend": "silero_vad"`
 * `amixer -c cd18781y sget 'TX1 Digital'` 与 `amixer -c cd18781y sget 'TX2 Digital'` 均显示 `105`（+21 dB）。后端在采音流打开及音频状态刷新时恢复双麦数字增益，防止初始化后的 0 dB 弱信号无法触发 VAD。
-* `"audio_frontend.barge_in_active": false`（当前真机无 AEC，播报期手动打断可用）；开启唤醒和打断后 `"audio_frontend.quiet_barge_in_active": true`（无播报的思考期可用唤醒词打断）
+* `"audio_frontend.aec_enabled": true`、`"audio_frontend.aec_active": true`（内置扬声器参考已正确连接），开启语音打断后 `"audio_frontend.barge_in_active": true`；链路不可用或蓝牙模式时回退原始麦克风。开启唤醒和打断后 `"audio_frontend.quiet_barge_in_active": true`（无播报的思考期可用唤醒词打断）。 `audio_frontend.aec_diagnostics` 提供 AEC 处理块数、对齐次数、回声相关性及处理耗时，播放时输入/输出能量比用于辅助判断实际消除效果。
 
 ### 3. 真机互动验收
 
@@ -335,7 +335,7 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 | 扬声器几乎无声、仍显示 `s24-32le` 或双麦波形畸变 | 确认 `~/.config/wireplumber/main.lua.d/55-thinksmart-s16.lua` 存在（文件名必须 `< 90` 以早于 `90-enable-all.lua` 加载）且已删除旧 `99-thinksmart-s16.lua`，重启 WirePlumber 后确认 `pactl list short sinks/sources` 显示为 `s16le 2ch 48000Hz` |
 | 设备负载异常飙高（10–30+）、SSH 卡死或出现大量 `apport`/`baloo` 进程 | `KDE neon` 默认 `baloo_file_extractor` 崩溃会触发 `apport` + `systemd-coredump` 死亡螺旋；运行 `apply-device-config.sh --prepare-only`（或手动停用 `apport`/`baloo` 并写入 `99-no-coredump.conf`、清理 `/var/lib/systemd/coredump/*`）并启用 `zramswap` |
 | `apt upgrade` 后声卡或 Wi-Fi 失效 | `rickx` 定制内核开启 KCFI，`snd-soc-tas5782m-dbg.ko`（需 `clang-18`）与 `ath10k_core.ko` 补丁强绑定当前内核，请勿随意覆盖/升级内核模块 |
-| 屏幕滚 `q6asm-dai ... (-22)` 且声卡变 `off` | 删除 `~/.config/pipewire/pipewire.conf.d/99-thinksmart-aec.conf*` 后冷重启；保留 WirePlumber 状态，若 Profile 非 HiFi 则重新选择 HiFi |
+| 屏幕滚 `q6asm-dai ... (-22)` 且声卡变 `off` | 检查并删除遗留的 `~/.config/pipewire/pipewire.conf.d/99-thinksmart-aec.conf*`，停用实验性 `thinksmart-aec.service`（若曾安装），必要时重启设备并恢复 HiFi；软件 AEC 可在设置中关闭，原生采音无需重开 |
 | `sounddevice` 报错 `Error querying device -1` | 补装 `sudo apt install -y pipewire-alsa libportaudio2` 后重启后端服务 |
 | 唤醒正常但说话后自动退出 | 检查 `GET /api/voice/status` 的 `capture` 字段及 `amixer -c cd18781y sget 'TX1 Digital'` / `'TX2 Digital'`；双通道应为 105（+21 dB），避免 0 dB 导致 VAD 漏检 |
 | 画面是横屏但上下颠倒 | 修改 `~/.config/sway/config` 中 `output DSI-1 transform 270` 为 `90`，重启 `greetd` |

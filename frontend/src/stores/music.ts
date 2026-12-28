@@ -47,14 +47,39 @@ export const useMusicStore = defineStore("music", () => {
   const userPlaylists = ref<NetEasePlaylist[]>([]);
   const recommendPlaylists = ref<NetEasePlaylist[]>([]);
   const playError = ref<string>("");
+  let playErrorTimer: number | null = null;
   const playbackPending = ref(false);
+  const steppingDirection = ref<"next" | "prev" | null>(null);
   const pendingTrackId = ref<number | null>(null);
   const pendingPlaying = ref<boolean | null>(null);
   const displayPlaying = computed(() => pendingPlaying.value ?? music.value.is_playing);
   const pendingPosition = ref<number | null>(null);
   const displayPosition = computed(() => pendingPosition.value ?? music.value.position);
+  const likingIds = new Set<number>();
   const ambientPrimary = ref<string>(DEMO_TRACKS[0].accentPrimary);
   const ambientSecondary = ref<string>(DEMO_TRACKS[0].accentSecondary);
+
+  function clearPlayError() {
+    if (playErrorTimer !== null) {
+      window.clearTimeout(playErrorTimer);
+      playErrorTimer = null;
+    }
+    playError.value = "";
+  }
+
+  function setPlayError(msg: string) {
+    if (playErrorTimer !== null) {
+      window.clearTimeout(playErrorTimer);
+      playErrorTimer = null;
+    }
+    playError.value = msg;
+    if (msg) {
+      playErrorTimer = window.setTimeout(() => {
+        playError.value = "";
+        playErrorTimer = null;
+      }, 4500);
+    }
+  }
 
   const playMode = computed<PlayMode>(() => music.value.play_mode || "list");
 
@@ -72,7 +97,7 @@ export const useMusicStore = defineStore("music", () => {
       if (dur !== undefined) music.value.duration = dur;
     },
     onAdvance: () => void nextTrack(true),
-    onError: (msg) => (playError.value = msg),
+    onError: (msg) => setPlayError(msg),
   });
 
   function isLiked(trackId?: number): boolean {
@@ -81,18 +106,26 @@ export const useMusicStore = defineStore("music", () => {
 
   async function toggleLike(track?: Track | null) {
     if (!track) return;
+    if (likingIds.has(track.id)) return;
+    const prevLiked = isLiked(track.id);
+    const snapshot = [...likedTracks.value];
+    likedTracks.value = prevLiked
+      ? likedTracks.value.filter((t) => t.id !== track.id)
+      : [track, ...likedTracks.value];
+
     if (!isDemoMusic.value) {
+      likingIds.add(track.id);
       try {
-        const res = await apiPost<MusicState>("/api/music/favorite", { track, liked: !isLiked(track.id) });
-        likedTracks.value = res.liked_tracks || [];
+        const res = await apiPost<MusicState>("/api/music/favorite", { track, liked: !prevLiked });
+        if (res.liked_tracks) likedTracks.value = res.liked_tracks;
       } catch (err) {
-        playError.value = err instanceof Error ? err.message : "收藏更新失败";
+        likedTracks.value = snapshot;
+        setPlayError(err instanceof Error ? err.message : "收藏更新失败");
+      } finally {
+        likingIds.delete(track.id);
       }
       return;
     }
-    likedTracks.value = isLiked(track.id)
-      ? likedTracks.value.filter((t) => t.id !== track.id)
-      : [track, ...likedTracks.value];
     try {
       localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(likedTracks.value));
     } catch {
@@ -206,7 +239,7 @@ export const useMusicStore = defineStore("music", () => {
     if (music.value.liked_tracks) likedTracks.value = music.value.liked_tracks;
     browserAudio.sync(music.value);
     if (previousLogin !== music.value.logged_in) void refreshNetEaseLibrary();
-    if (typeof payload.error === "string") playError.value = payload.error;
+    if (typeof payload.error === "string") setPlayError(payload.error);
     if (music.value.track?.id !== prevId) {
       updateAmbientFromTrack(music.value.track);
       void loadLyricsAndSimilar(music.value.track);
@@ -244,7 +277,7 @@ export const useMusicStore = defineStore("music", () => {
     openVinyl: boolean,
     options?: { queue?: Track[]; skipUnavailable?: boolean },
   ) {
-    playError.value = "";
+    clearPlayError();
     if (!music.value.mpv_available) browserAudio.ensure();
 
     let targetTrack: Track = track;
@@ -275,13 +308,13 @@ export const useMusicStore = defineStore("music", () => {
         if (openVinyl) vinylPlayerOpen.value = true;
         return;
       } catch (err) {
-        playError.value = err instanceof Error ? err.message : "播放请求失败";
+        setPlayError(err instanceof Error ? err.message : "播放请求失败");
         return;
       }
     }
 
     if (!isDemoMusic.value) {
-      playError.value = "该曲目没有可用音源";
+      setPlayError("该曲目没有可用音源");
       return;
     }
     const queue = options?.queue?.length ? [...options.queue] : [...music.value.queue];
@@ -309,7 +342,7 @@ export const useMusicStore = defineStore("music", () => {
 
   async function togglePlayPause() {
     if (playbackPending.value) return;
-    playError.value = "";
+    clearPlayError();
     if (!music.value.mpv_available) browserAudio.ensure();
     if (
       music.value.track &&
@@ -329,7 +362,7 @@ export const useMusicStore = defineStore("music", () => {
         requireOperationSuccess(res, "播放状态更新失败");
         return;
       } catch (err) {
-        playError.value = err instanceof Error ? err.message : "播放状态更新失败";
+        setPlayError(err instanceof Error ? err.message : "播放状态更新失败");
         return;
       } finally {
         pendingPlaying.value = null;
@@ -354,9 +387,10 @@ export const useMusicStore = defineStore("music", () => {
 
   async function stepTrack(direction: 1 | -1, autoAdvance = false) {
     if (playbackPending.value) return;
-    playError.value = "";
+    clearPlayError();
     if (!isDemoMusic.value) {
       playbackPending.value = true;
+      steppingDirection.value = direction === 1 ? "next" : "prev";
       try {
         const res = await apiPost<MusicState & OperationResult>(
           direction === 1 ? "/api/music/next" : "/api/music/prev",
@@ -365,9 +399,10 @@ export const useMusicStore = defineStore("music", () => {
         requireOperationSuccess(res, "切歌失败");
         return;
       } catch (err) {
-        playError.value = err instanceof Error ? err.message : "切歌失败";
+        setPlayError(err instanceof Error ? err.message : "切歌失败");
         return;
       } finally {
+        steppingDirection.value = null;
         playbackPending.value = false;
       }
     }
@@ -408,9 +443,9 @@ export const useMusicStore = defineStore("music", () => {
         music.value = { ...music.value, ...res };
         requireOperationSuccess(res, "播放进度调整失败");
         browserAudio.seek(res.position);
-        playError.value = "";
+        clearPlayError();
       } catch (err) {
-        playError.value = err instanceof Error ? err.message : "播放进度调整失败";
+        setPlayError(err instanceof Error ? err.message : "播放进度调整失败");
       }
       if (pendingPosition.value === requested) pendingPosition.value = null;
     }
@@ -428,7 +463,9 @@ export const useMusicStore = defineStore("music", () => {
     userPlaylists,
     recommendPlaylists,
     playError,
+    clearPlayError,
     playbackPending,
+    steppingDirection,
     pendingTrackId,
     displayPlaying,
     displayPosition,

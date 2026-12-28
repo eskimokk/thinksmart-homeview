@@ -18,7 +18,7 @@ const displayPercent = computed(() => (store.volumeHud.muted ? 0 : Math.max(0, M
     leave-to-class="-translate-y-3 opacity-0 scale-95"
   >
     <div
-      v-if="store.volumeHud.visible"
+      v-if="store.volumeHud.visible && store.screenOn"
       class="pointer-events-none fixed left-1/2 top-5 z-50 -translate-x-1/2"
     >
       <div
@@ -65,9 +65,9 @@ const displayPercent = computed(() => (store.volumeHud.muted ? 0 : Math.max(0, M
           :class="isLight ? 'bg-black/10' : 'bg-white/15'"
         >
           <div
-            class="h-full rounded-full transition-all duration-150 ease-out"
+            class="h-full w-full origin-left rounded-full transition-transform duration-150 ease-out"
             :class="isLight ? 'bg-neutral-900' : 'bg-white'"
-            :style="{ width: `${displayPercent}%` }"
+            :style="{ transform: `scaleX(${displayPercent / 100})` }"
           />
         </div>
 

@@ -1,12 +1,21 @@
+import re
 from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.config import AppConfig, config_store, mask_config_secrets
 from app.services.hardware import hardware_service
 from app.ws_hub import is_loopback_host
 
 router = APIRouter()
+_BT_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+def _validate_bt_mac(mac: str) -> str:
+    cleaned = mac.strip()
+    if not _BT_MAC_RE.match(cleaned):
+        raise HTTPException(status_code=422, detail="无效的蓝牙 MAC 地址格式")
+    return cleaned
 
 
 def _is_loopback(request: Request) -> bool:
@@ -51,7 +60,10 @@ async def update_config(updated: AppConfig):
 
 @router.patch("/config", dependencies=[Depends(verify_lan_pin)])
 async def patch_config(partial: dict[str, Any] = Body(...)):
-    saved = await config_store.patch(partial)
+    try:
+        saved = await config_store.patch(partial)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
     return saved.model_dump()
 
 
@@ -128,12 +140,12 @@ async def scan_bluetooth():
 
 @router.post("/bluetooth/connect", dependencies=[Depends(verify_lan_pin)])
 async def connect_bluetooth(mac: str = Body(..., embed=True)):
-    return await hardware_service.connect_bluetooth(mac)
+    return await hardware_service.connect_bluetooth(_validate_bt_mac(mac))
 
 
 @router.post("/bluetooth/disconnect", dependencies=[Depends(verify_lan_pin)])
 async def disconnect_bluetooth(mac: str = Body(..., embed=True)):
-    return await hardware_service.disconnect_bluetooth(mac)
+    return await hardware_service.disconnect_bluetooth(_validate_bt_mac(mac))
 
 
 @router.get("/audio/sinks")

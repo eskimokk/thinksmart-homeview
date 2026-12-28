@@ -526,8 +526,10 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         listener = VoiceListener()
         orig_dev = config_store.config.music.audio_device
         orig_barge = config_store.config.voice.barge_in_enabled
+        orig_aec = config_store.config.voice.aec_enabled
         try:
             config_store.config.voice.barge_in_enabled = True
+            config_store.config.voice.aec_enabled = True
             listener._using_aec_mic = False
             active, reason = listener._barge_in_state()
             self.assertFalse(active)
@@ -539,13 +541,16 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
             self.assertFalse(active)
             self.assertIn("蓝牙", reason)
 
-            config_store.config.music.audio_device = "pipewire/thinksmart_aec_sink"
+            config_store.config.music.audio_device = "pipewire/alsa_output.platform-c051000.sound-card.HiFi__Speaker__sink"
             active, reason = listener._barge_in_state()
             self.assertTrue(active)
             self.assertEqual(reason, "")
+            config_store.config.voice.aec_enabled = False
+            self.assertFalse(listener._barge_in_state()[0])
         finally:
             config_store.config.music.audio_device = orig_dev
             config_store.config.voice.barge_in_enabled = orig_barge
+            config_store.config.voice.aec_enabled = orig_aec
 
     def test_14_voice_audio_options_capability_and_fast_path(self) -> None:
         from app.services.capability_registry import capability_registry
@@ -556,6 +561,69 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         self.assertEqual(capability_registry.match_fast_path("关闭语音打断"), ("voice_set_audio_options", {"barge_in_enabled": False}))
         self.assertEqual(capability_registry.match_fast_path("切换到左麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "mono"}))
         self.assertEqual(capability_registry.match_fast_path("开启双麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "dual_channel"}))
+        self.assertEqual(capability_registry.match_fast_path("开启回声消除"), ("voice_set_audio_options", {"aec_enabled": True}))
+
+    def test_common_local_commands_match_complete_transcripts(self) -> None:
+        from app.services.capability_registry import capability_registry
+
+        cases = {
+            "降低音量": ("audio_set_volume", {"delta": -15}),
+            "请帮我把声音调低一点吧。": ("audio_set_volume", {"delta": -15}),
+            "调高音量": ("audio_set_volume", {"delta": 15}),
+            "音量调到４０％": ("audio_set_volume", {"percent": 40}),
+            "降低音量到百分之三十五": ("audio_set_volume", {"percent": 35}),
+            "亮度调到六十": ("display_set_brightness", {"percent": 60}),
+            "把屏幕调暗一点": ("display_set_brightness", {"delta": -20}),
+            "现在几点了": ("system_get_time", {}),
+            "停止播放": ("music_stop", {}),
+            "打开屏幕": ("display_wake", {}),
+            "打开音乐界面": ("ui_navigate", {"tab": "music"}),
+            "收藏这首歌": ("music_set_favorite", {"liked": True}),
+            "取消收藏这首歌": ("music_set_favorite", {"liked": False}),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(capability_registry.match_fast_path(text), expected)
+
+        for text in (
+            "不要降低音量",
+            "为什么不能降低音量",
+            "降低音量然后告诉我天气",
+            "音量调到101",
+            "音量调到4.5",
+            "连上Marshall音箱",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(capability_registry.match_fast_path(text))
+
+    def test_post_asr_ack_is_skipped_only_for_local_fast_path(self) -> None:
+        from app.services.hardware import hardware_service
+        from app.services.voice_agent import voice_agent
+
+        async def scenario():
+            listener = VoiceListener()
+            adjust = AsyncMock(return_value={"volume": 30, "error": None})
+            ack = AsyncMock()
+            speak = AsyncMock(return_value=True)
+            with (
+                patch.object(hardware_service, "adjust_volume_async", adjust),
+                patch.object(tts_service, "play_asr_ack", ack),
+                patch.object(tts_service, "speak_text", speak),
+            ):
+                result = await listener._run_transcript_pipeline("降低音量")
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["fast_path"])
+                adjust.assert_awaited_once_with(-15)
+                ack.assert_not_called()
+                speak.assert_awaited_once_with("音量已调至 30%。")
+
+                fallback_reply = {"reply": "这是一个解释。", "actions": []}
+                with patch.object(voice_agent, "handle_text_command", AsyncMock(return_value=fallback_reply)):
+                    result = await listener._run_transcript_pipeline("解释一下声音的原理")
+                self.assertTrue(result["ok"])
+                ack.assert_awaited_once()
+
+        asyncio.run(scenario())
 
     def test_15_preroll_lazy_asr_skips_cloud_on_silence_and_preserves_onset(self) -> None:
         async def _scenario() -> None:
@@ -876,6 +944,75 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 self.assertTrue(llm_cancelled.is_set(), "In-flight LLM pipeline in non-KWS fallback was NOT cancelled!")
                 self.assertTrue(res.get("interrupted"))
                 self.assertEqual(mpv_player._duck_depth, 0)
+
+        asyncio.run(_scenario())
+
+    def test_21_stft_cola_flatness_and_voice_pipeline_fixes(self) -> None:
+        from app.services.capability_registry import capability_registry
+        from app.services.voice_agent import voice_agent
+
+        # 1) COLA sqrt(hann) STFT beamformer preserves constant envelope without 125 Hz 6 dB AM ripple
+        fe = AudioFrontend(mic_distance_m=0.07, vad_threshold=0.45)
+        fe.start_asr_session(beamforming_enabled=True, lock_from_wake=False)
+        t = np.arange(SAMPLE_RATE // 2, dtype=np.float64) / SAMPLE_RATE
+        tone = (0.12 * np.sin(2.0 * math.pi * 600.0 * t)).astype(np.float32)
+        stereo = np.column_stack((tone, tone))
+        out = fe.beamformer.process_chunk(stereo, enable_tracking=False)
+        # Inspect steady-state tail after overlap warm-up: envelope peak-to-peak across 128-sample blocks stays flat
+        tail = out[1024:-1024]
+        block_rms = np.array([float(np.sqrt(np.mean(tail[i : i + 64] ** 2))) for i in range(0, len(tail) - 64, 64)])
+        ripple_ratio = float(block_rms.max() / max(block_rms.min(), 1e-6))
+        self.assertLess(ripple_ratio, 1.05, f"STFT COLA ripple too high: {ripple_ratio:.3f}")
+
+        # 2) Fast-path fixes: display_sleep "睡吧", explicit pause/resume, tomorrow weather
+        self.assertEqual(capability_registry.match_fast_path("睡吧"), ("display_sleep", {}))
+        self.assertEqual(capability_registry.match_fast_path("暂停"), ("music_toggle_pause", {"action": "pause"}))
+        self.assertEqual(capability_registry.match_fast_path("继续播放"), ("music_toggle_pause", {"action": "resume"}))
+        self.assertEqual(capability_registry.match_fast_path("明天天气怎么样"), ("weather_get", {"day": "tomorrow"}))
+
+        async def _scenario() -> None:
+            # 3) Explicit pause when already paused must NOT resume playback
+            with (
+                patch.object(mpv_player, "is_playing", False),
+                patch.object(mpv_player, "toggle_pause", AsyncMock()) as toggle_mock,
+            ):
+                res = await voice_agent.execute_tool("music_toggle_pause", {"action": "pause"})
+                self.assertIn("已经暂停", res["spoken"])
+                toggle_mock.assert_not_awaited()
+
+            # Explicit resume when already playing must NOT pause playback
+            with (
+                patch.object(mpv_player, "is_playing", True),
+                patch.object(mpv_player, "toggle_pause", AsyncMock()) as toggle_mock,
+            ):
+                res = await voice_agent.execute_tool("music_toggle_pause", {"action": "resume"})
+                self.assertIn("在播放", res["spoken"])
+                toggle_mock.assert_not_awaited()
+
+            # 4) Tomorrow weather spoken summary uses forecast data
+            fake_weather = {
+                "city": "深圳",
+                "temp": 24,
+                "condition": "多云",
+                "temp_min": 20,
+                "temp_max": 27,
+                "tomorrow": {"condition": "小雨", "temp_min": 18, "temp_max": 23},
+            }
+            with patch("app.services.voice_agent.fetch_weather", AsyncMock(return_value=fake_weather)):
+                res = await voice_agent.execute_tool("weather_get", {"day": "tomorrow"})
+                self.assertIn("明天", res["spoken"])
+                self.assertIn("小雨", res["spoken"])
+
+            # 5) Punctuation-only ASR transcript dismisses silently instead of calling LLM
+            listener = VoiceListener()
+            with (
+                patch("app.services.voice_listener.tts_service.play_dismiss_chime", AsyncMock()) as chime,
+                patch.object(voice_agent, "handle_text_command", AsyncMock()) as llm_mock,
+            ):
+                res = await listener._run_transcript_pipeline("。")
+                self.assertTrue(res.get("silent_dismiss"))
+                chime.assert_awaited_once()
+                llm_mock.assert_not_awaited()
 
         asyncio.run(_scenario())
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, ref, watch } from "vue";
-import { Calendar, ChevronRight, Headphones, Mic, Play, QrCode, RefreshCw, Search } from "lucide-vue-next";
+import { Calendar, ChevronRight, Headphones, Mic, Play, QrCode, RefreshCw, Search, X } from "lucide-vue-next";
 import { apiGet, type NetEasePlaylist, type Track } from "../api/client";
 import NetEaseQrPanel from "../components/NetEaseQrPanel.vue";
 import MusicDock from "../components/music/MusicDock.vue";
@@ -27,6 +27,7 @@ const activePlaylistTitle = ref<string>("");
 const activePlaylistKey = ref("");
 const activePlaylistSongs = ref<Track[]>([]);
 const playlistLoading = ref(false);
+const playlistError = ref("");
 
 const query = ref("");
 const searching = ref(false);
@@ -62,6 +63,7 @@ function saveCache(key: string, tracks: Track[]) {
 
 const scrollPanel = ref<HTMLElement | null>(null);
 const scrollPositions = new Map<string, number>();
+let restoringScroll = false;
 const scrollKey = computed(() => {
   if (subView.value === "playlist") return activePlaylistKey.value;
   if (subView.value === "search") return `search:${lastSearchQuery.value}`;
@@ -69,7 +71,7 @@ const scrollKey = computed(() => {
 });
 
 function rememberScroll() {
-  if (appStore.activeTab !== "music" || !scrollPanel.value) return;
+  if (restoringScroll || appStore.activeTab !== "music" || !scrollPanel.value) return;
   const key = scrollKey.value;
   scrollPositions.delete(key);
   scrollPositions.set(key, scrollPanel.value.scrollTop);
@@ -81,13 +83,21 @@ function rememberScroll() {
 
 async function restoreScroll() {
   const key = scrollKey.value;
+  restoringScroll = true;
   await nextTick();
-  if (appStore.activeTab === "music" && scrollKey.value === key && scrollPanel.value) {
-    scrollPanel.value.scrollTop = scrollPositions.get(key) ?? 0;
+  try {
+    if (appStore.activeTab === "music" && scrollKey.value === key && scrollPanel.value) {
+      scrollPanel.value.scrollTop = scrollPositions.get(key) ?? 0;
+    }
+  } finally {
+    restoringScroll = false;
   }
 }
 
 watch(scrollKey, restoreScroll);
+watch(() => appStore.screenOn, (on) => {
+  if (on && appStore.activeTab === "music") void restoreScroll();
+});
 onActivated(() => void restoreScroll());
 watch(
   [() => musicStore.music.logged_in, () => musicStore.music.user?.user_id],
@@ -179,6 +189,7 @@ async function doSearch() {
 async function openFeatureCard(cardId: string, trackId: number) {
   const generation = ++playlistGeneration;
   playlistLoading.value = false;
+  playlistError.value = "";
   if (!musicStore.isDemoMusic) {
     if (cardId === "daily") {
       subView.value = "daily";
@@ -204,8 +215,11 @@ async function openFeatureCard(cardId: string, trackId: number) {
         const path = cardId === "roam" ? "/api/music/personal-fm" : "/api/music/radar";
         const res = await apiGet<{ songs: Track[] }>(path);
         if (generation === playlistGeneration) activePlaylistSongs.value = res.songs || [];
-      } catch {
-        if (generation === playlistGeneration) activePlaylistSongs.value = [];
+      } catch (err) {
+        if (generation === playlistGeneration) {
+          activePlaylistSongs.value = [];
+          playlistError.value = err instanceof Error ? `加载失败：${err.message}` : "加载失败，请检查网络连接";
+        }
       } finally {
         if (generation === playlistGeneration) playlistLoading.value = false;
       }
@@ -221,6 +235,7 @@ async function openRealPlaylist(pl: NetEasePlaylist) {
   const key = `playlist:${pl.id}`;
   activePlaylistKey.value = key;
   activePlaylistTitle.value = pl.name;
+  playlistError.value = "";
   const cached = readCache(key);
   activePlaylistSongs.value = cached?.tracks ?? [];
   subView.value = "playlist";
@@ -236,9 +251,13 @@ async function openRealPlaylist(pl: NetEasePlaylist) {
       const songs = res.songs || [];
       saveCache(key, songs);
       activePlaylistSongs.value = songs;
+    } else if (!cached?.tracks.length) {
+      playlistError.value = "暂时无法获取该歌单，请稍后重试";
     }
-  } catch {
-    // Keep the last successful list visible if the network is unavailable.
+  } catch (err) {
+    if (generation === playlistGeneration && !cached?.tracks.length) {
+      playlistError.value = err instanceof Error ? `歌单加载失败：${err.message}` : "歌单加载失败，请检查网络";
+    }
   } finally {
     if (generation === playlistGeneration) playlistLoading.value = false;
   }
@@ -247,6 +266,7 @@ async function openRealPlaylist(pl: NetEasePlaylist) {
 function openDemoPlaylist(pl: PlaylistCardItem) {
   playlistGeneration++;
   playlistLoading.value = false;
+  playlistError.value = "";
   activePlaylistKey.value = `demo:${pl.id}`;
   activePlaylistTitle.value = pl.title;
   activePlaylistSongs.value = pl.trackIds
@@ -262,7 +282,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
     <div class="flex min-h-0 flex-1 overflow-hidden">
       <MusicSidebar
         :sub-view="subView"
-        :active-playlist-title="activePlaylistTitle"
+        :active-playlist-key="activePlaylistKey"
         @update:sub-view="subView = $event"
         @open-real-playlist="openRealPlaylist"
         @open-demo-playlist="openDemoPlaylist"
@@ -272,8 +292,8 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
       <div class="flex min-w-0 flex-1 flex-col overflow-hidden" style="background: var(--music-canvas)">
         <!-- Top Search & Mobile Account Bar -->
         <header class="flex shrink-0 items-center justify-between gap-3 px-6 pt-5 pb-3">
-          <form class="flex max-w-md flex-1 items-center gap-2" @submit.prevent="doSearch">
-            <div class="glass-card flex h-10 flex-1 items-center gap-2 rounded-full px-3.5">
+          <form class="flex max-w-lg flex-1 items-center gap-2" @submit.prevent="doSearch">
+            <div class="glass-card flex h-11 flex-1 items-center gap-2 rounded-full pl-3.5 pr-1.5">
               <Search :size="16" class="shrink-0 text-[var(--text-muted)]" />
               <input
                 v-model="query"
@@ -281,11 +301,27 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
                 placeholder="搜索歌名、歌手，如：陈奕迅 / 赵雷"
                 class="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
               />
+              <button
+                v-if="query"
+                type="button"
+                @click="query = ''"
+                title="清空搜索"
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-white/10"
+              >
+                <X :size="14" />
+              </button>
+              <button
+                type="submit"
+                :disabled="!query.trim() || searching"
+                class="flex h-8 shrink-0 items-center justify-center rounded-full bg-[#fc3d49] px-3.5 text-xs font-semibold text-white active:scale-95 disabled:opacity-45"
+              >
+                搜索
+              </button>
             </div>
             <button
               type="button"
               @click="appStore.openVoiceOverlay()"
-              class="glass-card flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] active:scale-95"
+              class="glass-card flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] active:scale-95"
               title="语音点歌"
             >
               <Mic :size="16" />
@@ -295,11 +331,11 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
           <button
             type="button"
             @click="subView = 'qr'"
-            class="glass-card flex h-9 items-center gap-2 rounded-full px-3 text-xs text-[var(--text-secondary)] md:hidden"
+            class="glass-card flex h-10 items-center gap-2 rounded-full px-3 text-xs text-[var(--text-secondary)] md:hidden"
           >
             <img
               v-if="musicStore.music.logged_in && musicStore.music.user?.avatar_url"
-              :src="musicStore.music.user.avatar_url"
+              :src="coverThumbnail(musicStore.music.user.avatar_url, 96)"
               alt=""
               class="h-5 w-5 rounded-full object-cover"
             />
@@ -311,9 +347,16 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
         <!-- Error Toast -->
         <div
           v-if="musicStore.playError"
-          class="mx-6 mb-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-300"
+          class="mx-6 mb-2 flex items-center justify-between gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-300"
         >
-          {{ musicStore.playError }}
+          <span class="truncate">{{ musicStore.playError }}</span>
+          <button
+            type="button"
+            @click="musicStore.clearPlayError()"
+            class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-white/10"
+          >
+            <X :size="14" />
+          </button>
         </div>
 
         <!-- Scrollable Content Body -->
@@ -466,7 +509,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
             <MusicTrackList
               v-if="subView !== 'discover' && subView !== 'qr'"
               :title="trackListTitle"
-              :subtitle="subView === 'search' ? searchNote : ''"
+              :subtitle="subView === 'search' ? searchNote : subView === 'playlist' ? playlistError : ''"
               :empty-text="trackListEmptyText"
               :tracks="displayTrackList"
               :loading="subView === 'search' ? searching : subView === 'playlist' && playlistLoading"

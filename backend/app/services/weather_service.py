@@ -7,6 +7,7 @@ from app.http_client import get_http_client
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _WEATHER_CACHE_TTL_SEC = 3600.0
+_WEATHER_CACHE_MAX_ENTRIES = 32
 _weather_cache: dict[tuple[str, float, float], tuple[float, dict[str, Any]]] = {}
 
 CITY_ZH_ALIASES = {
@@ -45,15 +46,25 @@ WMO_LABELS = {
     51: "毛毛雨",
     53: "小毛毛雨",
     55: "浓毛毛雨",
+    56: "冻毛毛雨",
+    57: "强冻毛毛雨",
     61: "小雨",
     63: "中雨",
     65: "大雨",
+    66: "小冻雨",
+    67: "强冻雨",
     71: "小雪",
     73: "中雪",
     75: "大雪",
+    77: "雪粒",
     80: "阵雨",
     81: "强阵雨",
+    82: "暴雨",
+    85: "小阵雪",
+    86: "强阵雪",
     95: "雷阵雨",
+    96: "雷阵雨伴冰雹",
+    99: "强雷阵雨伴冰雹",
 }
 
 
@@ -142,6 +153,9 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
             if now - cached_at > _WEATHER_CACHE_TTL_SEC:
                 _weather_cache.pop(key, None)
         _weather_cache[cache_key] = (now, result.copy())
+        while len(_weather_cache) > _WEATHER_CACHE_MAX_ENTRIES:
+            oldest_key = min(_weather_cache, key=lambda k: _weather_cache[k][0])
+            _weather_cache.pop(oldest_key, None)
         return result
     except Exception as exc:
         cache_key = (display_city, round(lat, 3), round(lon, 3))

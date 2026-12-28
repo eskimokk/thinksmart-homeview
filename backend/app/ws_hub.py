@@ -10,16 +10,23 @@ def is_loopback_host(host: str | None) -> bool:
 class WebSocketHub:
     """Broadcasts real-time state updates (voice overlay, music, screen, config) to connected Vue UIs."""
 
+    MAX_CLIENTS = 32
+
     def __init__(self) -> None:
         self._clients: set[WebSocket] = set()
         self._send_locks: dict[WebSocket, asyncio.Lock] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, ws: WebSocket) -> None:
+    async def connect(self, ws: WebSocket) -> bool:
+        async with self._lock:
+            if len(self._clients) >= self.MAX_CLIENTS:
+                await ws.close(code=1013)
+                return False
         await ws.accept()
         async with self._lock:
             self._clients.add(ws)
             self._send_locks[ws] = asyncio.Lock()
+        return True
 
     async def disconnect(self, ws: WebSocket) -> None:
         async with self._lock:
@@ -59,9 +66,10 @@ class WebSocketHub:
                 return
             try:
                 msg = authed_msg if (masked_msg is authed_msg or self._is_authorized(ws, required_pin)) else masked_msg
-                async with asyncio.timeout(0.35):
+                async with asyncio.timeout(2.0):
                     async with lock:
-                        await ws.send_json(msg)
+                        async with asyncio.timeout(0.5):
+                            await ws.send_json(msg)
             except Exception:
                 await self.disconnect(ws)
                 try:

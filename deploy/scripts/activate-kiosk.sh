@@ -19,10 +19,14 @@ if systemctl is-active --quiet greetd.service; then
   exit 1
 fi
 
-legacy=(idle-blanker screen-wake-daemon vcnl4200-proximity-daemon rotation-daemon)
+legacy=(idle-blanker screen-wake screen-wake-daemon vcnl4200-proximity-daemon rotation-daemon)
+system_legacy=(screen-wake screen-wake-daemon idle-blanker vcnl4200-proximity-daemon rotation-daemon)
 previously_active=()
+previously_system_active=()
 newly_masked=()
+newly_system_masked=()
 previously_enabled=()
+previously_system_enabled=()
 saved_units=()
 sddm_active=false
 getty_active=false
@@ -57,6 +61,15 @@ rollback() {
   for service in "${previously_active[@]}"; do
     systemctl --user start "$service.service" || true
   done
+  for service in "${newly_system_masked[@]}"; do
+    sudo systemctl unmask "$service.service" || true
+  done
+  for service in "${previously_system_enabled[@]}"; do
+    sudo systemctl enable "$service.service" || true
+  done
+  for service in "${previously_system_active[@]}"; do
+    sudo systemctl start "$service.service" || true
+  done
   if [ "$sddm_active" = true ]; then
     sudo systemctl enable --now sddm.service || true
   elif [ "$getty_active" = true ]; then
@@ -70,6 +83,12 @@ for service in "${legacy[@]}"; do
   if systemctl --user is-active --quiet "$service.service"; then
     previously_active+=("$service")
     systemctl --user stop "$service.service"
+  fi
+done
+for service in "${system_legacy[@]}"; do
+  if systemctl is-active --quiet "$service.service" 2>/dev/null; then
+    previously_system_active+=("$service")
+    sudo systemctl stop "$service.service" || true
   fi
 done
 
@@ -126,6 +145,19 @@ for service in "${legacy[@]}"; do
     fi
     systemctl --user mask "$service.service"
     newly_masked+=("$service")
+  fi
+done
+for service in "${system_legacy[@]}"; do
+  if systemctl cat "$service.service" >/dev/null 2>&1; then
+    if [ "$(systemctl is-enabled "$service.service" 2>/dev/null || true)" = masked ]; then
+      continue
+    fi
+    if systemctl is-enabled --quiet "$service.service" 2>/dev/null; then
+      previously_system_enabled+=("$service")
+    fi
+    sudo systemctl disable --now "$service.service" 2>/dev/null || true
+    sudo systemctl mask "$service.service" 2>/dev/null || true
+    newly_system_masked+=("$service")
   fi
 done
 systemctl --user enable thinksmart-backend.service

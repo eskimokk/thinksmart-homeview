@@ -9,7 +9,7 @@ export type MusicSubView = "discover" | "search" | "daily" | "liked" | "recent" 
 
 defineProps<{
   subView: MusicSubView;
-  activePlaylistTitle: string;
+  activePlaylistKey: string;
 }>();
 
 const emit = defineEmits<{
@@ -117,7 +117,7 @@ const musicStore = useMusicStore();
             @click="emit('open-real-playlist', pl)"
             class="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs transition-colors"
             :class="
-              subView === 'playlist' && activePlaylistTitle === pl.name
+              subView === 'playlist' && activePlaylistKey === `playlist:${pl.id}`
                 ? 'bg-[var(--netease-red-soft)] font-medium text-[#fc3d49]'
                 : 'text-[var(--text-secondary)] hover:bg-white/5'
             "
@@ -134,7 +134,7 @@ const musicStore = useMusicStore();
             @click="emit('open-demo-playlist', pl)"
             class="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-xs transition-colors"
             :class="
-              subView === 'playlist' && activePlaylistTitle === pl.title
+              subView === 'playlist' && activePlaylistKey === `demo:${pl.id}`
                 ? 'bg-[var(--netease-red-soft)] font-medium text-[#fc3d49]'
                 : 'text-[var(--text-secondary)] hover:bg-white/5'
             "
@@ -155,7 +155,7 @@ const musicStore = useMusicStore();
     >
       <img
         v-if="musicStore.music.logged_in && musicStore.music.user?.avatar_url"
-        :src="musicStore.music.user.avatar_url"
+        :src="coverThumbnail(musicStore.music.user.avatar_url, 96)"
         alt=""
         class="h-6 w-6 rounded-full object-cover"
       />

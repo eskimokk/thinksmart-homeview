@@ -140,10 +140,17 @@ class NetEaseService:
             _configure_session()
 
     async def refresh_restored_profile(self) -> None:
-        if self._restored:
-            from app.ws_hub import ws_hub
+        if not self._restored:
+            return
+        from app.ws_hub import ws_hub
+
+        for delay in (0, 5, 15, 30):
+            if delay:
+                await asyncio.sleep(delay)
             await asyncio.to_thread(self._refresh_user_profile)
             await ws_hub.broadcast("music", self.get_account_state())
+            if self._user is not None:
+                return
 
     def _save_session(self) -> bool:
         if not HAS_PYNCM:
@@ -211,6 +218,9 @@ class NetEaseService:
                 pyncm.SetCurrentSession(qr_session)
                 _configure_session()
                 res = _qr_unikey()
+            except Exception as exc:
+                logger.warning("NetEase create_qr_login failed: %s", exc)
+                return {"available": True, "error": f"获取登录二维码失败：{exc}"}
             finally:
                 pyncm.SetCurrentSession(previous)
             self._qr_session = (str(res.get("unikey", "")), qr_session)
@@ -245,6 +255,9 @@ class NetEaseService:
                         self._user = previous_user
                         return {"code": 800, "message": "登录状态保存失败，请检查存储空间后重新扫码", "logged_in": False}
                     accepted = True
+            except Exception as exc:
+                logger.warning("NetEase check_qr_login failed: %s", exc)
+                return {"code": 801, "message": f"网络异常，请稍后重试：{exc}", "logged_in": False}
             finally:
                 if not accepted:
                     pyncm.SetCurrentSession(previous)

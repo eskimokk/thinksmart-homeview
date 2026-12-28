@@ -25,10 +25,17 @@ const timeHHMM = computed(() => {
   return `${h}:${m}`;
 });
 
-const dateStr = computed(() => {
+const dayKey = computed(() => {
   const d = clockNow.value;
   if (!d) return "";
-  const datePart = `${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+});
+
+const dateStr = computed(() => {
+  if (!dayKey.value) return "";
+  const [y, m, day] = dayKey.value.split("-").map(Number);
+  const d = new Date(y, m, day);
+  const datePart = `${m + 1}月${day}日`;
   const weekday = d.toLocaleDateString("zh-CN", { weekday: "long" });
   return `${datePart} ${weekday}`;
 });
@@ -59,7 +66,10 @@ function showPhotoUrl(url: string) {
   layerUrls.value[nextLayer] = url;
 }
 
+let consecutiveFailures = 0;
+
 function photoLoaded(layer: 0 | 1) {
+  consecutiveFailures = 0;
   loadedUrls[layer] = layerUrls.value[layer];
   if (pendingLayer === layer && layerUrls.value[layer] === store.currentPhoto?.url) {
     activeLayer.value = layer;
@@ -69,9 +79,14 @@ function photoLoaded(layer: 0 | 1) {
 
 function photoFailed(layer: 0 | 1) {
   loadedUrls[layer] = "";
-  if (pendingLayer === layer) {
+  const wasPending = pendingLayer === layer;
+  if (wasPending) {
     pendingLayer = null;
     layerUrls.value[layer] = "";
+  }
+  if (store.photos.length > 1 && consecutiveFailures < Math.min(3, store.photos.length - 1)) {
+    consecutiveFailures += 1;
+    stepPhoto(1);
   }
 }
 
@@ -126,8 +141,14 @@ function handlePointerUp(event: PointerEvent) {
     return;
   }
 
+  // Vertical or diagonal drag: suppress subsequent synthetic click
+  if (Math.abs(dx) >= 18 || Math.abs(dy) >= 18) {
+    lastGestureAt = Date.now();
+    return;
+  }
+
   // Short tap fallback when swipe distance is tiny
-  if (Math.abs(dx) < 18 && Math.abs(dy) < 18 && !isInteractiveTarget(event.target)) {
+  if (!isInteractiveTarget(event.target)) {
     lastGestureAt = Date.now();
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const relX = (event.clientX - rect.left) / Math.max(1, rect.width);
@@ -312,6 +333,8 @@ onUnmounted(deactivatePhotoFrame);
       <!-- Bottom-Center / Right-aligned compact now-playing bar when music is active -->
       <div
         v-if="store.music.track"
+        role="button"
+        tabindex="0"
         data-no-swipe
         @click.stop="store.vinylPlayerOpen = true"
         class="pointer-events-auto flex max-w-lg flex-1 cursor-pointer items-center gap-3.5 rounded-3xl border border-white/15 bg-black/55 px-4 py-2.5 text-white shadow-xl transition-transform active:scale-[0.99]"

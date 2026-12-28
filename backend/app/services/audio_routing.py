@@ -142,8 +142,11 @@ class AudioRoutingService:
             if m:
                 pairs.append((m.group(1), m.group(2).strip()))
 
+        sem = asyncio.Semaphore(4)
+
         async def _inspect(mac: str, name: str) -> dict[str, Any]:
-            _, info, _ = await self._run_cmd("bluetoothctl", "info", mac)
+            async with sem:
+                _, info, _ = await self._run_cmd("bluetoothctl", "info", mac)
             return {
                 "mac": mac,
                 "name": name,
@@ -167,64 +170,66 @@ class AudioRoutingService:
         return await self.list_bluetooth_devices_async()
 
     async def connect_bluetooth(self, mac: str) -> dict[str, Any]:
-        self._invalidate_bt_cache()
-        if not self._is_linux() or not self._which("bluetoothctl"):
-            self._mock_bt_connected.add(mac)
-            sink_name = f"bluez_output.{mac.replace(':', '_')}.a2dp-sink"
-            routed = await self.set_default_sink_async(sink_name, sink_name)
-            return {"ok": True, "mac": mac, **routed, "note": "mock connected"}
+        async with self._audio_route_lock:
+            self._invalidate_bt_cache()
+            if not self._is_linux() or not self._which("bluetoothctl"):
+                self._mock_bt_connected.add(mac)
+                sink_name = f"bluez_output.{mac.replace(':', '_')}.a2dp-sink"
+                routed = await self._set_default_sink_unlocked(sink_name, sink_name)
+                return {"ok": True, "mac": mac, **routed, "note": "mock connected"}
 
-        await self._run_cmd("bluetoothctl", "power", "on")
-        await self._run_cmd("bluetoothctl", "pair", mac, timeout=15.0)
-        await self._run_cmd("bluetoothctl", "trust", mac)
-        rc, stdout, stderr = await self._run_cmd("bluetoothctl", "connect", mac, timeout=15.0)
-        ok = rc == 0 or "Connection successful" in stdout
-        self._invalidate_bt_cache()
-        if ok:
-            bt_sink = None
-            address = mac.replace(":", "_").lower()
-            for _ in range(10):
-                sinks = await self.list_audio_sinks_async()
-                bt_sink = next((s for s in sinks if s["is_bluetooth"] and address in s["name"].lower()), None)
+            await self._run_cmd("bluetoothctl", "power", "on")
+            await self._run_cmd("bluetoothctl", "pair", mac, timeout=15.0)
+            await self._run_cmd("bluetoothctl", "trust", mac)
+            rc, stdout, stderr = await self._run_cmd("bluetoothctl", "connect", mac, timeout=15.0)
+            ok = rc == 0 or "Connection successful" in stdout
+            self._invalidate_bt_cache()
+            if ok:
+                bt_sink = None
+                address = mac.replace(":", "_").lower()
+                for _ in range(10):
+                    sinks = await self.list_audio_sinks_async()
+                    bt_sink = next((s for s in sinks if s["is_bluetooth"] and address in s["name"].lower()), None)
+                    if bt_sink:
+                        break
+                    await asyncio.sleep(0.5)
                 if bt_sink:
-                    break
-                await asyncio.sleep(0.5)
-            if bt_sink:
-                routed = await self.set_default_sink_async(bt_sink["id"], bt_sink["name"], bt_sink["mpv_device"])
-                return {"ok": True, "mac": mac, **routed}
-        return {
-            "ok": False,
-            "mac": mac,
-            "stdout": stdout.strip(),
-            "stderr": stderr.strip(),
-            "error": "蓝牙连接或 A2DP 音频输出未就绪",
-        }
+                    routed = await self._set_default_sink_unlocked(bt_sink["id"], bt_sink["name"], bt_sink["mpv_device"])
+                    return {"ok": True, "mac": mac, **routed}
+            return {
+                "ok": False,
+                "mac": mac,
+                "stdout": stdout.strip(),
+                "stderr": stderr.strip(),
+                "error": "蓝牙连接或 A2DP 音频输出未就绪",
+            }
 
     async def disconnect_bluetooth(self, mac: str) -> dict[str, Any]:
-        self._invalidate_bt_cache()
-        if not self._is_linux() or not self._which("bluetoothctl"):
-            self._mock_bt_connected.discard(mac)
-            routed = await self.set_default_sink_async("builtin", "builtin", "pipewire")
-            return {"ok": True, "mac": mac, **routed}
+        async with self._audio_route_lock:
+            self._invalidate_bt_cache()
+            if not self._is_linux() or not self._which("bluetoothctl"):
+                self._mock_bt_connected.discard(mac)
+                routed = await self._set_default_sink_unlocked("builtin", "builtin", "pipewire")
+                return {"ok": True, "mac": mac, **routed}
 
-        address = mac.replace(":", "_").lower()
-        sinks = await self.list_audio_sinks_async()
-        configured = config_store.config.music.audio_device.lower()
-        was_active = address in configured or any(
-            s["is_default"] and address in s["name"].lower() for s in sinks
-        )
-        rc, _, stderr = await self._run_cmd("bluetoothctl", "disconnect", mac)
-        self._invalidate_bt_cache()
-        if rc != 0:
-            return {"ok": False, "mac": mac, "error": stderr.strip() or "蓝牙断开失败"}
-        if not was_active:
-            return {"ok": True, "mac": mac}
-        sinks = await self.list_audio_sinks_async()
-        builtin = self.builtin_sink(sinks)
-        if builtin:
-            routed = await self.set_default_sink_async(builtin["id"], builtin["name"], builtin["mpv_device"])
-            return {"mac": mac, **routed}
-        return {"ok": False, "mac": mac, "error": "蓝牙已断开，本机扬声器尚未就绪"}
+            address = mac.replace(":", "_").lower()
+            sinks = await self.list_audio_sinks_async()
+            configured = config_store.config.music.audio_device.lower()
+            was_active = address in configured or any(
+                s["is_default"] and address in s["name"].lower() for s in sinks
+            )
+            rc, _, stderr = await self._run_cmd("bluetoothctl", "disconnect", mac)
+            self._invalidate_bt_cache()
+            if rc != 0:
+                return {"ok": False, "mac": mac, "error": stderr.strip() or "蓝牙断开失败"}
+            if not was_active:
+                return {"ok": True, "mac": mac}
+            sinks = await self.list_audio_sinks_async()
+            builtin = self.builtin_sink(sinks)
+            if builtin:
+                routed = await self._set_default_sink_unlocked(builtin["id"], builtin["name"], builtin["mpv_device"])
+                return {"mac": mac, **routed}
+            return {"ok": False, "mac": mac, "error": "蓝牙已断开，本机扬声器尚未就绪"}
 
     # --- PipeWire Sinks, Built-in DMIC, and Transactional Route Switching ---
 
@@ -344,18 +349,21 @@ class AudioRoutingService:
             if rc != 0:
                 logger.warning("Unable to restore %s: %s", control, stderr.strip())
 
+    async def _set_default_sink_unlocked(self, sink_id: str, sink_name: str = "", mpv_device: str = "") -> dict[str, Any]:
+        sinks = await self.list_audio_sinks_async()
+        selected = (
+            next((s for s in sinks if s["name"] == sink_name), None)
+            if sink_name
+            else next((s for s in sinks if s["id"] == sink_id), None)
+        )
+        default = next((s for s in sinks if s["is_default"]), None)
+        if selected is None:
+            return {"ok": False, "error": "目标音频输出不可用"}
+        return await self._switch_sink(selected, default)
+
     async def set_default_sink_async(self, sink_id: str, sink_name: str = "", mpv_device: str = "") -> dict[str, Any]:
         async with self._audio_route_lock:
-            sinks = await self.list_audio_sinks_async()
-            selected = (
-                next((s for s in sinks if s["name"] == sink_name), None)
-                if sink_name
-                else next((s for s in sinks if s["id"] == sink_id), None)
-            )
-            default = next((s for s in sinks if s["is_default"]), None)
-            if selected is None:
-                return {"ok": False, "error": "目标音频输出不可用"}
-            return await self._switch_sink(selected, default)
+            return await self._set_default_sink_unlocked(sink_id, sink_name, mpv_device)
 
     async def _switch_sink(self, selected: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
         task = asyncio.create_task(self._apply_audio_route(selected, previous))

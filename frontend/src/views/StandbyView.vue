@@ -31,10 +31,17 @@ const timeHHMM = computed(() => {
 
 const timeSec = computed(() => clockNow.value ? String(clockNow.value.getSeconds()).padStart(2, "0") : "");
 
-const dateStr = computed(() => {
+const dayKey = computed(() => {
   const d = clockNow.value;
   if (!d) return "";
-  const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+});
+
+const dateStr = computed(() => {
+  if (!dayKey.value) return "";
+  const [y, m, day] = dayKey.value.split("-").map(Number);
+  const d = new Date(y, m, day);
+  const datePart = `${y}年${m + 1}月${day}日`;
   const weekday = d.toLocaleDateString("zh-CN", { weekday: "long" });
   return `${datePart} ${weekday}`;
 });
@@ -143,6 +150,8 @@ onActivated(() => {
       <footer class="flex items-center justify-center">
         <div
           v-if="store.music.track"
+          role="button"
+          tabindex="0"
           @click="store.vinylPlayerOpen = true"
           class="glass-card-strong flex w-full max-w-2xl cursor-pointer items-center gap-4 rounded-3xl px-5 py-3.5 transition-transform active:scale-[0.99]"
         >

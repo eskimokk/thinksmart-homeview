@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onActivated, onDeactivated, onMounted, ref, watch } from "vue";
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { Bluetooth, RefreshCw, Speaker, Volume2 } from "lucide-vue-next";
 import { apiGet, apiPost, requireOperationSuccess, type OperationResult, type AudioSink, type BluetoothDevice } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -8,21 +8,42 @@ const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 
 const volume = ref(store.systemInfo?.volume ?? 60);
+const draggingVolume = ref(false);
+let volumeThrottleTimer: number | null = null;
 const btDevices = ref<BluetoothDevice[]>([]);
 const btScanning = ref(false);
 const btBusyMac = ref("");
+const sinkBusyId = ref("");
 const audioSinks = ref<AudioSink[]>([]);
 
-async function applyVolume() {
+async function applyVolume(target = volume.value) {
+  if (volumeThrottleTimer !== null) {
+    window.clearTimeout(volumeThrottleTimer);
+    volumeThrottleTimer = null;
+  }
   try {
-    const res = await apiPost<OperationResult & { volume: number }>("/api/system/volume", { percent: volume.value });
-    volume.value = res.volume;
+    const res = await apiPost<OperationResult & { volume: number }>("/api/system/volume", { percent: target });
+    if (!draggingVolume.value) volume.value = res.volume;
     requireOperationSuccess(res, "音量调整失败");
   } catch (err) {
     await store.refreshSystemInfo();
-    volume.value = store.systemInfo?.volume ?? volume.value;
+    if (!draggingVolume.value) volume.value = store.systemInfo?.volume ?? volume.value;
     emit("notify", err instanceof Error ? err.message : "音量调整失败");
   }
+}
+
+function previewVolume() {
+  draggingVolume.value = true;
+  if (volumeThrottleTimer !== null) return;
+  volumeThrottleTimer = window.setTimeout(() => {
+    volumeThrottleTimer = null;
+    void applyVolume(volume.value);
+  }, 120);
+}
+
+function commitVolume() {
+  draggingVolume.value = false;
+  void applyVolume(volume.value);
 }
 
 async function refreshBluetoothAndAudio() {
@@ -54,6 +75,7 @@ async function scanBluetooth() {
 }
 
 async function toggleBluetoothDevice(dev: BluetoothDevice) {
+  if (btBusyMac.value) return;
   btBusyMac.value = dev.mac;
   try {
     if (dev.connected) {
@@ -74,6 +96,8 @@ async function toggleBluetoothDevice(dev: BluetoothDevice) {
 }
 
 async function selectAudioSink(sink: AudioSink) {
+  if (sinkBusyId.value) return;
+  sinkBusyId.value = sink.id;
   try {
     const res = await apiPost<OperationResult>("/api/system/audio/output", {
       sink_id: sink.id,
@@ -86,22 +110,32 @@ async function selectAudioSink(sink: AudioSink) {
     emit("notify", err instanceof Error ? err.message : "音频输出切换失败");
   } finally {
     await refreshBluetoothAndAudio();
+    sinkBusyId.value = "";
   }
 }
 
 function refreshAudioPanel() {
-  if (store.systemInfo?.volume != null) volume.value = store.systemInfo.volume;
+  if (!draggingVolume.value && store.systemInfo?.volume != null) volume.value = store.systemInfo.volume;
   void refreshBluetoothAndAudio();
 }
 let needsRefresh = false;
 onMounted(refreshAudioPanel);
-onDeactivated(() => { needsRefresh = true; });
+onDeactivated(() => {
+  needsRefresh = true;
+  draggingVolume.value = false;
+});
+onUnmounted(() => {
+  if (volumeThrottleTimer !== null) {
+    window.clearTimeout(volumeThrottleTimer);
+    volumeThrottleTimer = null;
+  }
+});
 onActivated(() => {
   if (needsRefresh) refreshAudioPanel();
   needsRefresh = false;
 });
 watch(() => store.systemInfo?.volume, (value) => {
-  if (value != null) volume.value = value;
+  if (!draggingVolume.value && value != null) volume.value = value;
 });
 </script>
 
@@ -119,8 +153,11 @@ watch(() => store.systemInfo?.volume, (value) => {
         type="range"
         min="0"
         max="100"
-        @change="applyVolume"
-        class="mt-3 w-full accent-[var(--accent)]"
+        @pointerdown="draggingVolume = true"
+        @input="previewVolume"
+        @change="commitVolume"
+        @pointercancel="draggingVolume = false"
+        class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent)]"
       />
     </div>
 
@@ -139,8 +176,9 @@ watch(() => store.systemInfo?.volume, (value) => {
           v-for="sink in audioSinks"
           :key="sink.id"
           type="button"
+          :disabled="Boolean(sinkBusyId)"
           @click="selectAudioSink(sink)"
-          class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-left text-sm transition-colors"
+          class="glass-card flex items-center justify-between rounded-2xl px-4 py-3 text-left text-sm transition-colors disabled:opacity-60"
           :class="sink.is_default ? 'border-[var(--accent)] glass-card-strong' : ''"
         >
           <div class="min-w-0 pr-2">
@@ -149,7 +187,8 @@ watch(() => store.systemInfo?.volume, (value) => {
               {{ sink.is_bluetooth ? "蓝牙 A2DP 直连" : "本机扬声器" }}
             </p>
           </div>
-          <span v-if="sink.is_default" class="shrink-0 text-xs font-semibold text-[var(--accent)]">当前</span>
+          <span v-if="sinkBusyId === sink.id" class="shrink-0 text-xs text-[var(--text-muted)]">切换中…</span>
+          <span v-else-if="sink.is_default" class="shrink-0 text-xs font-semibold text-[var(--accent)]">当前</span>
         </button>
       </div>
     </div>
@@ -190,9 +229,9 @@ watch(() => store.systemInfo?.volume, (value) => {
           </div>
           <button
             type="button"
-            :disabled="btBusyMac === dev.mac"
+            :disabled="Boolean(btBusyMac)"
             @click="toggleBluetoothDevice(dev)"
-            class="shrink-0 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition-colors"
+            class="shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-55"
             :class="dev.connected ? 'bg-white/10 text-[var(--text-secondary)]' : 'bg-[var(--accent)] text-white'"
           >
             {{ btBusyMac === dev.mac ? "处理中…" : dev.connected ? "断开" : "连接" }}

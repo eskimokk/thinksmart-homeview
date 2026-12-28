@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thinksmart-backend"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight local daemon for ThinkSmart View desktop"
 requires-python = ">=3.11"
 dependencies = [

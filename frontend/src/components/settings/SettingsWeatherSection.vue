@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from "vue";
 import { RefreshCw } from "lucide-vue-next";
 import type { AppConfig } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -6,6 +7,7 @@ import { useAppStore } from "../../stores/app";
 const props = defineProps<{ draft: AppConfig }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
+const refreshing = ref(false);
 
 const cityPresets = [
   { city: "上海", lat: 31.2304, lon: 121.4737 },
@@ -17,6 +19,7 @@ const cityPresets = [
 ];
 
 async function applyCityPreset(p: { city: string; lat: number; lon: number }) {
+  const prevWeather = { ...props.draft.weather };
   const nextWeather = { city: p.city, latitude: p.lat, longitude: p.lon };
   props.draft.weather = { ...nextWeather };
   emit("notify", `正在获取 ${p.city} 实时天气…`);
@@ -24,7 +27,19 @@ async function applyCityPreset(p: { city: string; lat: number; lon: number }) {
     await store.patchConfig({ weather: nextWeather });
     emit("notify", `天气城市已切换为：${p.city}`);
   } catch (err) {
+    props.draft.weather = prevWeather;
     emit("notify", err instanceof Error ? `切换失败：${err.message}` : "切换失败");
+  }
+}
+
+async function handleRefreshWeather() {
+  if (refreshing.value) return;
+  refreshing.value = true;
+  try {
+    await store.refreshWeather();
+    emit("notify", store.weather?.error ? `刷新失败：${store.weather.error}` : "天气数据已更新");
+  } finally {
+    refreshing.value = false;
   }
 }
 </script>
@@ -87,11 +102,12 @@ async function applyCityPreset(p: { city: string; lat: number; lon: number }) {
       </div>
       <button
         type="button"
-        @click="store.refreshWeather()"
-        class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs text-[var(--text-secondary)]"
+        :disabled="refreshing"
+        @click="handleRefreshWeather"
+        class="glass-card flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs text-[var(--text-secondary)] active:scale-95 disabled:opacity-60"
       >
-        <RefreshCw :size="16" />
-        <span>立即刷新</span>
+        <RefreshCw :size="16" :class="refreshing ? 'animate-spin' : ''" />
+        <span>{{ refreshing ? "刷新中…" : "立即刷新" }}</span>
       </button>
     </div>
   </div>

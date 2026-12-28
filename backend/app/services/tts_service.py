@@ -53,7 +53,10 @@ class TtsService:
         self._echo_until = 0.0
 
     async def shutdown(self) -> None:
+        procs = list(self._active_procs)
         self.stop_playback()
+        if procs:
+            await asyncio.gather(*(self._terminate_and_reap(p, timeout=1.5) for p in procs), return_exceptions=True)
 
     def is_speaking(self) -> bool:
         return any(p.returncode is None for p in self._active_procs)
@@ -61,8 +64,10 @@ class TtsService:
     def echo_guard_active(self) -> bool:
         return self._playbacks_in_flight > 0 or time.monotonic() < self._echo_until
 
-    async def wait_for_echo_tail(self) -> None:
+    async def wait_for_echo_tail(self, stop_event: asyncio.Event | None = None) -> None:
         while self.echo_guard_active():
+            if stop_event is not None and stop_event.is_set():
+                return
             await asyncio.sleep(0.05)
 
     def _terminate_proc(self, proc: asyncio.subprocess.Process) -> bool:
@@ -249,13 +254,14 @@ class TtsService:
         try:
             wav_bytes = await self.synthesize_wav(text)
             if gen != self._playback_gen:
-                return False
+                return None
             with tempfile.NamedTemporaryFile(
                 prefix="thinksmart-tts-", suffix=".wav", dir=_runtime_temp_dir(), delete=False
             ) as tf:
                 tf.write(wav_bytes)
                 tmp_path = Path(tf.name)
-            return await self.play_wav_file(tmp_path, expected_gen=gen)
+            played = await self.play_wav_file(tmp_path, expected_gen=gen)
+            return None if (not played and gen != self._playback_gen) else played
         except asyncio.CancelledError:
             self.stop_playback()
             raise

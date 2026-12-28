@@ -2,6 +2,7 @@
 Description=ThinkSmart HomeView Local Python Backend (Vue SPA + API + Hardware)
 After=default.target pipewire.service wireplumber.service
 Wants=pipewire.service wireplumber.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

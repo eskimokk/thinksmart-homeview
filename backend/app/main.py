@@ -63,11 +63,14 @@ async def health():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    await ws_hub.connect(ws)
+    if not await ws_hub.connect(ws):
+        return
     try:
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         await ws_hub.disconnect(ws)
 
 

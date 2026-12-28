@@ -67,12 +67,20 @@ class VoiceAgent:
 
     async def _tool_weather_get(self, args: dict[str, Any]) -> dict[str, Any]:
         w = await fetch_weather(args.get("city"))
+        day = str(args.get("day", "today")).strip().lower()
         if not w.get("error") and w.get("temp") is not None:
             prefix = "上次获取的天气显示，" if w.get("stale") else ""
-            spoken = f"{prefix}{w['city']}{w['condition']}，气温 {round(w['temp'])} 度"
-            if w.get("temp_min") is not None and w.get("temp_max") is not None:
-                spoken += f"，今天 {round(w['temp_min'])} 到 {round(w['temp_max'])} 度"
-            w["spoken"] = spoken + "。"
+            if day == "tomorrow" and isinstance(w.get("tomorrow"), dict):
+                tmr = w["tomorrow"]
+                spoken = f"{prefix}{w['city']}明天{tmr.get('condition') or '天气暂不可用'}"
+                if tmr.get("temp_min") is not None and tmr.get("temp_max") is not None:
+                    spoken += f"，气温 {round(tmr['temp_min'])} 到 {round(tmr['temp_max'])} 度"
+                w["spoken"] = spoken + "。"
+            elif day != "tomorrow":
+                spoken = f"{prefix}{w['city']}{w['condition']}，气温 {round(w['temp'])} 度"
+                if w.get("temp_min") is not None and w.get("temp_max") is not None:
+                    spoken += f"，今天 {round(w['temp_min'])} 到 {round(w['temp_max'])} 度"
+                w["spoken"] = spoken + "。"
         elif not w.get("error"):
             w["error"] = "暂时无法获取天气数据"
         return w
@@ -93,7 +101,19 @@ class VoiceAgent:
         return {"date": d_str, "weekday": wd, "time": t_str, "spoken": f"现在是{d_str}{wd} {t_str}。"}
 
     async def _tool_ui_navigate(self, args: dict[str, Any]) -> dict[str, Any]:
-        payload = {k: args[k] for k in ("tab", "settings_section") if k in args}
+        valid_tabs = {"standby", "music", "settings"}
+        valid_sections = {"appearance", "standby", "network", "audio", "netease", "weather", "home_assistant", "voice", "system"}
+        payload: dict[str, Any] = {}
+        if "tab" in args:
+            tab = str(args["tab"])
+            if tab not in valid_tabs:
+                return {"ok": False, "error": f"不支持的页面: {tab}"}
+            payload["tab"] = tab
+        if "settings_section" in args:
+            section = str(args["settings_section"])
+            if section not in valid_sections:
+                return {"ok": False, "error": f"不支持的设置分栏: {section}"}
+            payload["settings_section"] = section
         if "vinyl_open" in args:
             payload["vinyl_open"] = bool(args["vinyl_open"])
         await ws_hub.broadcast("ui", payload)
@@ -130,7 +150,8 @@ class VoiceAgent:
         if args.get("delta") is not None:
             res = await hardware_service.adjust_brightness_async(int(args["delta"]))
         else:
-            res = await hardware_service.set_brightness_async(int(args.get("percent", 70)))
+            raw_pct = args.get("percent")
+            res = await hardware_service.set_brightness_async(int(raw_pct if raw_pct is not None else 70))
         return {**res, "spoken": "亮度调整失败。" if res.get("error") else f"亮度已调至 {res['brightness']}%。"}
 
     async def _tool_display_sleep(self, _args: dict[str, Any]) -> dict[str, Any]:
@@ -145,7 +166,8 @@ class VoiceAgent:
         if args.get("delta") is not None:
             res = await hardware_service.adjust_volume_async(int(args["delta"]))
         else:
-            res = await hardware_service.set_volume_async(int(args.get("percent", 50)))
+            raw_pct = args.get("percent")
+            res = await hardware_service.set_volume_async(int(raw_pct if raw_pct is not None else 50))
         return {**res, "spoken": "音量调整失败。" if res.get("error") else f"音量已调至 {res['volume']}%。"}
 
     async def _tool_audio_switch_output(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -159,7 +181,9 @@ class VoiceAgent:
         return {"bluetooth_devices": bt, "audio_sinks": sinks}
 
     async def _tool_music_play(self, args: dict[str, Any]) -> dict[str, Any]:
-        query = str(args["query"])
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "error": "请提供要播放的歌名或歌手", "spoken": "您想听哪首歌呢？"}
         songs = await asyncio.to_thread(netease_service.search, query, 1)
         if not songs:
             return {"ok": False, "error": f"未在网易云音乐找到「{query}」", "spoken": f"没有找到{query}。"}
@@ -173,7 +197,18 @@ class VoiceAgent:
         res = await mpv_player.play_url(url, songs[0])
         return {**res, "spoken": "这首歌暂时无法播放。" if res.get("ok") is False else f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
 
-    async def _tool_music_toggle_pause(self, _args: dict[str, Any]) -> dict[str, Any]:
+    async def _tool_music_toggle_pause(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "toggle").strip().lower()
+        if action == "pause":
+            if not mpv_player.is_playing:
+                return {**mpv_player.status(), "ok": True, "spoken": "当前已经暂停播放了。"}
+            res = await mpv_player.toggle_pause()
+            return {**res, "spoken": "暂停播放失败。" if res.get("ok") is False else "已暂停播放。"}
+        if action == "resume":
+            if mpv_player.is_playing:
+                return {**mpv_player.status(), "ok": True, "spoken": "当前已经在播放了。"}
+            res = await mpv_player.toggle_pause()
+            return {**res, "spoken": "继续播放失败。" if res.get("ok") is False else "已继续播放。"}
         res = await mpv_player.toggle_pause()
         return {**res, "spoken": "切换播放状态失败。" if res.get("ok") is False else "已切换播放状态。"}
 
@@ -204,7 +239,12 @@ class VoiceAgent:
         return {"ok": True, "spoken": "已收藏当前歌曲。" if liked else "已取消收藏当前歌曲。"}
 
     async def _tool_ha_call_service(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await ha_client.call_service(args["domain"], args["service"], args["entity_id"])
+        domain = str(args.get("domain") or "").strip()
+        service = str(args.get("service") or "").strip()
+        entity_id = str(args.get("entity_id") or "").strip()
+        if not (domain and service and entity_id):
+            return {"ok": False, "error": "缺少智能家居设备或服务参数", "spoken": "缺少要控制的设备信息。"}
+        return await ha_client.call_service(domain, service, entity_id)
 
     async def _tool_system_get_info(self, _args: dict[str, Any]) -> dict[str, Any]:
         return hardware_service.get_system_info()
@@ -220,6 +260,7 @@ class VoiceAgent:
 
     async def _tool_voice_set_audio_options(self, args: dict[str, Any]) -> dict[str, Any]:
         option_labels = {
+            "aec_enabled": ("开启回声消除", "关闭回声消除"),
             "enc_enabled": ("开启背景降噪", "关闭背景降噪"),
             "barge_in_enabled": ("开启语音打断", "关闭语音打断"),
             "beamforming_enabled": ("开启双麦波束成形", "关闭双麦波束成形"),
@@ -244,6 +285,7 @@ class VoiceAgent:
         return {
             "ok": True,
             "enc_enabled": vc.enc_enabled,
+            "aec_enabled": vc.aec_enabled,
             "barge_in_enabled": vc.barge_in_enabled,
             "beamforming_enabled": vc.beamforming_enabled,
             "kws_input_mode": vc.kws_input_mode,
@@ -341,7 +383,8 @@ class VoiceAgent:
                 for tc in tool_calls:
                     fn_name = tc["function"]["name"]
                     try:
-                        fn_args = json.loads(tc["function"].get("arguments") or "{}")
+                        parsed_args = json.loads(tc["function"].get("arguments") or "{}")
+                        fn_args = parsed_args if isinstance(parsed_args, dict) else {}
                     except json.JSONDecodeError:
                         fn_args = {}
                     result = await self.execute_tool(fn_name, fn_args)
@@ -355,20 +398,27 @@ class VoiceAgent:
                         }
                     )
 
-                if len(actions) == 1 and actions[0]["result"].get("spoken"):
+                needs_llm_summary = (
+                    len(actions) == 1
+                    and actions[0]["tool"] == "weather_get"
+                    and any(k in text for k in ("明", "后天", "下雨", "穿"))
+                    and actions[0]["args"].get("day") != "tomorrow"
+                )
+                if len(actions) == 1 and actions[0]["result"].get("spoken") and not needs_llm_summary:
                     reply = str(actions[0]["result"]["spoken"])
                 else:
-                    follow = await client.post(
-                        chat_url,
-                        headers=headers,
-                        json={"model": vc.llm_model, "messages": messages},
-                        timeout=25.0,
-                    )
-                    reply = (
-                        str(follow.json()["choices"][0]["message"].get("content") or "").strip()
-                        if follow.status_code < 400
-                        else ""
-                    )
+                    reply = ""
+                    try:
+                        follow = await client.post(
+                            chat_url,
+                            headers=headers,
+                            json={"model": vc.llm_model, "messages": messages},
+                            timeout=25.0,
+                        )
+                        if follow.status_code < 400:
+                            reply = str(follow.json()["choices"][0]["message"].get("content") or "").strip()
+                    except Exception as follow_exc:
+                        logger.warning("2nd-turn LLM summary failed after tool execution: %s", follow_exc)
                     if not reply:
                         reply = str(actions[-1]["result"].get("spoken") or "已经帮您处理好了。")
             else:

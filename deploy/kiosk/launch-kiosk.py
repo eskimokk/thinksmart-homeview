@@ -12,8 +12,10 @@ import tempfile
 import time
 
 HEARTBEAT_TIMEOUT = 35
+MAX_KIOSK_LOG_BYTES = 2 * 1024 * 1024
 KIOSK = Path(__file__).with_name("thinksmart-kiosk.py")
 KIOSK_LOG = Path(os.environ.get("THINKSMART_KIOSK_LOG", "/tmp/kiosk.log"))
+_stop_requested = False
 
 
 def renderer_environment(mode: str, heartbeat: Path) -> dict[str, str]:
@@ -82,6 +84,16 @@ def _compositor_context_lost(since_offset: int, log_path: Path = KIOSK_LOG) -> t
         return False, since_offset
 
 
+def _trim_kiosk_log_if_needed(log_path: Path = KIOSK_LOG) -> None:
+    """Keep /tmp/kiosk.log bounded on 192 MiB tmpfs across weeks of 24/7 uptime."""
+    try:
+        if log_path.stat().st_size > MAX_KIOSK_LOG_BYTES:
+            with log_path.open("r+b") as f:
+                f.truncate(0)
+    except OSError:
+        pass
+
+
 def _request_sway_restart() -> None:
     try:
         subprocess.run(["swaymsg", "exit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
@@ -102,6 +114,9 @@ def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
     last_stamp = None
     try:
         while process.poll() is None:
+            if _stop_requested:
+                return 0
+            _trim_kiosk_log_if_needed()
             try:
                 stamp = heartbeat.stat().st_mtime_ns
             except FileNotFoundError:
@@ -125,25 +140,34 @@ def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
 
 
 def main() -> int:
+    global _stop_requested
+    _stop_requested = False
     mode = os.environ.get("THINKSMART_KIOSK_RENDERER", "gpu")
     if mode not in ("gpu", "software"):
         print(f"Invalid kiosk renderer: {mode}", file=sys.stderr)
         return 2
+
+    def _handle_stop(*_args) -> None:
+        global _stop_requested
+        _stop_requested = True
+
     # A normal window close ends the launcher; a crash or rendering stall
     # in GPU mode automatically starts the known-good software renderer.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, _handle_stop)
     runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     with tempfile.TemporaryDirectory(prefix="thinksmart-kiosk-", dir=runtime) as directory:
         heartbeat = Path(directory) / "frame"
-        result = run_kiosk(mode, heartbeat, sys.argv[1:])
-        if mode == "gpu" and result != 0:
-            while True:
-                result = run_kiosk("software", heartbeat, sys.argv[1:])
-                if result == 0:
-                    return 0
-                print(f"ThinkSmart kiosk: software renderer exited ({result}), restarting in 2s", flush=True)
-                time.sleep(2)
-        return result
+        if mode == "gpu":
+            result = run_kiosk("gpu", heartbeat, sys.argv[1:])
+            if result == 0 or _stop_requested:
+                return 0
+        while not _stop_requested:
+            result = run_kiosk("software", heartbeat, sys.argv[1:])
+            if result == 0 or _stop_requested:
+                return 0
+            print(f"ThinkSmart kiosk: software renderer exited ({result}), restarting in 2s", flush=True)
+            time.sleep(2)
+        return 0
 
 
 if __name__ == "__main__":

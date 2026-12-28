@@ -141,11 +141,12 @@ class HardwareService:
         return res
 
     async def on_config_updated(self, prev, saved) -> None:
-        if prev.screen.brightness != saved.screen.brightness or (
-            prev.screen.auto_brightness and not saved.screen.auto_brightness
-        ):
-            self._brightness = max(1, saved.screen.brightness)
-            if self._screen_on:
+        auto_disabled = prev.screen.auto_brightness and not saved.screen.auto_brightness
+        if prev.screen.brightness != saved.screen.brightness or auto_disabled:
+            target = max(1, saved.screen.brightness)
+            already_applied = self._screen_on and self._brightness == target and not auto_disabled
+            self._brightness = target
+            if self._screen_on and not already_applied:
                 res = self._apply_brightness(self._brightness, True)
                 await self._broadcast_screen(res)
         if prev.screen.auto_sleep_seconds != saved.screen.auto_sleep_seconds:
@@ -235,13 +236,21 @@ class HardwareService:
     def safe_halt(self) -> dict[str, Any]:
         """ThinkSmart View has no power button: use `systemctl halt` instead of `poweroff`."""
         if IS_LINUX:
-            subprocess.Popen(["sudo", "-n", "systemctl", "halt"])
-        return {"action": "halt", "note": "屏幕完全黑屏后请等待 10 秒再拔除电源。"}
+            try:
+                subprocess.Popen(["sudo", "-n", "systemctl", "halt"])
+            except OSError as exc:
+                logger.error("Failed to invoke systemctl halt: %s", exc)
+                return {"ok": False, "action": "halt", "error": str(exc)}
+        return {"ok": True, "action": "halt", "note": "屏幕完全黑屏后请等待 10 秒再拔除电源。"}
 
     def reboot(self) -> dict[str, Any]:
         if IS_LINUX:
-            subprocess.Popen(["sudo", "-n", "systemctl", "reboot"])
-        return {"action": "reboot"}
+            try:
+                subprocess.Popen(["sudo", "-n", "systemctl", "reboot"])
+            except OSError as exc:
+                logger.error("Failed to invoke systemctl reboot: %s", exc)
+                return {"ok": False, "action": "reboot", "error": str(exc)}
+        return {"ok": True, "action": "reboot"}
 
     # --- Background Watchers ---
 

@@ -16,7 +16,7 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --action=add --subsystem-match=backlight
 sudo udevadm trigger --subsystem-match=i2c-dev
 sudo udevadm settle
-sudo usermod -aG video,i2c,netdev ubuntu
+sudo usermod -aG video,i2c,netdev,input ubuntu
 
 sudo mkdir -p /etc/polkit-1/rules.d
 sudo cp "$REPO_DIR/deploy/polkit/45-thinksmart-networkmanager.rules" /etc/polkit-1/rules.d/45-thinksmart-networkmanager.rules
@@ -130,6 +130,10 @@ test -x "$REPO_DIR/deploy/kiosk/launch-sway.sh"
 sudo cp "$REPO_DIR/deploy/greetd/config.toml" /etc/greetd/config.toml
 
 echo "==> [6/7] Enabling FastAPI user backend & silent TAS5782M warm-up services (linger enabled)..."
+# Software AEC reads the native speaker monitor and requires SpeexDSP.
+if ! command -v parec >/dev/null || ! ldconfig -p | grep 'libspeexdsp.so.1' >/dev/null; then
+  sudo apt-get install -y pulseaudio-utils libspeexdsp1
+fi
 sudo loginctl enable-linger ubuntu
 mkdir -p ~/.config/systemd/user
 cp "$REPO_DIR/deploy/systemd/thinksmart-backend.service" ~/.config/systemd/user/thinksmart-backend.service

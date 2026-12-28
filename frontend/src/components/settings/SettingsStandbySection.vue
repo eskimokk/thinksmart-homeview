@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { Check, Clock, Image, Trash2, Upload, X } from "lucide-vue-next";
 import {
   apiDelete,
@@ -18,8 +18,13 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 const uploadingPhotos = ref(false);
 const confirmClear = ref(false);
 const galleryVisible = ref(false);
+const deletingPhotoIds = ref<Set<string>>(new Set());
 let clearConfirmTimer: number | null = null;
 const MAX_BATCH_BYTES = 20 * 1024 * 1024;
+
+function photoThumbUrl(url: string): string {
+  return `${url}${url.includes("?") ? "&" : "?"}w=320`;
+}
 
 const intervalOptions = [
   { value: 15, label: "15 秒" },
@@ -57,8 +62,18 @@ async function patchUiOption(partialUi: Partial<AppConfig["ui"]>, msg?: string) 
     await store.patchConfig({ ui: partialUi });
     Object.assign(props.draft.ui, partialUi);
     if (msg) emit("notify", msg);
+    return true;
   } catch (err) {
     emit("notify", err instanceof Error ? `保存失败：${err.message}` : "保存失败");
+    return false;
+  }
+}
+
+async function toggleUiCheckbox(field: "photo_show_clock" | "photo_show_weather", event: Event) {
+  const input = event.target as HTMLInputElement;
+  const ok = await patchUiOption({ [field]: input.checked });
+  if (!ok) {
+    input.checked = Boolean(props.draft.ui[field]);
   }
 }
 
@@ -131,12 +146,18 @@ async function selectPhotoOnScreen(photoId: string) {
 }
 
 async function removePhoto(photoId: string) {
+  if (deletingPhotoIds.value.has(photoId)) return;
+  deletingPhotoIds.value = new Set(deletingPhotoIds.value).add(photoId);
   try {
     const res = await apiDelete<PhotoGalleryState>(`/api/photos/${encodeURIComponent(photoId)}`);
     store.applyPhotoGallery(res);
     emit("notify", "已删除照片");
   } catch (err) {
     emit("notify", err instanceof Error ? err.message : "删除失败");
+  } finally {
+    const next = new Set(deletingPhotoIds.value);
+    next.delete(photoId);
+    deletingPhotoIds.value = next;
   }
 }
 
@@ -163,6 +184,12 @@ async function clearAllPhotos() {
   }
 }
 
+function clearTimerAndConfirm() {
+  confirmClear.value = false;
+  if (clearConfirmTimer !== null) window.clearTimeout(clearConfirmTimer);
+  clearConfirmTimer = null;
+}
+
 onMounted(() => {
   galleryVisible.value = true;
   void store.refreshPhotos();
@@ -170,10 +197,9 @@ onMounted(() => {
 onActivated(() => { galleryVisible.value = true; });
 onDeactivated(() => {
   galleryVisible.value = false;
-  confirmClear.value = false;
-  if (clearConfirmTimer !== null) window.clearTimeout(clearConfirmTimer);
-  clearConfirmTimer = null;
+  clearTimerAndConfirm();
 });
+onUnmounted(clearTimerAndConfirm);
 </script>
 
 <template>
@@ -308,7 +334,7 @@ onDeactivated(() => {
             :checked="draft.ui.photo_show_clock"
             type="checkbox"
             class="h-4 w-4 accent-[var(--accent)]"
-            @change="patchUiOption({ photo_show_clock: ($event.target as HTMLInputElement).checked })"
+            @change="toggleUiCheckbox('photo_show_clock', $event)"
           />
           <span>左下角显示时间与日期</span>
         </label>
@@ -317,7 +343,7 @@ onDeactivated(() => {
             :checked="draft.ui.photo_show_weather"
             type="checkbox"
             class="h-4 w-4 accent-[var(--accent)]"
-            @change="patchUiOption({ photo_show_weather: ($event.target as HTMLInputElement).checked })"
+            @change="toggleUiCheckbox('photo_show_weather', $event)"
           />
           <span>右上角显示天气</span>
         </label>
@@ -373,7 +399,7 @@ onDeactivated(() => {
           class="group relative aspect-[16/10] overflow-hidden rounded-xl border border-white/10 bg-black/40"
         >
           <img
-            :src="photo.url"
+            :src="photoThumbUrl(photo.url)"
             alt=""
             loading="lazy"
             decoding="async"
@@ -383,11 +409,12 @@ onDeactivated(() => {
           />
           <button
             type="button"
+            :disabled="deletingPhotoIds.has(photo.id)"
             @click.stop="removePhoto(photo.id)"
             title="删除照片"
-            class="absolute top-1.5 right-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/70 text-white/90 hover:bg-rose-500"
+            class="absolute top-1.5 right-1.5 flex h-9 w-9 items-center justify-center rounded-full bg-black/75 text-white/90 hover:bg-rose-500 active:scale-95 disabled:opacity-50"
           >
-            <X :size="14" />
+            <X :size="15" />
           </button>
         </div>
       </div>

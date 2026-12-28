@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onUnmounted } from "vue";
 import { Check, Sparkles, SunMoon } from "lucide-vue-next";
 import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
 import { useAppStore } from "../../stores/app";
@@ -7,15 +8,23 @@ const props = defineProps<{ draft: AppConfig }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 
+let brightnessThrottleTimer: number | null = null;
+let lastSentBrightness = -1;
+
 async function selectThemeMode(mode: "ambient" | "auto_day_night") {
   props.draft.ui.theme_mode = mode;
   await store.setThemeMode(mode);
   emit("notify", mode === "ambient" ? "已切换为：专辑封面氛围光" : "已切换为：日夜自动切换");
 }
 
-async function applyBrightness() {
+async function applyBrightness(target = props.draft.screen.brightness) {
+  if (brightnessThrottleTimer !== null) {
+    window.clearTimeout(brightnessThrottleTimer);
+    brightnessThrottleTimer = null;
+  }
+  lastSentBrightness = target;
   try {
-    const res = await apiPost<OperationResult>("/api/system/brightness", { percent: props.draft.screen.brightness });
+    const res = await apiPost<OperationResult>("/api/system/brightness", { percent: target });
     requireOperationSuccess(res, "亮度调整失败");
   } catch (err) {
     await store.refreshConfig();
@@ -23,6 +32,22 @@ async function applyBrightness() {
     emit("notify", err instanceof Error ? err.message : "亮度调整失败");
   }
 }
+
+function previewBrightness() {
+  const target = props.draft.screen.brightness;
+  if (target === lastSentBrightness || brightnessThrottleTimer !== null) return;
+  brightnessThrottleTimer = window.setTimeout(() => {
+    brightnessThrottleTimer = null;
+    void applyBrightness(props.draft.screen.brightness);
+  }, 120);
+}
+
+onUnmounted(() => {
+  if (brightnessThrottleTimer !== null) {
+    window.clearTimeout(brightnessThrottleTimer);
+    brightnessThrottleTimer = null;
+  }
+});
 </script>
 
 <template>
@@ -129,8 +154,9 @@ async function applyBrightness() {
           type="range"
           min="5"
           max="100"
-          @change="applyBrightness"
-          class="mt-2 w-full accent-[var(--accent)]"
+          @input="previewBrightness"
+          @change="applyBrightness()"
+          class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent)]"
         />
       </div>
 

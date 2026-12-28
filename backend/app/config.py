@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 from pathlib import Path
@@ -72,6 +73,7 @@ class VoiceConfig(BaseModel):
     wake_word_pinyin: str = "n ǐ h ǎo x iǎo l iú"
     kws_threshold: float = 0.25
     kws_input_mode: Literal["dual_channel", "mono", "broadside"] = "mono"
+    aec_enabled: bool = True
     beamforming_enabled: bool = True
     mic_distance_m: float = Field(default=0.07, ge=0.02, le=0.50)
     enc_enabled: bool = True
@@ -151,6 +153,7 @@ ConfigListener = Callable[[AppConfig, AppConfig], Awaitable[None]]
 class ConfigStore:
     def __init__(self) -> None:
         self._listeners: list[ConfigListener] = []
+        self._write_lock = asyncio.Lock()
         self.config = self.load()
 
     def subscribe(self, listener: ConfigListener) -> None:
@@ -180,10 +183,9 @@ class ConfigStore:
         self.config = updated
         return self.config
 
-    async def update(self, updated: AppConfig) -> AppConfig:
-        """Persist full config, broadcast to WebSocket clients (masking secrets for unauthed LAN peers), and notify subscribers."""
+    async def _update_unlocked(self, updated: AppConfig) -> AppConfig:
         prev = self.config.model_copy(deep=True)
-        saved = self.save(updated)
+        saved = await asyncio.to_thread(self.save, updated)
         full_dump = saved.model_dump()
         pin = saved.server.lan_pin.strip()
         await ws_hub.broadcast(
@@ -196,11 +198,17 @@ class ConfigStore:
             await listener(prev, saved)
         return saved
 
+    async def update(self, updated: AppConfig) -> AppConfig:
+        """Persist full config, broadcast to WebSocket clients (masking secrets for unauthed LAN peers), and notify subscribers."""
+        async with self._write_lock:
+            return await self._update_unlocked(updated)
+
     async def patch(self, partial: dict[str, Any]) -> AppConfig:
         """Atomically merge and validate a partial config dictionary, persist, and broadcast."""
-        merged = _deep_merge(self.config.model_dump(), partial)
-        validated = AppConfig.model_validate(merged)
-        return await self.update(validated)
+        async with self._write_lock:
+            merged = _deep_merge(self.config.model_dump(), partial)
+            validated = AppConfig.model_validate(merged)
+            return await self._update_unlocked(validated)
 
 
 config_store = ConfigStore()

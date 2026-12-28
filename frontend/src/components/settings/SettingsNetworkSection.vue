@@ -70,15 +70,21 @@ function selectNetwork(net: WifiNetwork) {
   }
 }
 
+const isLocalKiosk = ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname);
+
 function enterHiddenMode() {
   isHiddenMode.value = true;
   selectedSsid.value = "";
   wifiPassword.value = "";
-  keyboardTarget.value = "ssid";
+  if (isLocalKiosk) keyboardTarget.value = "ssid";
 }
 
 function openKeyboard(target: "ssid" | "password") {
   keyboardTarget.value = target;
+}
+
+function maybeOpenKioskKeyboard(target: "ssid" | "password") {
+  if (isLocalKiosk) keyboardTarget.value = target;
 }
 
 function handleKeyboardConfirm(val: string) {
@@ -199,7 +205,7 @@ onActivated(() => {
           v-model="selectedSsid"
           type="text"
           placeholder="点击输入隐藏 Wi-Fi 名称 (SSID)"
-          @click="openKeyboard('ssid')"
+          @click="maybeOpenKioskKeyboard('ssid')"
           class="glass-card h-12 flex-1 rounded-xl px-4 text-sm outline-none"
         />
         <button
@@ -218,7 +224,7 @@ onActivated(() => {
           v-model="wifiPassword"
           type="password"
           :placeholder="selectedSsid ? `点击输入 ${selectedSsid} 的密码（已保存可留空）` : '点击输入密码（开放网络可留空）'"
-          @click="openKeyboard('password')"
+          @click="maybeOpenKioskKeyboard('password')"
           class="glass-card h-12 flex-1 rounded-xl px-4 text-sm outline-none"
         />
         <div
