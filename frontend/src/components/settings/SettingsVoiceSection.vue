@@ -122,7 +122,7 @@ onActivated(() => {
           v-if="voiceStatus"
           class="surface-group inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs text-[var(--text-secondary)]"
         >
-          <span class="h-2 w-2 rounded-full" :class="voiceStatus.kws_running ? 'bg-[var(--signal-positive)]' : 'bg-amber-400'" />
+          <span class="h-2 w-2 rounded-full" :class="voiceStatus.kws_running ? 'bg-[var(--signal-positive)]' : 'bg-[var(--signal-warning)]'" />
           <span>
             {{
               voiceStatus.kws_running

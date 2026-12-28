@@ -7,7 +7,7 @@
 #      - OpenAI Function Calling 的 tools schema
 #      - System Prompt 能力说明与示例
 #      - 本地高频零延迟 fast_path 正则路由
-#      - 前端「设置 → 语音与大模型」展示的实时语音能力清单
+#      - 前端「设置 → 语音助手」展示的实时语音能力清单
 #   3. 修改本文件后，后端自动热加载（无需手工同步多处代码）。
 # ==============================================================================
 
@@ -85,7 +85,7 @@ capabilities:
   - id: ui_navigate
     module: ui
     title: "切换界面与黑胶唱盘页"
-    ui_sync: "左侧导航栏（待机 / 音乐 / 设置）及底部播放条黑胶开关"
+    ui_sync: "左侧悬浮导轨 / 手机底栏（时钟 / 相框 / 音乐 / 设置）及底部播放条黑胶开关"
     enabled_when: always
     description: "切换当前屏幕显示的页面（待机桌面、音乐发现页、系统设置某分栏），或打开/收起全屏黑胶唱盘歌词页。"
     examples:
@@ -120,15 +120,15 @@ capabilities:
         args: { tab: "settings" }
       - pattern: "^(打开|进入)(蓝牙设置|声音设置|音频设置|声音与蓝牙)$"
         args: { tab: "settings", settings_section: "audio" }
-      - pattern: "^(打开|进入)(网络设置|WiFi设置|wifi设置|Wi-Fi设置)$"
+      - pattern: "^(打开|进入)(网络设置|网络与访问|WiFi设置|wifi设置|Wi-Fi设置)$"
         args: { tab: "settings", settings_section: "network" }
-      - pattern: "^(打开|进入)(语音设置|语音与大模型|大模型设置)$"
+      - pattern: "^(打开|进入)(语音设置|语音助手|语音与大模型|大模型设置)$"
         args: { tab: "settings", settings_section: "voice" }
 
   - id: ui_set_theme_mode
     module: appearance
     title: "切换视觉风格（氛围光 / 日夜自动）"
-    ui_sync: "设置 → 外观与显示 → 视觉风格 / 左侧栏主题快切按钮"
+    ui_sync: "设置 → 外观与显示 → 视觉风格 / 左侧悬浮导轨主题快切按钮（氛围 ↔ 日夜自动）"
     enabled_when: always
     description: "切换桌面视觉风格：'ambient' 为专辑封面氛围光，'auto_day_night' 为日夜自动切换。"
     examples:
@@ -145,7 +145,7 @@ capabilities:
   - id: ui_set_standby_mode
     module: appearance
     title: "切换待机模式（时钟与天气 / 电子相框）"
-    ui_sync: "设置 → 待机与相框 → 待机显示模式 / 左侧栏待机按钮快切"
+    ui_sync: "左侧悬浮导轨 / 手机底栏（时钟 / 相框） / 设置 → 待机与相框 → 待机显示模式"
     enabled_when: always
     description: "切换待机主屏显示模式：'photo_frame' 为全屏电子相框轮播模式，'clock' 为超大时钟与天气模式。"
     examples:
@@ -168,7 +168,7 @@ capabilities:
   - id: photo_frame_control
     module: appearance
     title: "切换电子相框照片（下一张 / 上一张）"
-    ui_sync: "待机电子相框 → 轻点画面左右切图"
+    ui_sync: "待机电子相框 → 左右横扫或唤出控件后轻点画面左右切图"
     enabled_when: always
     description: "相册中至少有两张照片时点亮屏幕、进入电子相框并切换下一张或上一张照片。"
     examples:
@@ -288,7 +288,7 @@ capabilities:
   - id: audio_switch_output
     module: audio
     title: "切换蓝牙音箱 / 本机扬声器"
-    ui_sync: "设置 → 声音与蓝牙 → 音频输出设备 & 蓝牙音箱连接"
+    ui_sync: "音乐底栏 / 黑胶唱盘页音频输出选择器 / 设置 → 声音与蓝牙"
     enabled_when: always
     description: "连接并切换到指定蓝牙音箱 A2DP 输出，或切回本机 PipeWire S16LE 扬声器。"
     examples:
@@ -466,7 +466,7 @@ capabilities:
   - id: ha_call_service
     module: home_assistant
     title: "控制 Home Assistant 智能家居设备"
-    ui_sync: "待机页右侧 HA 快捷侧边条 / 设置 → Home Assistant"
+    ui_sync: "待机页右侧 HA 快捷悬浮条 / 设置 → 智能家居"
     enabled_when: ha_configured
     description: "调用 Home Assistant 服务控制灯光、开关、风扇、空调等实体。"
     examples:
@@ -505,7 +505,7 @@ capabilities:
   - id: voice_set_ack_phrase
     module: voice
     title: "修改唤醒后或识别后固定应答词"
-    ui_sync: "设置 → 语音与大模型 → 唤醒后固定应答词 / 识别后固定应答词"
+    ui_sync: "设置 → 语音助手 → 唤醒后固定应答词 / 识别后固定应答词"
     enabled_when: always
     description: "修改唤醒后的固定应答词（如「我在哦」）或 ASR 识别成功后的固定应答词（如「我看看！」），并自动用当前百炼音色重新生成本地音频。"
     examples:
@@ -526,7 +526,7 @@ capabilities:
   - id: voice_set_audio_options
     module: voice
     title: "设置唤醒麦克风、回声消除、背景降噪、双麦波束成形或语音打断"
-    ui_sync: "设置 → 语音与大模型 → 远场双麦声学前端与语音打断"
+    ui_sync: "设置 → 语音助手 → 高级远场声学与打断参数"
     enabled_when: always
     description: "设置远场语音前端：aec_enabled（内置扬声器回声消除，覆盖待机唤醒和识别）、kws_input_mode（左麦单路、双麦独立并行或双麦混合单路，仅影响待机唤醒）、enc_enabled（GTCRN 背景降噪）、barge_in_enabled（有效 AEC 时支持播报中打断）、beamforming_enabled（双麦阵列波束成形）。"
     examples:

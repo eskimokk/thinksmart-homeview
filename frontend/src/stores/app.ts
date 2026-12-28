@@ -312,13 +312,25 @@ export const useAppStore = defineStore("app", () => {
   function revealPhotoChrome(autoHide = true) {
     clearPhotoChromeTimer();
     photoChromeVisible.value = true;
-    if (autoHide && activeTab.value === "standby" && config.value.ui.standby_mode === "photo_frame") {
+    if (
+      autoHide &&
+      activeTab.value === "standby" &&
+      config.value.ui.standby_mode === "photo_frame" &&
+      photoRefs.photos.value.length > 0
+    ) {
       photoChromeTimer = window.setTimeout(() => {
         photoChromeVisible.value = false;
         photoChromeTimer = null;
       }, 5000);
     }
   }
+
+  watch([activeTab, () => config.value.ui.standby_mode], ([tab, mode]) => {
+    if (tab !== "standby" || mode !== "photo_frame") {
+      clearPhotoChromeTimer();
+      photoChromeVisible.value = true;
+    }
+  });
 
   function clearVoiceHideTimer() {
     if (voiceHideTimer !== null) {
@@ -335,6 +347,21 @@ export const useAppStore = defineStore("app", () => {
   }
 
   function setVoiceState(next: Partial<VoiceState> & { state: VoiceState["state"] }) {
+    const nextText = next.text ?? "";
+    const nextReply = next.reply ?? "";
+    const sameDoneResult =
+      next.state === "done" &&
+      voice.value.visible &&
+      voice.value.state === "done" &&
+      nextText === voice.value.text &&
+      nextReply === voice.value.reply;
+    if (sameDoneResult) {
+      if (next.actions?.length && !voice.value.actions.length) {
+        voice.value = { ...voice.value, actions: next.actions };
+      }
+      return;
+    }
+
     clearVoiceHideTimer();
     voicePinned.value = false;
     if (next.state === "idle") {
@@ -344,8 +371,8 @@ export const useAppStore = defineStore("app", () => {
     voice.value = {
       visible: next.visible ?? true,
       state: next.state,
-      text: next.text ?? "",
-      reply: next.reply ?? "",
+      text: nextText,
+      reply: nextReply,
       actions: next.actions ?? [],
     };
     if (next.state === "done") {

@@ -88,10 +88,27 @@ const resultSnippet = computed<{ kind: "weather" | "music" | "volume" | "brightn
   for (let i = store.voice.actions.length - 1; i >= 0; i -= 1) {
     const act = store.voice.actions[i];
     const res = act.result || {};
-    if (act.tool === "weather_get" && res.temp != null) {
+    if (act.tool === "weather_get") {
       const city = String(res.city || "");
-      const cond = String(res.condition || "");
-      return { kind: "weather", label: `${city} · ${Math.round(Number(res.temp))}° ${cond}`.trim() };
+      const wantTomorrow = act.args?.day === "tomorrow";
+      const tomorrow = res.tomorrow as
+        | { condition?: string; temp_min?: number | null; temp_max?: number | null }
+        | undefined;
+      if (wantTomorrow && tomorrow) {
+        const cond = String(tomorrow.condition || "");
+        const range =
+          tomorrow.temp_min != null && tomorrow.temp_max != null
+            ? `${Math.round(Number(tomorrow.temp_min))}°/${Math.round(Number(tomorrow.temp_max))}°`
+            : "";
+        return {
+          kind: "weather",
+          label: `${city} 明日 · ${[range, cond].filter(Boolean).join(" ")}`.trim(),
+        };
+      }
+      if (res.temp != null) {
+        const cond = String(res.condition || "");
+        return { kind: "weather", label: `${city} · ${Math.round(Number(res.temp))}° ${cond}`.trim() };
+      }
     }
     if (["music_play", "music_next", "music_prev"].includes(act.tool)) {
       const track = res.track as { name?: string; artists?: string } | undefined;
@@ -129,9 +146,19 @@ watch(
   },
 );
 
-watch([() => store.vinylPlayerOpen, () => store.screenOn], () => {
-  if (store.voice.visible && store.screenOn) void syncStageInsets();
-});
+watch(
+  [
+    () => store.vinylPlayerOpen,
+    () => store.screenOn,
+    () => store.activeTab,
+    () => store.config.ui.standby_mode,
+    () => store.haEnabled,
+    () => store.haEntities.length,
+  ],
+  () => {
+    if (store.voice.visible && store.screenOn) void syncStageInsets();
+  },
+);
 
 watch(
   () => store.voice.state,
@@ -464,8 +491,8 @@ onUnmounted(() => {
       <div class="pointer-events-none relative z-10 flex w-full justify-center" :style="stageSlotStyle">
         <!-- Floating Top-Center Liquid Glass Siri Capsule -->
         <div
-          class="pointer-events-auto relative mt-6 px-3 transition-all duration-200"
-          :class="showControls ? 'w-[min(92%,680px)]' : 'w-fit max-w-[min(90%,640px)] min-w-[290px]'"
+          class="pointer-events-auto relative mt-4 px-3 transition-all duration-200 sm:mt-6"
+          :class="showControls ? 'w-full max-w-[min(94%,680px)]' : 'w-fit min-w-0 max-w-full sm:min-w-[290px] sm:max-w-[min(90%,640px)]'"
         >
         <div class="siri-capsule-halo pointer-events-none" aria-hidden="true" />
 
@@ -514,20 +541,20 @@ onUnmounted(() => {
               >
                 {{ primaryText }}
               </p>
-              <div v-if="resultSnippet || store.voicePinned" class="mt-1.5 flex flex-wrap items-center gap-2">
+              <div v-if="resultSnippet || store.voicePinned" class="mt-1.5 flex max-w-full flex-wrap items-center gap-2">
                 <span
                   v-if="resultSnippet"
-                  class="inline-flex items-center gap-1.5 rounded-full bg-white/12 px-2.5 py-0.5 text-xs font-medium text-white/90"
+                  class="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-full bg-white/12 px-2.5 py-0.5 text-xs font-medium text-white/90"
                 >
-                  <CloudSun v-if="resultSnippet.kind === 'weather'" :size="13" class="text-sky-300" />
-                  <Disc3 v-else-if="resultSnippet.kind === 'music'" :size="13" class="text-rose-300" />
-                  <Volume2 v-else-if="resultSnippet.kind === 'volume'" :size="13" class="text-emerald-300" />
-                  <Sun v-else :size="13" class="text-amber-300" />
-                  <span class="truncate max-w-[260px]">{{ resultSnippet.label }}</span>
+                  <CloudSun v-if="resultSnippet.kind === 'weather'" :size="13" class="shrink-0 text-sky-300" />
+                  <Disc3 v-else-if="resultSnippet.kind === 'music'" :size="13" class="shrink-0 text-rose-300" />
+                  <Volume2 v-else-if="resultSnippet.kind === 'volume'" :size="13" class="shrink-0 text-emerald-300" />
+                  <Sun v-else :size="13" class="shrink-0 text-amber-300" />
+                  <span class="min-w-0 truncate">{{ resultSnippet.label }}</span>
                 </span>
                 <span
                   v-if="store.voicePinned"
-                  class="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[12px] text-white/70"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[12px] text-white/70"
                 >
                   <Pin :size="11" />
                   <span>已固定</span>

@@ -403,7 +403,7 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
     <!-- Dismissible Error Banner -->
     <div
       v-if="musicStore.playError"
-      class="mx-6 mb-2 flex items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/12 px-4 py-2 text-xs text-amber-300"
+      class="mx-6 mb-2 flex items-center justify-between gap-2 rounded-2xl border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-4 py-2 text-xs font-medium text-[var(--signal-warning)]"
     >
       <span class="truncate">{{ musicStore.playError }}</span>
       <button

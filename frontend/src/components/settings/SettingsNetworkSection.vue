@@ -194,7 +194,7 @@ onActivated(() => {
           </span>
         </button>
 
-        <div v-if="wifiScanFailed" class="px-4 py-4 text-xs text-amber-400">
+        <div v-if="wifiScanFailed" class="px-4 py-4 text-xs font-medium text-[var(--signal-warning)]">
           扫描失败，请点击右上角刷新重试或手动输入隐藏网络。
         </div>
         <div v-else-if="!wifiLoading && wifiList.length === 0" class="px-4 py-5 text-xs text-[var(--text-muted)]">

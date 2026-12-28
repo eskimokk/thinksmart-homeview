@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onDeactivated, ref, watch } from "vue";
 import {
-  Bluetooth,
   Heart,
   ListMusic,
   LoaderCircle,
@@ -14,6 +13,7 @@ import {
   SkipForward,
   Volume2,
 } from "lucide-vue-next";
+import AudioOutputPicker from "./AudioOutputPicker.vue";
 import VinylDisc from "../VinylDisc.vue";
 import { usePlayerControls } from "../../composables/usePlayerControls";
 import { useAppStore } from "../../stores/app";
@@ -46,7 +46,7 @@ function openAudioSettings() {
   <!-- Bottom Persistent NetEase Player Dock -->
   <footer
     @click="musicStore.vinylPlayerOpen = true"
-    class="relative z-20 flex h-[96px] shrink-0 cursor-pointer items-center justify-between border-t border-[var(--border-subtle)] px-5"
+    class="relative z-20 flex h-[80px] shrink-0 cursor-pointer items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 sm:h-[96px] sm:gap-3 sm:px-5"
     style="background: var(--music-dock)"
     title="点击播放条展开黑胶唱盘与歌词"
   >
@@ -65,28 +65,30 @@ function openAudioSettings() {
     </div>
 
     <!-- Left: Rotating Mini Vinyl Disc + Track Title + Heart -->
-    <div class="flex min-w-0 flex-1 items-center gap-3.5">
-      <div class="group flex min-w-0 items-center gap-3.5 text-left">
+    <div class="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5">
+      <div class="group flex min-w-0 items-center gap-2.5 text-left sm:gap-3.5">
         <VinylDisc
           :cover="musicStore.music.track?.cover"
           :gradient="musicStore.currentTrackCoverGradient"
           :playing="musicStore.music.is_playing"
+          size-class="h-10 w-10 sm:h-12 sm:w-12"
+          padding-class="p-1.5 sm:p-2"
           class="transition-transform group-hover:scale-105"
         />
 
         <div class="min-w-0">
           <div class="flex items-center gap-1.5">
-            <p class="truncate text-sm font-semibold text-[var(--text-primary)]">
+            <p class="truncate text-xs font-semibold text-[var(--text-primary)] sm:text-sm">
               {{ musicStore.music.track?.name || "暂无播放" }}
             </p>
             <span
               v-if="musicStore.music.track"
-              class="shrink-0 rounded border border-[var(--accent-text)]/45 px-1 text-[13px] font-semibold text-[var(--accent-text)]"
+              class="hidden shrink-0 rounded border border-[var(--accent-text)]/45 px-1 text-[12px] font-semibold text-[var(--accent-text)] sm:inline"
             >
               SQ
             </span>
           </div>
-          <p class="truncate text-xs text-[var(--text-secondary)]">
+          <p class="truncate text-[12px] text-[var(--text-secondary)] sm:text-xs">
             {{ musicStore.playbackPending && musicStore.pendingTrackId !== null ? "正在加载歌曲…" : musicStore.music.track?.artists || "点击上方卡片开始播放" }}
           </p>
         </div>
@@ -102,7 +104,7 @@ function openAudioSettings() {
     </div>
 
     <!-- Center: Transport Controls -->
-    <div class="flex shrink-0 items-center gap-4" @click.stop>
+    <div class="flex shrink-0 items-center gap-1 sm:gap-4" @click.stop>
       <button
         type="button"
         @click="musicStore.cyclePlayMode()"
@@ -117,41 +119,44 @@ function openAudioSettings() {
 
       <button
         type="button"
+        aria-label="上一首"
         :disabled="musicStore.playbackPending"
         @click="musicStore.prevTrack()"
-        class="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] active:scale-95 disabled:opacity-60"
+        class="hidden h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] active:scale-95 disabled:opacity-60 min-[390px]:flex"
       >
         <LoaderCircle v-if="musicStore.steppingDirection === 'prev'" :size="18" class="animate-spin" />
-        <SkipBack v-else :size="20" class="fill-current" />
+        <SkipBack v-else :size="19" class="fill-current sm:h-[20px] sm:w-[20px]" />
       </button>
 
       <button
         type="button"
+        :aria-label="musicStore.displayPlaying ? '暂停' : '播放'"
         @click="musicStore.togglePlayPause()"
-        class="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md transition-transform active:scale-95"
+        class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md transition-transform active:scale-95 sm:h-12 sm:w-12"
       >
-        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="20" class="animate-spin" />
-        <Pause v-else-if="musicStore.displayPlaying" :size="20" />
-        <Play v-else :size="20" class="translate-x-0.5 fill-current" />
+        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="18" class="animate-spin sm:h-[20px] sm:w-[20px]" />
+        <Pause v-else-if="musicStore.displayPlaying" :size="18" class="sm:h-[20px] sm:w-[20px]" />
+        <Play v-else :size="18" class="translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
       </button>
 
       <button
         type="button"
+        aria-label="下一首"
         :disabled="musicStore.playbackPending"
         @click="musicStore.nextTrack()"
         class="flex h-10 w-10 items-center justify-center rounded-full text-[var(--text-primary)] active:scale-95 disabled:opacity-60"
       >
         <LoaderCircle v-if="musicStore.steppingDirection === 'next'" :size="18" class="animate-spin" />
-        <SkipForward v-else :size="20" class="fill-current" />
+        <SkipForward v-else :size="19" class="fill-current sm:h-[20px] sm:w-[20px]" />
       </button>
     </div>
 
-    <!-- Right: Lyrics ("词"), Queue Drawer, Bluetooth, Volume -->
-    <div class="flex flex-1 items-center justify-end gap-2">
+    <!-- Right: Lyrics ("词"), Queue Drawer, Shared In-Place Audio Output Picker, Volume -->
+    <div class="flex shrink-0 items-center justify-end gap-0.5 sm:flex-1 sm:gap-2">
       <button
         type="button"
         @click.stop="musicStore.vinylPlayerOpen = true"
-        class="flex h-10 w-10 items-center justify-center rounded-xl text-sm font-semibold text-[var(--text-secondary)] hover:bg-white/10 hover:text-[var(--accent-text)]"
+        class="hidden h-10 w-10 items-center justify-center rounded-xl text-sm font-semibold text-[var(--text-secondary)] hover:bg-white/10 hover:text-[var(--accent-text)] sm:flex"
         title="黑胶与歌词"
       >
         词
@@ -159,6 +164,7 @@ function openAudioSettings() {
 
       <button
         type="button"
+        aria-label="播放队列"
         @click.stop="showQueueDrawer = !showQueueDrawer"
         class="flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10"
         :class="showQueueDrawer ? 'text-[var(--accent-text)]' : ''"
@@ -167,17 +173,11 @@ function openAudioSettings() {
         <ListMusic :size="18" />
       </button>
 
-      <button
-        type="button"
-        @click.stop="openAudioSettings"
-        class="hidden h-10 w-10 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10 hover:text-[var(--accent-text)] sm:flex"
-        title="蓝牙音箱与音频输出"
-      >
-        <Bluetooth :size="17" />
-      </button>
+      <AudioOutputPicker tone="theme" placement="top-right" compact @open-settings="showQueueDrawer = false" />
 
       <button
         type="button"
+        aria-label="音量设置"
         @click.stop="openAudioSettings"
         class="hidden h-10 w-10 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-white/10 sm:flex"
         title="音量设置"

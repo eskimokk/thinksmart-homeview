@@ -85,23 +85,44 @@ watch(() => store.screenOn, (on) => {
 });
 
 // Sync live backend/WebSocket config changes field-by-field without clobbering dirty user edits
-watch(
-  () => store.config,
-  (nextCfg) => {
-    for (const secKey of CONFIG_KEYS) {
-      const draftSec = draft.value[secKey] as unknown as Record<string, unknown>;
-      const baseSec = baseline.value[secKey] as unknown as Record<string, unknown>;
-      const nextSec = nextCfg[secKey] as unknown as Record<string, unknown>;
-      for (const field of Object.keys(nextSec)) {
-        if (JSON.stringify(draftSec[field]) === JSON.stringify(baseSec[field])) {
-          draftSec[field] = clonePlain(nextSec[field]);
-          if (secKey === "home_assistant" && field === "entities") {
-            haEntitiesText.value = nextCfg.home_assistant.entities.join(", ");
-          }
+function getDraftFieldValue(secKey: keyof AppConfig, field: string): unknown {
+  if (secKey === "home_assistant" && field === "entities") {
+    return parseHaEntities(haEntitiesText.value);
+  }
+  return (draft.value[secKey] as unknown as Record<string, unknown>)[field];
+}
+
+function mergeServerConfig(
+  nextCfg: AppConfig,
+  submittedDiff?: Record<string, Record<string, unknown>>,
+) {
+  for (const secKey of CONFIG_KEYS) {
+    const draftSec = draft.value[secKey] as unknown as Record<string, unknown>;
+    const baseSec = baseline.value[secKey] as unknown as Record<string, unknown>;
+    const nextSec = nextCfg[secKey] as unknown as Record<string, unknown>;
+    const submittedSec = submittedDiff?.[secKey];
+    for (const field of Object.keys(nextSec)) {
+      const currentVal = getDraftFieldValue(secKey, field);
+      const hasSubmitted = Boolean(
+        submittedSec && Object.prototype.hasOwnProperty.call(submittedSec, field),
+      );
+      const compareTarget = hasSubmitted ? submittedSec![field] : baseSec[field];
+      if (JSON.stringify(currentVal) === JSON.stringify(compareTarget)) {
+        draftSec[field] = clonePlain(nextSec[field]);
+        if (secKey === "home_assistant" && field === "entities") {
+          haEntitiesText.value = nextCfg.home_assistant.entities.join(", ");
         }
       }
     }
-    baseline.value = clonePlain(nextCfg);
+  }
+  baseline.value = clonePlain(nextCfg);
+}
+
+watch(
+  () => store.config,
+  (nextCfg) => {
+    if (saving.value) return;
+    mergeServerConfig(nextCfg);
   },
   { deep: true },
 );
@@ -122,14 +143,12 @@ function parseHaEntities(raw: string): string[] {
 function buildFieldLevelDiff(): { diff: DeepPartial<AppConfig>; hasChanges: boolean } {
   const diff: Record<string, Record<string, unknown>> = {};
   let hasChanges = false;
-  const parsedEntities = parseHaEntities(haEntitiesText.value);
 
   for (const secKey of CONFIG_KEYS) {
     const draftSec = draft.value[secKey] as unknown as Record<string, unknown>;
     const baseSec = baseline.value[secKey] as unknown as Record<string, unknown>;
     for (const field of Object.keys(draftSec)) {
-      const nextVal =
-        secKey === "home_assistant" && field === "entities" ? parsedEntities : draftSec[field];
+      const nextVal = getDraftFieldValue(secKey, field);
       if (JSON.stringify(nextVal) !== JSON.stringify(baseSec[field])) {
         if (!diff[secKey]) diff[secKey] = {};
         diff[secKey][field] = clonePlain(nextVal);
@@ -161,6 +180,7 @@ async function saveDirtySections() {
     savedClientPin.value = nextPin;
 
     const { diff, hasChanges } = buildFieldLevelDiff();
+    const submittedSnapshot = clonePlain(diff) as Record<string, Record<string, unknown>>;
 
     if (pinChanged) {
       store.reconnectWebSocket();
@@ -168,13 +188,12 @@ async function saveDirtySections() {
 
     if (hasChanges) {
       await store.patchConfig(diff);
-      baseline.value = clonePlain(store.config);
-      draft.value = clonePlain(store.config);
-      haEntitiesText.value = store.config.home_assistant.entities.join(", ");
+      mergeServerConfig(store.config, submittedSnapshot);
     } else if (pinChanged) {
       await store.refreshConfig();
+      mergeServerConfig(store.config);
     }
-    showNotice("配置已保存并实时同步");
+    showNotice(hasDirtyChanges.value ? "已保存上一批更改，仍有新编辑待保存" : "配置已保存并实时同步");
   } catch (err) {
     showNotice(err instanceof Error ? `保存失败：${err.message}` : "保存失败");
   } finally {

@@ -43,7 +43,6 @@ onUnmounted(() => {
   <div
     class="relative flex h-full w-full flex-col-reverse overflow-hidden md:block"
     :class="themeBgClass"
-    @pointerdown.passive="isFullBleedPhoto && store.revealPhotoChrome()"
   >
     <AmbientCoverBackdrop
       v-if="store.resolvedTheme === 'ambient' && store.music.track?.cover && !isFullBleedPhoto"

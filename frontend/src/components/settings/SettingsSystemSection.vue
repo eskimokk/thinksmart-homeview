@@ -72,7 +72,7 @@ async function triggerHalt() {
           <p class="mt-1 text-xs text-[var(--text-muted)]">
             接近值 {{ store.systemInfo?.proximity_raw ?? "待测" }} · 环境光 {{ store.systemInfo?.illuminance_raw ?? "待测" }} lx
           </p>
-          <p v-if="store.systemInfo?.sensor_error" class="mt-1 text-xs text-amber-400">
+          <p v-if="store.systemInfo?.sensor_error" class="mt-1 text-xs font-medium text-[var(--signal-warning)]">
             {{ store.systemInfo.sensor_error }}
           </p>
         </div>
@@ -85,7 +85,7 @@ async function triggerHalt() {
           <div class="mt-3 h-2 w-full overflow-hidden rounded-full bg-white/10">
             <div
               class="h-full rounded-full"
-              :class="storagePercent > 80 ? 'bg-rose-400' : 'bg-[var(--accent-fill)]'"
+              :class="storagePercent > 80 ? 'bg-[var(--signal-danger)]' : 'bg-[var(--accent-fill)]'"
               :style="{ width: `${storagePercent}%` }"
             />
           </div>
@@ -136,7 +136,7 @@ async function triggerHalt() {
             type="button"
             :disabled="powerBusy"
             @click="confirmHalt = true; confirmReboot = false"
-            class="flex h-12 items-center gap-2 rounded-full bg-rose-500/18 px-5 font-medium text-rose-400 active:scale-95 disabled:opacity-60"
+            class="flex h-12 items-center gap-2 rounded-full border border-[var(--signal-danger-border)] bg-[var(--signal-danger-bg)] px-5 font-medium text-[var(--signal-danger)] active:scale-95 disabled:opacity-60"
           >
             <Power :size="17" />
             <span>安全关机</span>

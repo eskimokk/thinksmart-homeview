@@ -54,7 +54,14 @@
   --netease-red: #d9263e;
   --netease-red-soft: rgba(217, 38, 62, 0.18);
   --signal-positive: #30d158;
+  --signal-warning: #fbbf24;
+  --signal-warning-bg: rgba(245, 158, 11, 0.14);
+  --signal-warning-border: rgba(251, 191, 36, 0.36);
+  --signal-danger: #ff6b76;
+  --signal-danger-bg: rgba(244, 63, 94, 0.16);
+  --signal-danger-border: rgba(255, 107, 118, 0.42);
   --switch-off: rgba(120, 120, 128, 0.36);
+  --switch-off-border: rgba(255, 255, 255, 0.24);
   --segment-track: rgba(255, 255, 255, 0.09);
   --segment-active: rgba(255, 255, 255, 0.18);
   --music-canvas: rgba(18, 18, 20, 0.42);
@@ -86,7 +93,14 @@
   --netease-red: #d9263e;
   --netease-red-soft: rgba(201, 31, 55, 0.12);
   --signal-positive: #34c759;
+  --signal-warning: #92400e;
+  --signal-warning-bg: rgba(217, 119, 6, 0.12);
+  --signal-warning-border: rgba(146, 64, 14, 0.28);
+  --signal-danger: #b91c1c;
+  --signal-danger-bg: rgba(220, 38, 38, 0.1);
+  --signal-danger-border: rgba(185, 28, 28, 0.3);
   --switch-off: rgba(120, 120, 128, 0.24);
+  --switch-off-border: rgba(0, 0, 0, 0.22);
   --segment-track: rgba(118, 118, 128, 0.12);
   --segment-active: #ffffff;
   --music-canvas: rgba(242, 242, 247, 0.72);
@@ -116,7 +130,14 @@
   --netease-red: #d9263e;
   --netease-red-soft: rgba(255, 90, 82, 0.16);
   --signal-positive: #30d158;
+  --signal-warning: #fbbf24;
+  --signal-warning-bg: rgba(245, 158, 11, 0.14);
+  --signal-warning-border: rgba(251, 191, 36, 0.32);
+  --signal-danger: #ff6b76;
+  --signal-danger-bg: rgba(244, 63, 94, 0.16);
+  --signal-danger-border: rgba(255, 107, 118, 0.38);
   --switch-off: rgba(120, 120, 128, 0.34);
+  --switch-off-border: rgba(255, 255, 255, 0.22);
   --segment-track: rgba(255, 255, 255, 0.08);
   --segment-active: rgba(255, 255, 255, 0.16);
   --music-canvas: rgba(12, 12, 14, 0.92);
@@ -368,8 +389,6 @@ textarea.surface-field:focus {
 /* Miniature Siri Liquid Glass Orb on Floating NavRail */
 .nav-siri-orb {
   position: relative;
-  width: 46px;
-  height: 46px;
   border-radius: 9999px;
   overflow: hidden;
   clip-path: circle(50% at 50% 50%);

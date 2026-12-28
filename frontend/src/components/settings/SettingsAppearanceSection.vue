@@ -9,8 +9,12 @@ const props = defineProps<{ draft: AppConfig }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 
-let brightnessThrottleTimer: number | null = null;
+let isDraggingBrightness = false;
+let brightnessInFlight = false;
+let queuedBrightness: { percent: number; preview: boolean } | null = null;
 let lastSentBrightness = -1;
+let lastSentWasPreview = true;
+let unmounted = false;
 
 async function selectThemeMode(mode: "ambient" | "auto_day_night") {
   props.draft.ui.theme_mode = mode;
@@ -18,36 +22,75 @@ async function selectThemeMode(mode: "ambient" | "auto_day_night") {
   emit("notify", mode === "ambient" ? "已切换为：专辑封面氛围光" : "已切换为：日夜自动切换");
 }
 
-async function applyBrightness(target = props.draft.screen.brightness) {
-  if (brightnessThrottleTimer !== null) {
-    window.clearTimeout(brightnessThrottleTimer);
-    brightnessThrottleTimer = null;
-  }
-  lastSentBrightness = target;
+async function drainBrightnessQueue() {
+  if (brightnessInFlight) return;
+  brightnessInFlight = true;
   try {
-    const res = await apiPost<OperationResult>("/api/system/brightness", { percent: target });
-    requireOperationSuccess(res, "亮度调整失败");
+    while (queuedBrightness) {
+      const req = queuedBrightness;
+      queuedBrightness = null;
+      if (req.preview && req.percent === lastSentBrightness) {
+        continue;
+      }
+      if (!req.preview && req.percent === lastSentBrightness && !lastSentWasPreview) {
+        continue;
+      }
+      const res = await apiPost<OperationResult>("/api/system/brightness", {
+        percent: req.percent,
+        preview: req.preview,
+      });
+      requireOperationSuccess(res, "亮度调整失败");
+      lastSentBrightness = req.percent;
+      lastSentWasPreview = req.preview;
+      if (!req.preview && !store.wsConnected && !unmounted) {
+        await store.refreshConfig();
+      }
+    }
   } catch (err) {
-    await store.refreshConfig();
-    props.draft.screen.brightness = store.config.screen.brightness;
-    emit("notify", err instanceof Error ? err.message : "亮度调整失败");
+    queuedBrightness = null;
+    if (!isDraggingBrightness && !unmounted) {
+      await store.refreshConfig();
+      props.draft.screen.brightness = store.config.screen.brightness;
+    }
+    if (!unmounted) {
+      emit("notify", err instanceof Error ? err.message : "亮度调整失败");
+    }
+  } finally {
+    brightnessInFlight = false;
+    if (queuedBrightness && !unmounted) {
+      void drainBrightnessQueue();
+    }
   }
 }
 
-function previewBrightness() {
-  const target = props.draft.screen.brightness;
-  if (target === lastSentBrightness || brightnessThrottleTimer !== null) return;
-  brightnessThrottleTimer = window.setTimeout(() => {
-    brightnessThrottleTimer = null;
-    void applyBrightness(props.draft.screen.brightness);
-  }, 120);
+function enqueueBrightness(percent: number, preview: boolean) {
+  queuedBrightness = {
+    percent,
+    preview: preview && (isDraggingBrightness || (queuedBrightness?.preview ?? true)),
+  };
+  void drainBrightnessQueue();
+}
+
+function onBrightnessPointerDown() {
+  isDraggingBrightness = true;
+}
+
+function onBrightnessInput() {
+  enqueueBrightness(props.draft.screen.brightness, true);
+}
+
+function onBrightnessCommit() {
+  isDraggingBrightness = false;
+  enqueueBrightness(props.draft.screen.brightness, false);
+}
+
+function onBrightnessPointerCancel() {
+  isDraggingBrightness = false;
 }
 
 onUnmounted(() => {
-  if (brightnessThrottleTimer !== null) {
-    window.clearTimeout(brightnessThrottleTimer);
-    brightnessThrottleTimer = null;
-  }
+  unmounted = true;
+  queuedBrightness = null;
 });
 </script>
 
@@ -159,8 +202,10 @@ onUnmounted(() => {
             type="range"
             min="5"
             max="100"
-            @input="previewBrightness"
-            @change="applyBrightness()"
+            @pointerdown="onBrightnessPointerDown"
+            @input="onBrightnessInput"
+            @change="onBrightnessCommit"
+            @pointercancel="onBrightnessPointerCancel"
             class="mt-2 h-8 w-full cursor-pointer accent-[var(--accent-fill)]"
           />
         </div>

@@ -3,11 +3,9 @@ import { computed, onActivated, ref } from "vue";
 import {
   Blinds,
   ChevronDown,
-  Clock,
   CloudSun,
   Droplets,
   Fan,
-  Image,
   Lightbulb,
   LoaderCircle,
   Pause,
@@ -107,39 +105,12 @@ onActivated(() => {
     class="flex h-full w-full flex-col overflow-hidden md:flex-row"
   >
     <!-- Main Centered Standby Canvas -->
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-6 py-5 md:px-10 md:py-7">
-      <!-- Top Bar: Explicit Standby Mode Segmented Control + Offline-Only Alert -->
-      <header class="relative flex min-h-[42px] items-center justify-center">
-        <div
-          class="segmented-track inline-flex items-center rounded-full p-1"
-          role="tablist"
-          aria-label="待机模式切换"
-        >
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="true"
-            class="segmented-pill-active flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold"
-          >
-            <Clock :size="15" />
-            <span>时钟</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="false"
-            @click="store.setStandbyMode('photo_frame')"
-            class="flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-          >
-            <Image :size="15" />
-            <span>相框</span>
-          </button>
-        </div>
-
-        <!-- Silent when healthy; only surface connection warning when offline -->
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-3 sm:px-6 sm:py-5 md:px-10 md:py-6">
+      <!-- Top Bar: Silent when healthy; only surface connection warning when offline -->
+      <header class="relative flex min-h-[12px] items-center justify-end sm:min-h-[28px]">
         <div
           v-if="!store.wsConnected"
-          class="surface-chrome absolute right-0 flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-amber-400"
+          class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--signal-warning)]"
         >
           <WifiOff :size="14" />
           <span>重连中…</span>
@@ -147,43 +118,43 @@ onActivated(() => {
       </header>
 
       <!-- Centered Clock + Interactive Weather Core -->
-      <div class="my-auto flex w-full flex-col items-center text-center">
-        <div class="flex items-baseline gap-3">
-          <h1 class="tabular-clock text-[154px] font-medium tracking-tight leading-none text-[var(--text-primary)] xl:text-[184px]">
+      <div class="my-auto flex w-full min-w-0 flex-col items-center text-center">
+        <div class="flex max-w-full items-baseline justify-center gap-1.5 sm:gap-3">
+          <h1 class="tabular-clock text-[64px] font-medium tracking-tight leading-none text-[var(--text-primary)] min-[390px]:text-[82px] sm:text-[124px] md:text-[152px] xl:text-[184px]">
             {{ timeHHMM }}
           </h1>
-          <span class="tabular-clock text-3xl font-normal text-[var(--text-secondary)]">
+          <span class="tabular-clock text-lg font-normal text-[var(--text-secondary)] min-[390px]:text-xl sm:text-2xl md:text-3xl">
             {{ timeSec }}
           </span>
         </div>
 
-        <p class="mt-6 text-base font-normal tracking-wide text-[var(--text-secondary)] md:text-lg">
+        <p class="mt-3 text-sm font-normal tracking-wide text-[var(--text-secondary)] sm:mt-5 sm:text-base md:text-lg">
           {{ dateStr }}
         </p>
 
         <!-- Weather Pill Card (tappable for 2-day forecast) -->
-        <div class="mt-7 flex flex-col items-center">
+        <div class="mt-4 flex max-w-full flex-col items-center sm:mt-7">
           <button
             type="button"
             @click="hasTomorrow && (showForecast = !showForecast)"
-            class="surface-group flex flex-wrap items-center justify-center gap-5 rounded-[26px] px-7 py-4 text-left transition-transform active:scale-[0.99]"
+            class="surface-group flex max-w-full flex-wrap items-center justify-center gap-3 rounded-[24px] px-4 py-2.5 text-left transition-transform active:scale-[0.99] sm:gap-5 sm:rounded-[26px] sm:px-7 sm:py-4"
             :class="hasTomorrow ? 'cursor-pointer' : 'cursor-default'"
           >
-            <div class="flex items-center gap-3">
-              <CloudSun :size="30" class="text-[var(--accent-text)]" />
+            <div class="flex items-center gap-2.5 sm:gap-3">
+              <CloudSun :size="26" class="shrink-0 text-[var(--accent-text)] sm:h-[30px] sm:w-[30px]" />
               <div>
                 <p class="text-xs text-[var(--text-muted)]">{{ store.weather?.city || store.config.weather.city }}</p>
-                <p class="text-base font-semibold text-[var(--text-primary)]">
+                <p class="text-sm font-semibold text-[var(--text-primary)] sm:text-base">
                   {{ store.weather?.condition || (store.weather?.error ? "暂不可用" : "加载中…") }}
                   <span v-if="store.weather?.stale" class="ml-1 text-xs font-normal text-[var(--text-muted)]">缓存</span>
                 </p>
               </div>
             </div>
 
-            <div class="h-9 w-px bg-[var(--separator)]" />
+            <div class="hidden h-9 w-px bg-[var(--separator)] min-[390px]:block" />
 
-            <div class="flex items-baseline gap-2.5">
-              <span class="tabular-clock text-2xl font-semibold text-[var(--text-primary)]">
+            <div class="flex items-baseline gap-2 sm:gap-2.5">
+              <span class="tabular-clock text-xl font-semibold text-[var(--text-primary)] sm:text-2xl">
                 {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
               </span>
               <span
@@ -194,8 +165,8 @@ onActivated(() => {
               </span>
             </div>
 
-            <div v-if="store.weather?.humidity != null" class="flex items-center gap-1.5 text-sm text-[var(--text-secondary)]">
-              <Droplets :size="17" class="text-[var(--accent-text)]" />
+            <div v-if="store.weather?.humidity != null" class="flex items-center gap-1 text-xs text-[var(--text-secondary)] sm:gap-1.5 sm:text-sm">
+              <Droplets :size="16" class="text-[var(--accent-text)]" />
               <span class="tabular-clock">{{ store.weather.humidity }}%</span>
             </div>
 
@@ -210,7 +181,7 @@ onActivated(() => {
           <!-- Compact Tomorrow Forecast Expansion -->
           <div
             v-if="showForecast && store.weather?.tomorrow"
-            class="surface-chrome mt-2.5 flex items-center gap-4 rounded-2xl px-5 py-2.5 text-xs text-[var(--text-secondary)]"
+            class="surface-chrome mt-2.5 flex flex-wrap items-center justify-center gap-3 rounded-2xl px-4 py-2 text-xs text-[var(--text-secondary)] sm:gap-4 sm:px-5 sm:py-2.5"
           >
             <span class="font-semibold text-[var(--text-primary)]">明日预报</span>
             <span>{{ store.weather.tomorrow.condition || "—" }}</span>
@@ -225,13 +196,13 @@ onActivated(() => {
       </div>
 
       <!-- Bottom Floating Now-Playing Pill with Direct Transport & Thin Progress Line -->
-      <footer class="flex items-center justify-center">
+      <footer class="flex w-full min-w-0 items-center justify-center pt-2">
         <div
           v-if="store.music.track"
           role="button"
           tabindex="0"
           @click="store.vinylPlayerOpen = true"
-          class="surface-chrome relative flex w-full max-w-2xl cursor-pointer items-center gap-4 overflow-hidden rounded-[28px] px-4 py-3 transition-transform active:scale-[0.99]"
+          class="surface-chrome relative flex w-full max-w-2xl cursor-pointer items-center gap-2.5 overflow-hidden rounded-[24px] px-3 py-2.5 transition-transform active:scale-[0.99] sm:gap-4 sm:rounded-[28px] sm:px-4 sm:py-3"
         >
           <!-- Thin GPU-composited top progress line -->
           <div class="pointer-events-none absolute inset-x-4 top-0 h-[2px] overflow-hidden rounded-full bg-white/10">
@@ -245,49 +216,51 @@ onActivated(() => {
             :cover="store.music.track.cover"
             :gradient="store.currentTrackCoverGradient"
             :playing="store.displayPlaying"
+            size-class="h-10 w-10 sm:h-12 sm:w-12"
+            padding-class="p-1.5 sm:p-2"
           />
           <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-semibold text-[var(--text-primary)]">{{ store.music.track.name }}</p>
-            <p class="truncate text-xs text-[var(--text-secondary)]">
+            <p class="truncate text-xs font-semibold text-[var(--text-primary)] sm:text-sm">{{ store.music.track.name }}</p>
+            <p class="truncate text-[12px] text-[var(--text-secondary)] sm:text-xs">
               {{ store.music.track.artists }}
             </p>
           </div>
 
-          <div class="flex shrink-0 items-center gap-1.5" @click.stop>
+          <div class="flex shrink-0 items-center gap-0.5 sm:gap-1.5" @click.stop>
             <button
               type="button"
               aria-label="上一首"
               :disabled="store.playbackPending"
               @click="stepPrev"
-              class="flex h-11 w-11 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-white/10 active:scale-95 disabled:opacity-50"
+              class="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-white/10 active:scale-95 disabled:opacity-50 sm:h-11 sm:w-11"
             >
-              <LoaderCircle v-if="store.steppingDirection === 'prev'" :size="18" class="animate-spin" />
-              <SkipBack v-else :size="20" class="fill-current" />
+              <LoaderCircle v-if="store.steppingDirection === 'prev'" :size="16" class="animate-spin sm:h-[18px] sm:w-[18px]" />
+              <SkipBack v-else :size="18" class="fill-current sm:h-[20px] sm:w-[20px]" />
             </button>
             <button
               type="button"
               :aria-label="store.displayPlaying ? '暂停' : '播放'"
               @click="toggleMusic"
-              class="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md active:scale-95"
+              class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md active:scale-95 sm:h-12 sm:w-12"
             >
-              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="20" class="animate-spin" />
-              <Pause v-else-if="store.displayPlaying" :size="20" />
-              <Play v-else :size="20" class="translate-x-0.5 fill-current" />
+              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="18" class="animate-spin sm:h-[20px] sm:w-[20px]" />
+              <Pause v-else-if="store.displayPlaying" :size="18" class="sm:h-[20px] sm:w-[20px]" />
+              <Play v-else :size="18" class="translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
             </button>
             <button
               type="button"
               aria-label="下一首"
               :disabled="store.playbackPending"
               @click="stepNext"
-              class="flex h-11 w-11 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-white/10 active:scale-95 disabled:opacity-50"
+              class="flex h-9 w-9 items-center justify-center rounded-full text-[var(--text-primary)] hover:bg-white/10 active:scale-95 disabled:opacity-50 sm:h-11 sm:w-11"
             >
-              <LoaderCircle v-if="store.steppingDirection === 'next'" :size="18" class="animate-spin" />
-              <SkipForward v-else :size="20" class="fill-current" />
+              <LoaderCircle v-if="store.steppingDirection === 'next'" :size="16" class="animate-spin sm:h-[18px] sm:w-[18px]" />
+              <SkipForward v-else :size="18" class="fill-current sm:h-[20px] sm:w-[20px]" />
             </button>
           </div>
         </div>
-        <div v-else class="text-xs text-[var(--text-muted)]">
-          说 “{{ store.config.voice.wake_word }}” 或点击左侧语音球发起控制
+        <div v-else class="truncate text-xs text-[var(--text-muted)]">
+          说 “{{ store.config.voice.wake_word }}” 或点击语音球发起控制
         </div>
       </footer>
     </div>

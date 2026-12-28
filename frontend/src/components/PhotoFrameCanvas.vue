@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
-import { Clock, CloudSun, Image, ImagePlus, LoaderCircle, Pause, Play, SkipBack, SkipForward } from "lucide-vue-next";
+import { Clock, CloudSun, ImagePlus, LoaderCircle, Pause, Play, SkipBack, SkipForward } from "lucide-vue-next";
 import VinylDisc from "./VinylDisc.vue";
 import { useAppStore } from "../stores/app";
 
@@ -116,6 +116,7 @@ function restartTimer() {
 }
 
 let pointerStart: { x: number; y: number } | null = null;
+let chromeWasHiddenOnDown = false;
 let lastGestureAt = 0;
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
@@ -123,8 +124,15 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 function handlePointerDown(event: PointerEvent) {
+  const wasHidden = !store.photoChromeVisible;
   store.revealPhotoChrome();
-  if (store.photos.length <= 1 || isInteractiveTarget(event.target)) {
+  if (isInteractiveTarget(event.target)) {
+    pointerStart = null;
+    chromeWasHiddenOnDown = false;
+    return;
+  }
+  chromeWasHiddenOnDown = wasHidden;
+  if (store.photos.length <= 1 && !wasHidden) {
     pointerStart = null;
     return;
   }
@@ -132,19 +140,26 @@ function handlePointerDown(event: PointerEvent) {
 }
 
 function handlePointerUp(event: PointerEvent) {
-  if (!pointerStart || store.photos.length <= 1) {
-    pointerStart = null;
-    return;
-  }
-  const dx = event.clientX - pointerStart.x;
-  const dy = event.clientY - pointerStart.y;
+  const start = pointerStart;
+  const wokeChrome = chromeWasHiddenOnDown;
   pointerStart = null;
+  chromeWasHiddenOnDown = false;
+  if (!start) return;
 
-  // Horizontal swipe: left -> next photo, right -> previous photo
-  if (Math.abs(dx) >= 40 && Math.abs(dx) >= Math.abs(dy)) {
+  const dx = event.clientX - start.x;
+  const dy = event.clientY - start.y;
+
+  // Explicit horizontal swipe always changes photo (left -> next, right -> prev)
+  if (store.photos.length > 1 && Math.abs(dx) >= 40 && Math.abs(dx) >= Math.abs(dy)) {
     lastGestureAt = Date.now();
     stepPhoto(dx < 0 ? 1 : -1);
     restartTimer();
+    return;
+  }
+
+  // First tap when chrome was faded ONLY reveals navigation/chrome — never triggers accidental photo switch
+  if (wokeChrome) {
+    lastGestureAt = Date.now();
     return;
   }
 
@@ -154,8 +169,8 @@ function handlePointerUp(event: PointerEvent) {
     return;
   }
 
-  // Short tap fallback when swipe distance is tiny
-  if (!isInteractiveTarget(event.target)) {
+  // Short tap when chrome is already visible steps left/right
+  if (store.photos.length > 1 && !isInteractiveTarget(event.target)) {
     lastGestureAt = Date.now();
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const relX = (event.clientX - rect.left) / Math.max(1, rect.width);
@@ -166,10 +181,15 @@ function handlePointerUp(event: PointerEvent) {
 
 function handlePointerCancel() {
   pointerStart = null;
+  chromeWasHiddenOnDown = false;
 }
 
 function handleFrameTap(event: MouseEvent) {
-  if (Date.now() - lastGestureAt < 400) return;
+  if (Date.now() - lastGestureAt < 450) return;
+  if (!store.photoChromeVisible) {
+    store.revealPhotoChrome();
+    return;
+  }
   if (store.photos.length <= 1 || isInteractiveTarget(event.target)) return;
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
   const relX = (event.clientX - rect.left) / Math.max(1, rect.width);
@@ -329,42 +349,14 @@ onUnmounted(deactivatePhotoFrame);
       </div>
     </div>
 
-    <!-- Auto-fading Top-Center Mode Switcher & Photo Counter (appears on touch, fades out after 5s) -->
+    <!-- Auto-fading Top-Left Photo Index Badge (zero collision with top-right weather pill) -->
     <div
-      data-no-swipe
-      class="pointer-events-none absolute inset-x-0 top-5 z-20 flex items-center justify-center gap-2.5 transition-opacity duration-300"
-      :class="store.photoChromeVisible || store.photos.length === 0 ? 'opacity-100' : 'opacity-0'"
+      v-if="currentPhotoIndexLabel"
+      aria-hidden="true"
+      class="pointer-events-none absolute top-5 left-4 z-20 transition-opacity duration-300 md:left-[112px]"
+      :class="store.photoChromeVisible ? 'opacity-100' : 'opacity-0'"
     >
-      <div
-        class="surface-clear-media pointer-events-auto inline-flex items-center rounded-full p-1 text-white"
-        role="tablist"
-        aria-label="待机模式切换"
-      >
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="false"
-          @click="switchBackToClock"
-          class="flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium text-white/80 hover:text-white"
-        >
-          <Clock :size="14" />
-          <span>时钟</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="true"
-          class="flex h-8 items-center gap-1.5 rounded-full bg-white/22 px-3.5 text-xs font-semibold text-white"
-        >
-          <Image :size="14" />
-          <span>相框</span>
-        </button>
-      </div>
-
-      <span
-        v-if="currentPhotoIndexLabel"
-        class="surface-clear-media tabular-clock rounded-full px-3 py-1.5 text-xs font-medium text-white/90"
-      >
+      <span class="surface-clear-media tabular-clock inline-flex rounded-full px-3 py-1.5 text-xs font-medium text-white/90">
         {{ currentPhotoIndexLabel }}
       </span>
     </div>
@@ -372,28 +364,31 @@ onUnmounted(deactivatePhotoFrame);
     <!-- Top-Right Clear Glass Weather Pill (with 56% dark scrim for legibility over bright skies) -->
     <div
       v-if="store.config.ui.photo_show_weather"
-      class="surface-clear-media pointer-events-none absolute top-5 right-6 z-10 flex items-center gap-2.5 rounded-full px-4 py-2 text-white"
+      class="surface-clear-media pointer-events-none absolute top-5 right-4 z-10 flex max-w-[calc(100vw-112px)] items-center gap-2 rounded-full px-3.5 py-2 text-white sm:right-6 sm:gap-2.5 sm:px-4"
     >
-      <CloudSun :size="20" class="shrink-0 text-[var(--accent-text)]" />
-      <span class="text-sm font-medium">{{ store.weather?.city || store.config.weather.city }}</span>
-      <span class="tabular-clock text-base font-semibold">
+      <CloudSun :size="18" class="shrink-0 text-[var(--accent-text)] sm:h-[20px] sm:w-[20px]" />
+      <span class="truncate text-xs font-medium sm:text-sm">{{ store.weather?.city || store.config.weather.city }}</span>
+      <span class="tabular-clock shrink-0 text-sm font-semibold sm:text-base">
         {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
       </span>
-      <span v-if="store.weather?.condition" class="text-xs text-white/85">
+      <span v-if="store.weather?.condition" class="hidden truncate text-xs text-white/85 min-[390px]:inline">
         {{ store.weather.condition }}
       </span>
-      <span v-if="store.weather?.stale" class="text-xs text-white/70">缓存</span>
+      <span v-if="store.weather?.stale" class="shrink-0 text-xs text-white/70">缓存</span>
     </div>
 
     <!-- Bottom-Left Clock & Date + Bottom-Right Balanced Clear Glass Music Pill -->
-    <div class="pointer-events-none absolute inset-x-7 bottom-6 z-10 flex items-end justify-between gap-6">
+    <div
+      class="pointer-events-none absolute inset-x-4 bottom-5 z-10 flex flex-col items-start gap-3 transition-transform duration-300 sm:inset-x-7 sm:flex-row sm:items-end sm:justify-between sm:gap-6 md:bottom-6"
+      :class="store.photoChromeVisible ? '-translate-y-[68px] md:translate-y-0' : 'translate-y-0'"
+    >
       <div
         v-if="store.config.ui.photo_show_clock"
         class="shrink-0 text-white"
         style="text-shadow: 0 2px 16px rgba(0, 0, 0, 0.78)"
       >
-        <div class="tabular-clock text-[46px] font-medium leading-none tracking-tight">{{ timeHHMM }}</div>
-        <p class="mt-1.5 text-xs font-medium text-white/90">{{ dateStr }}</p>
+        <div class="tabular-clock text-[36px] font-medium leading-none tracking-tight sm:text-[46px]">{{ timeHHMM }}</div>
+        <p class="mt-1 text-xs font-medium text-white/90 sm:mt-1.5">{{ dateStr }}</p>
       </div>
       <div v-else />
 
@@ -403,51 +398,62 @@ onUnmounted(deactivatePhotoFrame);
         tabindex="0"
         data-no-swipe
         @click.stop="store.vinylPlayerOpen = true"
-        class="surface-clear-media pointer-events-auto flex w-full max-w-[440px] cursor-pointer items-center gap-3 rounded-[26px] px-3.5 py-2.5 text-white transition-transform active:scale-[0.99]"
+        class="surface-clear-media pointer-events-auto flex w-full max-w-full cursor-pointer items-center gap-2.5 rounded-[24px] px-3 py-2 text-white transition-transform active:scale-[0.99] sm:max-w-[440px] sm:gap-3 sm:rounded-[26px] sm:px-3.5 sm:py-2.5"
       >
         <VinylDisc
           :cover="store.music.track.cover"
           :gradient="store.currentTrackCoverGradient"
           :playing="store.displayPlaying"
+          size-class="h-10 w-10 sm:h-12 sm:w-12"
+          padding-class="p-1.5 sm:p-2"
         />
         <div class="min-w-0 flex-1">
-          <p class="truncate text-sm font-semibold text-white">{{ store.music.track.name }}</p>
-          <p class="truncate text-xs text-white/80">
+          <p class="truncate text-xs font-semibold text-white sm:text-sm">{{ store.music.track.name }}</p>
+          <p class="truncate text-[12px] text-white/80 sm:text-xs">
             {{ store.music.track.artists }}
           </p>
         </div>
-        <div class="flex shrink-0 items-center gap-1" @click.stop>
+        <div class="flex shrink-0 items-center gap-0.5 sm:gap-1" @click.stop>
           <button
             type="button"
             aria-label="上一首"
             :disabled="store.playbackPending"
             @click="stepPrev"
-            class="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50"
+            class="flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50 sm:h-10 sm:w-10"
           >
             <LoaderCircle v-if="store.steppingDirection === 'prev'" :size="16" class="animate-spin" />
-            <SkipBack v-else :size="18" class="fill-current" />
+            <SkipBack v-else :size="17" class="fill-current sm:h-[18px] sm:w-[18px]" />
           </button>
           <button
             type="button"
             :aria-label="store.displayPlaying ? '暂停' : '播放'"
             @click="toggleMusic"
-            class="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-sm active:scale-95"
+            class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-sm active:scale-95 sm:h-11 sm:w-11"
           >
-            <Pause v-if="store.displayPlaying" :size="18" />
-            <Play v-else :size="18" class="translate-x-0.5 fill-current" />
+            <Pause v-if="store.displayPlaying" :size="17" class="sm:h-[18px] sm:w-[18px]" />
+            <Play v-else :size="17" class="translate-x-0.5 fill-current sm:h-[18px] sm:w-[18px]" />
           </button>
           <button
             type="button"
             aria-label="下一首"
             :disabled="store.playbackPending"
             @click="stepNext"
-            class="flex h-10 w-10 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50"
+            class="flex h-9 w-9 items-center justify-center rounded-full text-white/90 hover:bg-white/12 active:scale-95 disabled:opacity-50 sm:h-10 sm:w-10"
           >
             <LoaderCircle v-if="store.steppingDirection === 'next'" :size="16" class="animate-spin" />
-            <SkipForward v-else :size="18" class="fill-current" />
+            <SkipForward v-else :size="17" class="fill-current sm:h-[18px] sm:w-[18px]" />
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- Subtle mobile bottom grabber hint when nav bar is faded out -->
+    <div
+      v-if="store.photos.length > 0 && !store.photoChromeVisible"
+      aria-hidden="true"
+      class="pointer-events-none fixed inset-x-0 bottom-2 z-20 flex justify-center md:hidden"
+    >
+      <span class="h-1 w-11 rounded-full bg-white/35" />
     </div>
   </section>
 </template>

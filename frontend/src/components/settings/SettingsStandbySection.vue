@@ -22,6 +22,7 @@ const galleryVisible = ref(false);
 const deletingPhotoIds = ref<Set<string>>(new Set());
 let clearConfirmTimer: number | null = null;
 const MAX_BATCH_BYTES = 20 * 1024 * 1024;
+const MAX_BATCH_FILES = 40;
 
 function photoThumbUrl(url: string): string {
   return `${url}${url.includes("?") ? "&" : "?"}w=320`;
@@ -103,7 +104,7 @@ async function handlePhotoUpload(event: Event) {
         errors.push(`${file.name}：单张图片超过 20 MB`);
         continue;
       }
-      if (batch.length && bytes + file.size > MAX_BATCH_BYTES) {
+      if (batch.length && (batch.length >= MAX_BATCH_FILES || bytes + file.size > MAX_BATCH_BYTES)) {
         batches.push(batch);
         batch = [];
         bytes = 0;
@@ -354,7 +355,7 @@ onUnmounted(clearTimerAndConfirm);
             type="button"
             @click="clearAllPhotos"
             class="surface-group flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs"
-            :class="confirmClear ? 'border-rose-500 text-rose-400' : 'text-[var(--text-secondary)]'"
+            :class="confirmClear ? 'border-[var(--signal-danger-border)] bg-[var(--signal-danger-bg)] font-medium text-[var(--signal-danger)]' : 'text-[var(--text-secondary)]'"
           >
             <Trash2 :size="14" />
             <span>{{ confirmClear ? "再点确认清空" : "清空" }}</span>
