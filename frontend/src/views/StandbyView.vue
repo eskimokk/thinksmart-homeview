@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, ref } from "vue";
+import { computed, onActivated, ref, watch } from "vue";
 import {
   Blinds,
   ChevronDown,
@@ -94,6 +94,13 @@ onActivated(() => {
     void store.refreshWeather();
   }
 });
+
+watch(
+  () => store.screenOn,
+  (on) => {
+    if (!on) showForecast.value = false;
+  },
+);
 </script>
 
 <template>
@@ -105,97 +112,111 @@ onActivated(() => {
     class="flex h-full w-full flex-col overflow-hidden md:flex-row"
   >
     <!-- Main Centered Standby Canvas -->
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-3 sm:px-6 sm:py-5 md:px-10 md:py-6">
-      <!-- Top Bar: Silent when healthy; only surface connection warning when offline -->
-      <header class="relative flex min-h-[12px] items-center justify-end sm:min-h-[28px]">
-        <div
-          v-if="!store.wsConnected"
-          class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--signal-warning)]"
-        >
-          <WifiOff :size="14" />
-          <span>重连中…</span>
-        </div>
-      </header>
-
-      <!-- Centered Clock + Interactive Weather Core -->
-      <div class="my-auto flex w-full min-w-0 flex-col items-center text-center">
-        <div class="flex max-w-full items-baseline justify-center gap-1.5 sm:gap-3">
-          <h1 class="tabular-clock text-[64px] font-medium tracking-tight leading-none text-[var(--text-primary)] min-[390px]:text-[82px] sm:text-[124px] md:text-[152px] xl:text-[184px]">
-            {{ timeHHMM }}
-          </h1>
-          <span class="tabular-clock text-lg font-normal text-[var(--text-secondary)] min-[390px]:text-xl sm:text-2xl md:text-3xl">
-            {{ timeSec }}
-          </span>
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-4 sm:px-7 sm:py-6 md:px-11 md:py-7">
+      <!-- Top Corner Information Row (Background-Removed StandBy Typography: Left Date, Right Weather) -->
+      <header class="relative z-20 flex w-full flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <!-- Top-Left: Date & Weekday + Offline-Only Status Pill -->
+        <div class="flex min-w-0 flex-col items-start gap-2 pt-0.5">
+          <p class="text-sm font-medium tracking-wide text-[var(--text-primary)]/90 sm:text-base md:text-lg">
+            {{ dateStr }}
+          </p>
+          <div
+            v-if="!store.wsConnected"
+            class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3 py-1 text-xs font-medium text-[var(--signal-warning)]"
+          >
+            <WifiOff :size="13" />
+            <span>重连中…</span>
+          </div>
         </div>
 
-        <p class="mt-3 text-sm font-normal tracking-wide text-[var(--text-secondary)] sm:mt-5 sm:text-base md:text-lg">
-          {{ dateStr }}
-        </p>
-
-        <!-- Weather Pill Card (tappable for 2-day forecast) -->
-        <div class="mt-4 flex max-w-full flex-col items-center sm:mt-7">
+        <!-- Top-Right: Background-Removed Glanceable Weather (Tap for Tomorrow Forecast Popover) -->
+        <div class="relative ml-auto shrink-0 text-right">
+          <div
+            v-if="showForecast"
+            class="fixed inset-0 z-10"
+            @click="showForecast = false"
+          />
           <button
             type="button"
+            :aria-expanded="hasTomorrow ? showForecast : undefined"
             @click="hasTomorrow && (showForecast = !showForecast)"
-            class="surface-group flex max-w-full flex-wrap items-center justify-center gap-3 rounded-[24px] px-4 py-2.5 text-left transition-transform active:scale-[0.99] sm:gap-5 sm:rounded-[26px] sm:px-7 sm:py-4"
-            :class="hasTomorrow ? 'cursor-pointer' : 'cursor-default'"
+            class="relative z-20 -mt-1.5 -mr-2.5 flex min-h-[44px] flex-col items-end rounded-2xl px-2.5 py-1.5 text-right transition-colors active:scale-[0.98]"
+            :class="hasTomorrow ? 'cursor-pointer hover:bg-white/6' : 'cursor-default'"
           >
-            <div class="flex items-center gap-2.5 sm:gap-3">
-              <CloudSun :size="26" class="shrink-0 text-[var(--accent-text)] sm:h-[30px] sm:w-[30px]" />
-              <div>
-                <p class="text-xs text-[var(--text-muted)]">{{ store.weather?.city || store.config.weather.city }}</p>
-                <p class="text-sm font-semibold text-[var(--text-primary)] sm:text-base">
-                  {{ store.weather?.condition || (store.weather?.error ? "暂不可用" : "加载中…") }}
-                  <span v-if="store.weather?.stale" class="ml-1 text-xs font-normal text-[var(--text-muted)]">缓存</span>
-                </p>
-              </div>
-            </div>
-
-            <div class="hidden h-9 w-px bg-[var(--separator)] min-[390px]:block" />
-
-            <div class="flex items-baseline gap-2 sm:gap-2.5">
-              <span class="tabular-clock text-xl font-semibold text-[var(--text-primary)] sm:text-2xl">
+            <div class="flex items-center justify-end gap-2 sm:gap-2.5">
+              <CloudSun :size="22" class="shrink-0 text-[var(--accent-text)] sm:h-[26px] sm:w-[26px]" />
+              <span class="text-sm font-medium text-[var(--text-secondary)] sm:text-base">
+                {{ store.weather?.city || store.config.weather.city }}
+              </span>
+              <span class="tabular-clock text-xl font-semibold leading-none text-[var(--text-primary)] sm:text-2xl md:text-[30px]">
                 {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
               </span>
+              <span class="text-sm font-medium text-[var(--text-primary)]/90 sm:text-base">
+                {{ store.weather?.condition || (store.weather?.error ? "暂不可用" : "加载中…") }}
+              </span>
+              <ChevronDown
+                v-if="hasTomorrow"
+                :size="16"
+                class="shrink-0 text-[var(--text-muted)] transition-transform duration-200"
+                :class="showForecast ? 'rotate-180' : ''"
+              />
+            </div>
+
+            <div class="mt-1 flex flex-wrap items-center justify-end gap-2 text-xs text-[var(--text-secondary)]">
               <span
                 v-if="store.weather?.temp_min != null && store.weather?.temp_max != null"
-                class="tabular-clock text-xs text-[var(--text-secondary)]"
+                class="tabular-clock"
               >
                 {{ Math.round(store.weather.temp_min) }}° / {{ Math.round(store.weather.temp_max) }}°
               </span>
+              <span
+                v-if="store.weather?.temp_min != null && store.weather?.temp_max != null && store.weather?.humidity != null"
+                aria-hidden="true"
+                class="text-[var(--text-muted)]"
+              >
+                ·
+              </span>
+              <span v-if="store.weather?.humidity != null" class="inline-flex items-center gap-1 tabular-clock">
+                <Droplets :size="13" class="text-[var(--accent-text)]" />
+                <span>{{ store.weather.humidity }}%</span>
+              </span>
+              <span v-if="store.weather?.stale" class="text-[var(--text-muted)]">缓存</span>
             </div>
-
-            <div v-if="store.weather?.humidity != null" class="flex items-center gap-1 text-xs text-[var(--text-secondary)] sm:gap-1.5 sm:text-sm">
-              <Droplets :size="16" class="text-[var(--accent-text)]" />
-              <span class="tabular-clock">{{ store.weather.humidity }}%</span>
-            </div>
-
-            <ChevronDown
-              v-if="hasTomorrow"
-              :size="18"
-              class="text-[var(--text-muted)] transition-transform duration-200"
-              :class="showForecast ? 'rotate-180' : ''"
-            />
           </button>
 
-          <!-- Compact Tomorrow Forecast Expansion -->
+          <!-- Transient Tomorrow Forecast Popover (zero layout shift on centerpiece clock) -->
           <div
             v-if="showForecast && store.weather?.tomorrow"
-            class="surface-chrome mt-2.5 flex flex-wrap items-center justify-center gap-3 rounded-2xl px-4 py-2 text-xs text-[var(--text-secondary)] sm:gap-4 sm:px-5 sm:py-2.5"
+            class="surface-chrome absolute top-full right-0 z-30 mt-2 flex min-w-[210px] items-center justify-between gap-4 rounded-2xl px-4 py-3 text-left text-xs text-[var(--text-secondary)]"
+            @click.stop
           >
-            <span class="font-semibold text-[var(--text-primary)]">明日预报</span>
-            <span>{{ store.weather.tomorrow.condition || "—" }}</span>
+            <div>
+              <p class="font-semibold text-[var(--text-primary)]">明日预报</p>
+              <p class="mt-0.5">{{ store.weather.tomorrow.condition || "—" }}</p>
+            </div>
             <span
               v-if="store.weather.tomorrow.temp_min != null && store.weather.tomorrow.temp_max != null"
-              class="tabular-clock font-medium text-[var(--text-primary)]"
+              class="tabular-clock shrink-0 text-sm font-semibold text-[var(--text-primary)]"
             >
               {{ Math.round(store.weather.tomorrow.temp_min) }}° / {{ Math.round(store.weather.tomorrow.temp_max) }}°
             </span>
           </div>
         </div>
+      </header>
+
+      <!-- Centerpiece: Unobstructed Giant StandBy Clock -->
+      <div class="my-auto flex w-full min-w-0 flex-col items-center justify-center py-4 text-center">
+        <div class="flex max-w-full items-baseline justify-center gap-2 sm:gap-3.5">
+          <h1 class="tabular-clock text-[72px] font-medium tracking-tight leading-[0.94] text-[var(--text-primary)] min-[390px]:text-[92px] sm:text-[140px] md:text-[176px] xl:text-[204px]">
+            {{ timeHHMM }}
+          </h1>
+          <span class="tabular-clock text-xl font-normal text-[var(--text-secondary)] min-[390px]:text-2xl sm:text-3xl md:text-4xl">
+            {{ timeSec }}
+          </span>
+        </div>
       </div>
 
-      <!-- Bottom Floating Now-Playing Pill with Direct Transport & Thin Progress Line -->
+      <!-- Bottom Floating Now-Playing Pill (The Single Floating Material Chrome on Stage) -->
       <footer class="flex w-full min-w-0 items-center justify-center pt-2">
         <div
           v-if="store.music.track"
