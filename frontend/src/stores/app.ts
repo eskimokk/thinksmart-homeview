@@ -20,6 +20,7 @@ import { useMusicStore } from "./music";
 import { usePhotoStore } from "./photos";
 
 export type TabKey = "standby" | "music" | "settings";
+type ConfigSnapshot = AppConfig & { _config_epoch?: string; _config_revision?: number };
 export type SettingsSectionKey =
   | "appearance"
   | "standby"
@@ -246,9 +247,36 @@ export const useAppStore = defineStore("app", () => {
     void apiPost("/api/system/screen/activity").catch(() => {});
   }
 
-  async function refreshConfig() {
+  let configEpoch: string | undefined;
+  let configRevision = -1;
+  const retiredConfigEpochs = new Set<string>();
+  let haRequestGeneration = 0;
+
+  function applyConfig(snapshot: ConfigSnapshot, refreshDependencies = true) {
+    const { _config_epoch: epoch, _config_revision: revision, ...next } = snapshot;
+    if (epoch && typeof revision === "number") {
+      if (retiredConfigEpochs.has(epoch)) return;
+      if (epoch !== configEpoch) {
+        if (configEpoch) retiredConfigEpochs.add(configEpoch);
+        configEpoch = epoch;
+        configRevision = -1;
+      }
+      if (revision < configRevision) return;
+      configRevision = revision;
+    } else if (configEpoch) {
+      return;
+    }
+
+    const weatherChanged = JSON.stringify(config.value.weather) !== JSON.stringify(next.weather);
+    const haChanged = JSON.stringify(config.value.home_assistant) !== JSON.stringify(next.home_assistant);
+    config.value = next;
+    if (refreshDependencies && weatherChanged) void refreshWeather();
+    if (refreshDependencies && haChanged) void refreshHa();
+  }
+
+  async function refreshConfig(refreshDependencies = true) {
     try {
-      config.value = await apiGet<AppConfig>("/api/system/config");
+      applyConfig(await apiGet<ConfigSnapshot>("/api/system/config"), refreshDependencies);
     } catch {
       // keep defaults when backend offline
     }
@@ -268,14 +296,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function patchConfig(partial: DeepPartial<AppConfig>) {
-    config.value = await apiPatch<AppConfig>("/api/system/config", partial);
-    // When WebSocket is connected, the server's WS "config" broadcast triggers weather/HA refreshes once.
-    if (!wsConnected.value) {
-      const tasks: Array<Promise<unknown>> = [];
-      if (partial.weather) tasks.push(refreshWeather());
-      if (partial.home_assistant) tasks.push(refreshHa());
-      if (tasks.length) await Promise.all(tasks);
-    }
+    applyConfig(await apiPatch<ConfigSnapshot>("/api/system/config", partial));
   }
 
   async function setThemeMode(mode: "ambient" | "auto_day_night") {
@@ -343,6 +364,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function refreshHa() {
+    const generation = ++haRequestGeneration;
     if (!config.value.home_assistant.enabled) {
       haEnabled.value = false;
       haEntities.value = [];
@@ -350,9 +372,11 @@ export const useAppStore = defineStore("app", () => {
     }
     try {
       const res = await apiGet<{ enabled: boolean; entities: HaEntity[] }>("/api/ha/status");
+      if (generation !== haRequestGeneration) return;
       haEnabled.value = res.enabled;
       haEntities.value = res.entities;
     } catch {
+      if (generation !== haRequestGeneration) return;
       haEnabled.value = false;
       haEntities.value = [];
     }
@@ -770,10 +794,8 @@ export const useAppStore = defineStore("app", () => {
     if (ts - lastHydrationStarted < 1000) return;
     lastHydrationStarted = ts;
     void Promise.all([
-      refreshConfig(),
+      refreshConfig(false).then(() => Promise.all([refreshWeather(), refreshHa()])),
       refreshSystemInfo(),
-      refreshWeather(),
-      refreshHa(),
       musicStore.refreshMusic(),
       photoStore.refreshPhotos(),
     ]);
@@ -839,12 +861,7 @@ export const useAppStore = defineStore("app", () => {
           } else if (msg.type === "voice_sync") {
             syncVoiceSnapshot(msg.payload as Partial<VoiceState>);
           } else if (msg.type === "config") {
-            const next = msg.payload as unknown as AppConfig;
-            const weatherChanged = JSON.stringify(config.value.weather) !== JSON.stringify(next.weather);
-            const haChanged = JSON.stringify(config.value.home_assistant) !== JSON.stringify(next.home_assistant);
-            config.value = next;
-            if (weatherChanged) void refreshWeather();
-            if (haChanged) void refreshHa();
+            applyConfig(msg.payload as unknown as ConfigSnapshot);
           } else if (msg.type === "volume") {
             const vol = typeof msg.payload.volume === "number" ? msg.payload.volume : volumeHud.value.volume;
             const muted = Boolean(msg.payload.muted);

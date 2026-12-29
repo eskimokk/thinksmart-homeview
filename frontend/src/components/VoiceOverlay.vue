@@ -10,6 +10,8 @@ import SiriAuroraRibbon from "./SiriAuroraRibbon.vue";
 const store = useAppStore();
 const input = ref("");
 const stopError = ref("");
+const browserMicAvailable =
+  window.isSecureContext && typeof navigator.mediaDevices?.getUserMedia === "function";
 const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
 const showControls = ref(false);
@@ -306,6 +308,7 @@ async function toggleBrowserMic() {
     await finishBrowserRecording(true);
     return;
   }
+  if (!browserMicAvailable) return;
   const gen = ++sessionGen;
   if (recordingMode.value === "device" || store.voice.state === "listening") {
     const stopped = await stopActiveCaptureForCommand();
@@ -750,7 +753,9 @@ onUnmounted(() => {
                 <button
                   type="button"
                   @click="toggleBrowserMic"
-                  class="siri-chip-btn flex h-11 items-center gap-2 rounded-full px-4 text-xs font-medium active:scale-95"
+                  :disabled="!browserMicAvailable"
+                  :aria-describedby="browserMicAvailable ? undefined : 'browser-mic-unavailable'"
+                  class="siri-chip-btn flex h-11 items-center gap-2 rounded-full px-4 text-xs font-medium active:scale-95 disabled:opacity-60"
                 >
                   <Square v-if="recordingMode === 'browser'" :size="13" class="fill-current text-[var(--siri-active-ink)]" />
                   <Mic v-else :size="15" />
@@ -767,6 +772,9 @@ onUnmounted(() => {
                   {{ chip }}
                 </button>
               </div>
+              <p v-if="!browserMicAvailable" id="browser-mic-unavailable" class="text-xs">
+                浏览器录音需要 HTTPS 或本机地址。可用本机说话或输入指令。
+              </p>
 
               <form class="flex gap-2" @submit.prevent="submitCommand()">
                 <input

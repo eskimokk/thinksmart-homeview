@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from contextlib import aclosing, suppress
 import json
 import logging
 import os
@@ -8,7 +9,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
 from app.config import config_store, resolve_dashscope_host
 from app.http_client import get_http_client
@@ -23,6 +24,9 @@ ASR_ACK_WAV = ASSETS_DIR / "asr_ack.wav"
 DISMISS_CHIME_WAV = ASSETS_DIR / "dismiss_chime.wav"
 QWEN_TTS_SAMPLE_RATE = 24000
 ECHO_SETTLE_SECONDS = 0.35
+TTS_TIMEOUT = 45.0
+PLAYER_IO_TIMEOUT = 3.0
+PLAYER_FINISH_TIMEOUT = 20.0
 
 
 def _runtime_temp_dir() -> str | None:
@@ -67,12 +71,21 @@ def _resolve_raw_stream_player_cmd() -> list[str] | None:
     return None
 
 
-def _strip_riff_header(chunk: bytes) -> bytes:
-    if chunk.startswith(b"RIFF"):
-        data_pos = chunk.find(b"data", 12, 128)
-        if data_pos != -1:
-            return chunk[data_pos + 8 :]
-    return chunk
+def _wav_data_offset(prefix: bytes) -> int | None:
+    """Return the first PCM byte once a raw/RIFF prefix is complete."""
+    if len(prefix) < 4:
+        return None
+    if not prefix.startswith(b"RIFF"):
+        return 0
+    offset = 12
+    while offset + 8 <= len(prefix):
+        if prefix[offset:offset + 4] == b"data":
+            return offset + 8
+        size = int.from_bytes(prefix[offset + 4:offset + 8], "little")
+        offset += 8 + size + (size % 2)
+    if offset > 8192 or len(prefix) > 8192:
+        raise ValueError("百炼 TTS 返回的 WAV 头过长或损坏")
+    return None
 
 
 class TtsService:
@@ -83,6 +96,7 @@ class TtsService:
         self._playback_gen: int = 0
         self._playbacks_in_flight = 0
         self._echo_until = 0.0
+        self.last_speech_timing: dict[str, Any] = {}
 
     async def shutdown(self) -> None:
         procs = list(self._active_procs)
@@ -117,19 +131,19 @@ class TtsService:
         self._terminate_proc(proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except Exception:
+        except (TimeoutError, ProcessLookupError):
             try:
                 proc.kill()
-                await proc.wait()
-            except ProcessLookupError:
-                pass
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except (TimeoutError, ProcessLookupError):
+                logger.warning("TTS player did not exit cleanly after termination")
 
     def stop_playback(self) -> bool:
         """Immediately terminate ALL active TTS/prompt audio playback processes (race-free barge-in)."""
         self._playback_gen += 1
         return any([self._terminate_proc(proc) for proc in list(self._active_procs)])
 
-    async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
+    async def _pcm_chunks(self, text: str, voice: str | None = None) -> AsyncIterator[bytes]:
         vc = config_store.config.voice
         api_key = vc.dashscope_api_key.strip()
         if not api_key:
@@ -137,10 +151,8 @@ class TtsService:
 
         host = resolve_dashscope_host(vc)
         tts_url = f"https://{host}/api/v1/services/aigc/multimodal-generation/generation"
-        model = vc.tts_model.strip() or "qwen3-tts-flash"
-        chosen_voice = (voice or vc.tts_voice or "Cherry").strip()
-
-        pcm_parts: list[bytes] = []
+        prefix: bytes | None = b""
+        received_pcm = False
         async with get_http_client().stream(
             "POST",
             tts_url,
@@ -150,42 +162,49 @@ class TtsService:
                 "X-DashScope-SSE": "enable",
             },
             json={
-                "model": model,
-                "input": {"text": text.strip()[:200], "voice": chosen_voice, "language_type": "Chinese"},
+                "model": vc.tts_model.strip() or "qwen3-tts-flash",
+                "input": {
+                    "text": text.strip()[:200],
+                    "voice": (voice or vc.tts_voice or "Cherry").strip(),
+                    "language_type": "Chinese",
+                },
             },
             timeout=20.0,
         ) as resp:
             if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="ignore")
+                body = (await resp.aread()).decode("utf-8", errors="replace")
                 raise RuntimeError(f"百炼 TTS 请求失败 ({resp.status_code}): {body[:240]}")
-
             async for line in resp.aiter_lines():
                 if not line.startswith("data:"):
                     continue
-                payload_str = line[5:].strip()
-                if not payload_str:
-                    continue
                 try:
-                    chunk = json.loads(payload_str)
+                    chunk = json.loads(line[5:].strip())
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
                     continue
                 if chunk.get("code") and chunk.get("message"):
                     raise RuntimeError(f"百炼 TTS 报错 ({chunk['code']}): {chunk['message']}")
                 b64 = ((chunk.get("output") or {}).get("audio") or {}).get("data")
-                if b64:
-                    pcm_parts.append(base64.b64decode(b64))
-
-        pcm_bytes = b"".join(pcm_parts)
-        if not pcm_bytes:
+                if not b64:
+                    continue
+                pcm = base64.b64decode(b64)
+                if prefix is not None:
+                    prefix += pcm
+                    offset = _wav_data_offset(prefix)
+                    if offset is None:
+                        continue
+                    pcm, prefix = prefix[offset:], None
+                if pcm:
+                    received_pcm = True
+                    yield pcm
+        if not received_pcm:
             raise RuntimeError("百炼 TTS 未返回有效音频数据")
 
-        # Strip inner 44-byte streaming RIFF header from SSE chunk to eliminate startup click.
-        if pcm_bytes.startswith(b"RIFF"):
-            data_pos = pcm_bytes.find(b"data", 12, 128)
-            if data_pos != -1:
-                pcm_bytes = pcm_bytes[data_pos + 8 :]
-
-        return pcm16_to_wav(pcm_bytes, sample_rate=QWEN_TTS_SAMPLE_RATE, channels=1)
+    async def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
+        async with asyncio.timeout(TTS_TIMEOUT):
+            pcm = b"".join([chunk async for chunk in self._pcm_chunks(text, voice)])
+        return pcm16_to_wav(pcm, sample_rate=QWEN_TTS_SAMPLE_RATE, channels=1)
 
     async def play_wav_file(self, path: Path, expected_gen: int | None = None) -> bool:
         """Plays a WAV file via the current PipeWire output or afplay (macOS)."""
@@ -240,8 +259,8 @@ class TtsService:
     async def play_wake_ack(self) -> None:
         await self.play_wav_file(WAKE_ACK_WAV)
 
-    async def play_asr_ack(self) -> None:
-        await self.play_wav_file(ASR_ACK_WAV)
+    async def play_asr_ack(self, expected_gen: int | None = None) -> None:
+        await self.play_wav_file(ASR_ACK_WAV, expected_gen=expected_gen)
 
     async def play_dismiss_chime(self) -> None:
         await self.play_wav_file(DISMISS_CHIME_WAV)
@@ -266,176 +285,124 @@ class TtsService:
             result.update({"preview_ok": False, "error": "应答音频已保存，但试听播放失败"})
         return result
 
-    async def _stream_speak_pw_cat(
-        self,
-        text: str,
-        gen: int,
-        stream_cmd: list[str],
-        before_play: Callable[[], Awaitable[None]] | None = None,
-    ) -> bool | None:
-        vc = config_store.config.voice
-        api_key = vc.dashscope_api_key.strip()
-        host = resolve_dashscope_host(vc)
-        tts_url = f"https://{host}/api/v1/services/aigc/multimodal-generation/generation"
-        model = vc.tts_model.strip() or "qwen3-tts-flash"
-        chosen_voice = (vc.tts_voice or "Cherry").strip()
-
-        proc: asyncio.subprocess.Process | None = None
-        in_flight_counted = False
-        got_audio = False
-        first_chunk = True
+    async def _play_buffered(
+        self, pcm_parts: list[bytes], gen: int, timing: dict[str, Any], started: float,
+    ) -> bool:
+        path = None
         try:
-            async with get_http_client().stream(
-                "POST",
-                tts_url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "X-DashScope-SSE": "enable",
-                },
-                json={
-                    "model": model,
-                    "input": {"text": text.strip()[:200], "voice": chosen_voice, "language_type": "Chinese"},
-                },
-                timeout=20.0,
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"百炼 TTS 请求失败 ({resp.status_code}): {body[:240]}")
-
-                async for line in resp.aiter_lines():
-                    if gen != self._playback_gen:
-                        return None
-                    if not line.startswith("data:"):
-                        continue
-                    payload_str = line[5:].strip()
-                    if not payload_str:
-                        continue
-                    try:
-                        chunk = json.loads(payload_str)
-                    except json.JSONDecodeError:
-                        continue
-                    if chunk.get("code") and chunk.get("message"):
-                        raise RuntimeError(f"百炼 TTS 报错 ({chunk['code']}): {chunk['message']}")
-                    b64 = ((chunk.get("output") or {}).get("audio") or {}).get("data")
-                    if not b64:
-                        continue
-                    pcm = base64.b64decode(b64)
-                    if first_chunk:
-                        pcm = _strip_riff_header(pcm)
-                        first_chunk = False
-                    if not pcm:
-                        continue
-                    if proc is None:
-                        if before_play is not None:
-                            await before_play()
-                        if gen != self._playback_gen:
-                            return None
-                        self._playbacks_in_flight += 1
-                        in_flight_counted = True
-                        proc = await asyncio.create_subprocess_exec(
-                            *stream_cmd,
-                            stdin=asyncio.subprocess.PIPE,
-                            stdout=asyncio.subprocess.DEVNULL,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        self._active_procs.add(proc)
-                        if gen != self._playback_gen:
-                            await self._terminate_and_reap(proc, timeout=1.5)
-                            return None
-                    got_audio = True
-                    assert proc.stdin is not None
-                    if proc.returncode is not None:
-                        break
-                    try:
-                        proc.stdin.write(pcm)
-                        await proc.stdin.drain()
-                    except (BrokenPipeError, ConnectionResetError, OSError, RuntimeError):
-                        break
-
-            if not got_audio or proc is None:
-                raise RuntimeError("百炼 TTS 未返回有效音频数据")
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-            stderr_bytes = b""
-            if proc.stderr is not None:
-                try:
-                    stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=20.0)
-                except asyncio.TimeoutError:
-                    await self._terminate_and_reap(proc, timeout=1.5)
-                    return False
-            rc = await asyncio.wait_for(proc.wait(), timeout=20.0)
-            if rc != 0 and gen == self._playback_gen:
-                err_txt = stderr_bytes.decode("utf-8", errors="ignore").strip()
-                logger.warning("Streaming TTS player exited with status %s (%s): %s", rc, stream_cmd[0], err_txt[:200])
-            return None if gen != self._playback_gen else (rc == 0)
-        except asyncio.CancelledError:
-            await self._terminate_and_reap(proc, timeout=1.0)
-            raise
+            with tempfile.NamedTemporaryFile(
+                prefix="thinksmart-tts-", suffix=".wav", dir=_runtime_temp_dir(), delete=False
+            ) as tf:
+                path = Path(tf.name)
+                tf.write(pcm16_to_wav(b"".join(pcm_parts), sample_rate=QWEN_TTS_SAMPLE_RATE, channels=1))
+            timing["player_submit_ms"] = round((time.monotonic() - started) * 1000)
+            return await self.play_wav_file(path, expected_gen=gen)
         finally:
-            if proc is not None:
-                if proc.returncode is None:
-                    await self._terminate_and_reap(proc, timeout=1.0)
-                self._active_procs.discard(proc)
-            if in_flight_counted:
-                self._playbacks_in_flight -= 1
-                self._echo_until = time.monotonic() + ECHO_SETTLE_SECONDS
+            if path is not None:
+                path.unlink(missing_ok=True)
+
+    def begin_playback(self) -> int:
+        """Reserve one playback generation before scheduling a prompt and its reply."""
+        self.stop_playback()
+        return self._playback_gen
 
     async def speak_text(
         self,
         text: str,
         *,
         before_play: Callable[[], Awaitable[None]] | None = None,
+        expected_gen: int | None = None,
     ) -> bool | None:
         vc = config_store.config.voice
         if not vc.tts_enabled or not text.strip() or not vc.dashscope_api_key.strip():
-            if before_play is not None:
-                await before_play()
-            return
-        gen = self._playback_gen
+            return None
+        gen = self._playback_gen if expected_gen is None else expected_gen
+        if gen != self._playback_gen:
+            return None
+        started = time.monotonic()
+        timing: dict[str, Any] = {"player": "wav"}
+        self.last_speech_timing = timing
         stream_cmd = _resolve_raw_stream_player_cmd()
-        using_default_synth = (
-            type(self).synthesize_wav is TtsService.synthesize_wav
-            and type(self).play_wav_file is TtsService.play_wav_file
-            and "synthesize_wav" not in self.__dict__
-            and "play_wav_file" not in self.__dict__
-        )
-        if stream_cmd is not None and using_default_synth:
-            try:
-                return await self._stream_speak_pw_cat(text, gen, stream_cmd, before_play=before_play)
-            except asyncio.CancelledError:
-                self.stop_playback()
-                raise
-            except Exception as exc:
-                logger.warning("Bailian streaming TTS failed: %s", exc)
-                return False
-
-        tmp_path: Path | None = None
+        proc: asyncio.subprocess.Process | None = None
+        pcm_parts: list[bytes] = []
+        in_flight = False
         try:
-            wav_bytes = await self.synthesize_wav(text)
-            if before_play is not None:
-                await before_play()
+            async with asyncio.timeout(TTS_TIMEOUT), aclosing(self._pcm_chunks(text)) as chunks:
+                async for pcm in chunks:
+                    if gen != self._playback_gen:
+                        return None
+                    timing.setdefault("first_pcm_ms", round((time.monotonic() - started) * 1000))
+                    if stream_cmd is not None and proc is None:
+                        if before_play is not None:
+                            wait_for_prompt, before_play = before_play, None
+                            await wait_for_prompt()
+                        if gen != self._playback_gen:
+                            return None
+                        try:
+                            self._playbacks_in_flight += 1
+                            in_flight = True
+                            proc = await asyncio.create_subprocess_exec(
+                                *stream_cmd, stdin=asyncio.subprocess.PIPE,
+                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                            )
+                            self._active_procs.add(proc)
+                            if gen != self._playback_gen:
+                                return None
+                            if proc.returncode is not None:
+                                raise OSError(f"player exited before PCM ({proc.returncode})")
+                            timing["player"] = stream_cmd[0]
+                        except OSError as exc:
+                            if proc is not None:
+                                self._active_procs.discard(proc)
+                                proc = None
+                            self._playbacks_in_flight -= 1
+                            in_flight = False
+                            stream_cmd = None
+                            logger.warning("Raw TTS player unavailable before playback, using WAV: %s", exc)
+                    if proc is None:
+                        pcm_parts.append(pcm)
+                        continue
+
+                    assert proc.stdin is not None
+                    if proc.returncode is not None:
+                        raise OSError(f"player exited during PCM ({proc.returncode})")
+                    # Once write() accepts PCM, a replay could duplicate speech.
+                    proc.stdin.write(pcm)
+                    await asyncio.wait_for(proc.stdin.drain(), PLAYER_IO_TIMEOUT)
+                    timing.setdefault("player_submit_ms", round((time.monotonic() - started) * 1000))
+
+                if gen != self._playback_gen:
+                    return None
+                if proc is None:
+                    if before_play is not None:
+                        await before_play()
+                    if gen != self._playback_gen:
+                        return None
+                    ok = await self._play_buffered(pcm_parts, gen, timing, started)
+                else:
+                    assert proc.stdin is not None
+                    # Allow the native speaker path to drain the last syllable before EOF.
+                    proc.stdin.write(b"\x00" * (QWEN_TTS_SAMPLE_RATE * 2 // 4))
+                    await asyncio.wait_for(proc.stdin.drain(), PLAYER_IO_TIMEOUT)
+                    proc.stdin.close()
+                    ok = await asyncio.wait_for(proc.wait(), PLAYER_FINISH_TIMEOUT) == 0
+                return ok if gen == self._playback_gen else None
+        except Exception as exc:
             if gen != self._playback_gen:
                 return None
-            with tempfile.NamedTemporaryFile(
-                prefix="thinksmart-tts-", suffix=".wav", dir=_runtime_temp_dir(), delete=False
-            ) as tf:
-                tf.write(wav_bytes)
-                tmp_path = Path(tf.name)
-            played = await self.play_wav_file(tmp_path, expected_gen=gen)
-            return None if (not played and gen != self._playback_gen) else played
-        except asyncio.CancelledError:
-            self.stop_playback()
-            raise
-        except Exception as exc:
-            logger.warning("Bailian TTS speak_text failed: %s", exc)
+            logger.warning("Bailian TTS playback failed: %s", str(exc) or type(exc).__name__)
             return False
         finally:
-            if tmp_path and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
+            if proc is not None:
+                if proc.stdin is not None:
+                    with suppress(OSError, RuntimeError):
+                        proc.stdin.close()
+                await self._terminate_and_reap(proc, timeout=1.0)
+                self._active_procs.discard(proc)
+            if in_flight:
+                self._playbacks_in_flight -= 1
+                self._echo_until = time.monotonic() + ECHO_SETTLE_SECONDS
+            timing["total_ms"] = round((time.monotonic() - started) * 1000)
 
 
 tts_service = TtsService()

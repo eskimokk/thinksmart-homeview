@@ -246,14 +246,9 @@ class VoiceAgent:
         songs = await asyncio.to_thread(netease_service.search, query, 1)
         if not songs:
             return {"ok": False, "error": f"未在网易云音乐找到「{query}」", "spoken": f"没有找到{query}。"}
-        url = await asyncio.to_thread(netease_service.get_track_url, songs[0]["id"])
-        if not url:
-            return {
-                "ok": False,
-                "error": f"找到《{songs[0]['name']}》，但无法获取播放音源",
-                "spoken": "找到这首歌了，但暂时无法获取音源。",
-            }
-        res = await mpv_player.play_url(url, songs[0])
+        res = await mpv_player.play_from_queue(songs[0])
+        if res.get("superseded"):
+            return {**res, "ok": False, "error": "播放请求已取消", "spoken": "这次播放已取消。"}
         return {**res, "spoken": "这首歌暂时无法播放。" if res.get("ok") is False else f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
 
     async def _tool_music_toggle_pause(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -332,6 +327,7 @@ class VoiceAgent:
         phrase = str(args.get("text", "")).strip()
         if not phrase:
             return {"ok": False, "error": "应答词不能为空"}
+        # The command's spoken confirmation owns playback. Settings provides a separate preview.
         res = await tts_service.regenerate_ack(kind, text=phrase, preview=False)
         label = "唤醒应答词" if kind == "wake" else "识别后应答词"
         return {**res, "spoken": f"已把{label}更新为{phrase}。"}
@@ -468,9 +464,6 @@ class VoiceAgent:
                 "messages": messages,
                 "tools": self.get_tool_schemas(),
             }
-            # Disable hidden chain-of-thought on Qwen3 models for snappy voice tool-calling turns.
-            if "qwen3" in vc.llm_model.lower():
-                req_body["enable_thinking"] = False
             resp = await client.post(
                 chat_url,
                 headers=headers,
@@ -529,8 +522,6 @@ class VoiceAgent:
                     reply = ""
                     try:
                         follow_body: dict[str, Any] = {"model": vc.llm_model, "messages": messages}
-                        if "qwen3" in vc.llm_model.lower():
-                            follow_body["enable_thinking"] = False
                         follow = await client.post(
                             chat_url,
                             headers=headers,

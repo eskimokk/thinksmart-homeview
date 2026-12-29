@@ -497,3 +497,114 @@ function mockSockets() {
 }
 
 console.log("voice-turn-state: 15/15 passed");
+
+{
+  const store = freshStore();
+  const sockets = mockSockets();
+  function snapshot(epoch, revision, brightness) {
+    const config = JSON.parse(JSON.stringify(store.config));
+    config.screen.brightness = brightness;
+    return { ...config, _config_epoch: epoch, _config_revision: revision };
+  }
+  function response(data) {
+    return { ok: true, status: 200, json: async () => data };
+  }
+  store.reconnectWebSocket();
+  let resolveOldRead;
+  mockFetchImpl = () => new Promise((resolve) => {
+    resolveOldRead = () => resolve(response(snapshot("first", 1, 30)));
+  });
+  const oldRead = store.refreshConfig();
+  sockets[0].sendEvent("config", snapshot("first", 3, 70));
+  resolveOldRead();
+  await oldRead;
+  assert.equal(store.config.screen.brightness, 70);
+
+  let resolvePatch;
+  mockFetchImpl = () => new Promise((resolve) => {
+    resolvePatch = () => resolve(response(snapshot("first", 4, 80)));
+  });
+  const oldPatch = store.patchConfig({ screen: { brightness: 80 } });
+  sockets[0].sendEvent("config", snapshot("second", 0, 40));
+  resolvePatch();
+  await oldPatch;
+  assert.equal(store.config.screen.brightness, 40);
+  assert.equal("_config_revision" in store.config, false);
+}
+
+{
+  const store = freshStore();
+  mockSockets();
+  const config = JSON.parse(JSON.stringify(store.config));
+  config.home_assistant.enabled = true;
+  let resolveConfig;
+  let onHaRequest;
+  const haRequested = new Promise((resolve) => { onHaRequest = resolve; });
+  let haReads = 0;
+  mockFetchImpl = (url) => {
+    if (String(url).includes("/api/system/config")) {
+      return new Promise((resolve) => {
+        resolveConfig = () => resolve({ ok: true, json: async () => ({
+          ...config, _config_epoch: "cold", _config_revision: 0,
+        }) });
+      });
+    }
+    if (String(url).includes("/api/ha/status")) {
+      haReads += 1;
+      onHaRequest();
+      return Promise.resolve({ ok: true, json: async () => ({ enabled: true, entities: [{ entity_id: "light.living" }] }) });
+    }
+    return Promise.resolve({ ok: true, json: async () => ({}) });
+  };
+  window.addEventListener = () => {};
+  window.removeEventListener = () => {};
+  window.setInterval = globalThis.setInterval.bind(globalThis);
+  window.clearInterval = globalThis.clearInterval.bind(globalThis);
+  store.startLifecycle();
+  try {
+    assert.equal(haReads, 0);
+    resolveConfig();
+    await Promise.race([
+      haRequested,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("HA did not refresh")), 100)),
+    ]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(store.haEnabled, true);
+    assert.equal(store.haEntities[0].entity_id, "light.living");
+    assert.equal(haReads, 1);
+  } finally {
+    store.stopLifecycle();
+  }
+}
+
+{
+  const store = freshStore();
+  let resolvePlay;
+  mockFetchImpl = (url) => {
+    const path = String(url);
+    if (path.includes("/api/music/play")) {
+      return new Promise((resolve) => {
+        resolvePlay = () => resolve({ ok: true, json: async () => ({
+          is_playing: true, queue: [{ id: 20, name: "旧请求", artists: "" }], queue_index: 0,
+        }) });
+      });
+    }
+    assert.match(path, /api\/music\/stop/);
+    return Promise.resolve({
+      ok: true, json: async () => ({
+        is_playing: false, queue: [], track: null, position: 0, duration: 0, mpv_available: true,
+      }),
+    });
+  };
+  store.music.mpv_available = true;
+  const playing = store.playTrack({ id: 20, name: "旧请求", artists: "" }, true);
+  assert.equal(store.canCancelPlayback, true);
+  await store.togglePlayPause();
+  resolvePlay();
+  await playing;
+  assert.equal(store.music.is_playing, false);
+  assert.equal(store.vinylPlayerOpen, false);
+  assert.equal(store.playbackPending, false);
+}
+
+console.log("config/music-state: 3/3 passed");

@@ -138,16 +138,18 @@ flowchart LR
 
 ### 远场双麦语音闭环
 
+本机采音、云端识别和播放有各自的交接边界。架构、失败处理和回归入口见 [语音交接约束与回归入口](./DESIGN.md#342-语音交接约束与回归入口)。
+
 ```mermaid
 flowchart LR
     Mic["独占 PipeWire 双麦采集"] --> AEC["内置扬声器参考 → 可选软件 AEC"]
     AEC --> KWS["本地 KWS / 手动本机录音"]
-    KWS -->|"关键词亮屏、播完唤醒应答"| DSP["GCC-PHAT 定向 → 波束成形、AGC、可选 ENC → VAD"]
+    KWS -->|"关键词亮屏、按采音时间交接应答与指令"| DSP["GCC-PHAT 定向 → 波束成形、AGC、可选 ENC → VAD"]
     KWS -.->|"原始 WebSocket 预建连"| ASR
     DSP -->|"静默"| Dismiss["轻响提示并退出"]
     DSP -->|"确认人声，发送预卷与实时 PCM"| ASR["百炼流式 ASR"]
-    Browser["浏览器麦克风 → 抗混叠 16 kHz WAV"] --> ASR
-    ASR --> Router{"本地快捷规则"}
+    Browser["浏览器麦克风（安全上下文）→ 抗混叠 16 kHz WAV"] --> ASR
+    ASR -->|"服务端确认最终转写"| Router{"本地快捷规则"}
     Router -->|"命中"| ExecFast["校验参数并执行"]
     Router -->|"未命中"| LLM["可并行播「我看看」<br/>LLM 工具参数校验与执行"]
     ExecFast --> Reply["界面结果 + 可打断 TTS"]
@@ -350,6 +352,7 @@ thinksmart-homeview/
 │       ├── routers/                       # system / weather / photos / ha / music / voice 路由
 │       └── services/
 │           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
+│           ├── voice_capture.py           # 提示声到指令采音的队列与时间边界
 │           ├── echo_cancellation.py       # 独立 parec 扬声器 monitor 订阅与 SpeexDSP 软件 AEC
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
 │           ├── voice_agent.py             # 无状态元数据语音意图执行器（Function Calling + TTL 上下文缓存）

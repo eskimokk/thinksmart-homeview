@@ -1604,6 +1604,10 @@ esac''',
         async def scenario(store: ConfigStore):
             self.assertEqual(capability_registry.match_fast_path("静音"), ("audio_set_volume", {"mute": True}))
             self.assertEqual(capability_registry.match_fast_path("取消静音"), ("audio_set_volume", {"mute": False}))
+            self.assertEqual(capability_registry.match_fast_path("切换到时钟。"), ("ui_set_standby_mode", {"mode": "clock"}))
+            self.assertEqual(capability_registry.match_fast_path("切到时钟"), ("ui_set_standby_mode", {"mode": "clock"}))
+            self.assertEqual(capability_registry.match_fast_path("打开时钟"), ("ui_set_standby_mode", {"mode": "clock"}))
+            self.assertEqual(capability_registry.match_fast_path("切换到相框。"), ("ui_set_standby_mode", {"mode": "photo_frame"}))
             self.assertEqual(
                 capability_registry.match_fast_path("开启调试日志"),
                 ("system_set_debug_log", {"enabled": True}),

@@ -437,12 +437,13 @@ onUnmounted(deactivatePhotoFrame);
           </button>
           <button
             type="button"
-            :aria-label="store.displayPlaying ? '暂停' : '播放'"
+            :aria-label="store.canCancelPlayback ? '取消加载' : store.displayPlaying ? '暂停' : '播放'"
             @click="toggleMusic"
             class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full active:scale-95 sm:h-11 sm:w-11"
           >
             <HalftoneGlow v-if="store.displayPlaying" :size="74" tone="light" />
-            <Pause v-if="store.displayPlaying" :size="17" class="relative z-10 sm:h-[18px] sm:w-[18px]" />
+            <LoaderCircle v-if="store.canCancelPlayback" :size="17" class="relative z-10 animate-spin" />
+            <Pause v-else-if="store.displayPlaying" :size="17" class="relative z-10 sm:h-[18px] sm:w-[18px]" />
             <Play v-else :size="17" class="relative z-10 translate-x-0.5 fill-current sm:h-[18px] sm:w-[18px]" />
           </button>
           <button

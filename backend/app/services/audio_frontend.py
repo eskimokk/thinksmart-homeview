@@ -345,6 +345,7 @@ class StreamingGTCRNDenoiser:
 
     def __init__(self, model_path: Path = DEFAULT_GTCRN_MODEL) -> None:
         self._model_path = model_path
+        self._model_available = bool(HAS_SHERPA and self._model_path.exists())
         self._denoiser: Any | None = None
         self._load_attempted = False
         self._error: str = ""
@@ -353,7 +354,7 @@ class StreamingGTCRNDenoiser:
         if self._denoiser is not None or self._load_attempted:
             return self._denoiser
         self._load_attempted = True
-        if not HAS_SHERPA or not self._model_path.exists():
+        if not self._model_available:
             return None
         try:
             cfg = sherpa_onnx.OnlineSpeechDenoiserConfig(
@@ -377,7 +378,11 @@ class StreamingGTCRNDenoiser:
             return True
         if self._load_attempted:
             return False
-        return bool(HAS_SHERPA and self._model_path.exists())
+        return self._model_available
+
+    @property
+    def loaded(self) -> bool:
+        return self._denoiser is not None
 
     def reset(self) -> None:
         if self._denoiser is not None:
@@ -512,6 +517,25 @@ class AudioFrontend:
         self.input_channels: int = 1
         self._last_frame_speech: bool = False
         self.last_doa_info: dict[str, float] = {"delay_samples": 0.0, "doa_deg": 0.0, "confidence": 0.0}
+        self._publish_status()
+
+    def _publish_status(self) -> None:
+        # Publish a complete snapshot from the DSP owner. HTTP never waits on its lock.
+        self._status = {
+            "input_channels": self.input_channels,
+            "mic_distance_m": self.beamformer.mic_distance_m,
+            "locked_doa_deg": self.last_doa_info["doa_deg"],
+            "locked_delay_samples": self.last_doa_info["delay_samples"],
+            "doa_confidence": self.last_doa_info["confidence"],
+            "enc_model_ready": self.denoiser.ready,
+            "enc_model_loaded": self.denoiser.loaded,
+            "vad_backend": self.vad.backend_name,
+        }
+
+    def _set_input_channels(self, channels: int) -> None:
+        if self.input_channels != channels:
+            self.input_channels = channels
+            self._publish_status()
 
     def configure(self, mic_distance_m: float, vad_threshold: float) -> None:
         # Load ONNX VAD outside self._lock so main-thread KWS & /api/voice/status never stall on disk/init
@@ -521,18 +545,19 @@ class AudioFrontend:
                 self.beamformer.set_mic_distance(mic_distance_m)
             if reloaded_vad is not None:
                 self.vad.commit_reload(*reloaded_vad)
+            self._publish_status()
 
     def prepare_kws_streams(self, frame: np.ndarray, mode: str = "dual_channel") -> list[np.ndarray]:
         """Push raw post-AEC frame into 1s ring buffer and return 1 or 2 clean streams for KWS."""
         with self._lock:
             arr = np.asarray(frame, dtype=np.float32)
             if arr.ndim == 1:
-                self.input_channels = 1
+                self._set_input_channels(1)
                 self.ring_buffer.push(arr)
                 return [self.kws_agc_l.process(arr)]
 
             ch = arr.shape[1]
-            self.input_channels = ch
+            self._set_input_channels(ch)
             self.ring_buffer.push(arr)
             if ch == 1 or mode == "mono":
                 return [self.kws_agc_l.process(arr[:, 0])]
@@ -562,6 +587,7 @@ class AudioFrontend:
             self.denoiser.reset()
             self.vad.reset()
             self._last_frame_speech = False
+            self._publish_status()
             return dict(self.last_doa_info)
 
     def process_asr_frame(
@@ -573,7 +599,7 @@ class AudioFrontend:
         """Process one capture chunk through Dual-Mic Beamformer -> Far-Field AGC -> GTCRN ENC -> Silero VAD."""
         with self._lock:
             arr = np.asarray(frame, dtype=np.float32)
-            self.input_channels = int(arr.shape[1]) if arr.ndim == 2 else 1
+            self._set_input_channels(int(arr.shape[1]) if arr.ndim == 2 else 1)
             if arr.ndim == 2 and arr.shape[1] >= 2 and beamforming_enabled:
                 mono = self.beamformer.process_chunk(arr[:, :2], enable_tracking=self._last_frame_speech)
                 self.last_doa_info = {
@@ -594,6 +620,7 @@ class AudioFrontend:
             enhanced = self.denoiser.process(leveled) if (enc_enabled and self.denoiser.ready) else leveled
             speech = self.vad.is_speech(enhanced)
             self._last_frame_speech = speech
+            self._publish_status()
             return enhanced, speech
 
     def flush_asr(self, enc_enabled: bool = True) -> np.ndarray:
@@ -611,21 +638,15 @@ class AudioFrontend:
         barge_in_active: bool = False,
         barge_in_suppressed_reason: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "input_channels": self.input_channels,
-                "beamforming_enabled": beamforming_enabled,
-                "beamforming_active": beamforming_enabled and self.input_channels >= 2,
-                "mic_distance_m": self.beamformer.mic_distance_m,
-                "locked_doa_deg": self.last_doa_info["doa_deg"],
-                "locked_delay_samples": self.last_doa_info["delay_samples"],
-                "doa_confidence": self.last_doa_info["confidence"],
-                "enc_model_ready": self.denoiser.ready,
-                "enc_enabled": enc_enabled,
-                "enc_active": enc_enabled and self.denoiser.ready,
-                "vad_backend": self.vad.backend_name,
-                "kws_input_mode": kws_input_mode,
-                "barge_in_enabled": barge_in_enabled,
-                "barge_in_active": barge_in_active,
-                "barge_in_suppressed_reason": barge_in_suppressed_reason,
-            }
+        snapshot = self._status
+        return {
+            **snapshot,
+            "beamforming_enabled": beamforming_enabled,
+            "beamforming_active": beamforming_enabled and snapshot["input_channels"] >= 2,
+            "enc_enabled": enc_enabled,
+            "enc_active": enc_enabled and snapshot["enc_model_loaded"],
+            "kws_input_mode": kws_input_mode,
+            "barge_in_enabled": barge_in_enabled,
+            "barge_in_active": barge_in_active,
+            "barge_in_suppressed_reason": barge_in_suppressed_reason,
+        }

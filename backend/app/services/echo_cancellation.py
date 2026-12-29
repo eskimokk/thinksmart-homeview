@@ -5,9 +5,9 @@ import ctypes
 from collections import deque
 import logging
 import time
-from typing import NamedTuple
-
 import numpy as np
+
+from app.services.voice_capture import CapturedAudio
 
 logger = logging.getLogger("thinksmart.aec")
 RATE = 16000
@@ -15,11 +15,6 @@ FRAME = 320
 FILTER_TAIL_MS = 240  # 12 Speex partitions at 20 ms
 HISTORY = RATE * 4
 PCM_POINTER = ctypes.POINTER(ctypes.c_int16)
-
-
-class CapturedAudio(NamedTuple):
-    samples: np.ndarray
-    received_at: float
 
 
 class SpeexEchoCanceller:
@@ -82,6 +77,7 @@ class SpeakerEchoCancellation:
         self.reference = np.zeros((HISTORY, ref_channels), dtype=np.int16)
         self.written = 0
         self.last_reference_at = 0.0
+        self._missing_render_since: float | None = None
         self.cursor: int | None = None
         self.last_capture_at = 0.0
         self.reference_delay = 0.080
@@ -106,6 +102,26 @@ class SpeakerEchoCancellation:
 
     def start(self) -> None:
         self.task = asyncio.create_task(self._read_reference())
+
+    @property
+    def reference_connected(self) -> bool:
+        return (
+            self.task is not None and not self.task.done()
+            and self.process is not None and self.process.returncode is None
+        )
+
+    @property
+    def reference_fresh(self) -> bool:
+        return self.task is not None and not self.task.done() and time.monotonic() - self.last_reference_at <= 0.5
+
+    def reference_stalled(self, rendering: bool) -> bool:
+        if not rendering or self.reference_fresh:
+            self._missing_render_since = None
+            return False
+        now = time.monotonic()
+        if self._missing_render_since is None:
+            self._missing_render_since = now
+        return now - self._missing_render_since >= 2.0
 
     def _write_ring(self, samples: np.ndarray) -> None:
         n = len(samples)
@@ -203,18 +219,18 @@ class SpeakerEchoCancellation:
         return max_lag - offset * 4, float(corr[offset])
 
     async def clean(self, capture: CapturedAudio) -> np.ndarray:
-        samples, received_at = capture
+        samples, received_at = capture.samples, capture.received_at
         now = time.monotonic()
         if self.task is None or self.task.done() or len(samples) % FRAME:
             self.cursor = None
             self.active = False
             return samples
-        # PipeWire suspends an idle sink monitor after ~5s of silence; treat that as digital silence
-        # rather than tearing down `parec` or disabling barge-in.
-        if now - self.last_reference_at > 0.5:
+        # An idle monitor can stop delivering data. Keep the monitor attached,
+        # but never advertise a raw mic block as protected by AEC.
+        if not self.reference_fresh:
             self.cursor = None
             self.silent_samples = max(self.silent_samples, RATE // 2)
-            self.active = self.process is None or self.process.returncode is None
+            self.active = False
             return samples
 
         # Give the adaptive filter a causal render reference. Both streams

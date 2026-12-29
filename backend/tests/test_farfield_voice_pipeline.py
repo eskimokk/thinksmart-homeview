@@ -19,6 +19,7 @@ import math
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -540,6 +541,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
             self.assertTrue(bool(reason))
 
             listener._using_aec_mic = True
+            listener._echo = SimpleNamespace(reference_fresh=True)
             config_store.config.music.audio_device = "pipewire/bluez_output.AA_BB.a2dp-sink"
             active, reason = listener._barge_in_state()
             self.assertFalse(active)

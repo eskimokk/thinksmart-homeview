@@ -312,6 +312,7 @@ export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", 
 export const apiDelete = <T>(path: string) => request<T>("DELETE", path);
 
 export interface OperationResult {
+  superseded?: boolean;
   ok?: boolean;
   error?: string | null;
   stderr?: string;

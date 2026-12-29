@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onActivated, onDeactivated, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
 import { Check, ChevronRight } from "lucide-vue-next";
 import { apiGet, apiPost, type AppConfig } from "../../api/client";
 import AppleSwitch from "../AppleSwitch.vue";
@@ -39,12 +39,21 @@ const voiceStatus = ref<{
     kws_input_mode: string;
     aec_enabled?: boolean;
     aec_active?: boolean;
+    aec_standby?: boolean;
     barge_in_enabled: boolean;
     barge_in_active?: boolean;
     quiet_barge_in_active?: boolean;
     barge_in_suppressed_reason?: string;
   };
 } | null>(null);
+
+const aecStatusLabel = computed(() => {
+  const status = voiceStatus.value?.audio_frontend;
+  if (!status?.aec_enabled) return "已关闭";
+  if (status.aec_active) return "已接入扬声器参考";
+  if (status.aec_standby) return "待机，播放时接入";
+  return "回退原始麦";
+});
 
 const voiceCapabilities = ref<
   Array<{
@@ -329,7 +338,7 @@ onActivated(() => {
             class="surface-field rounded-full px-2.5 py-1"
             :class="voiceStatus.audio_frontend.aec_active ? 'text-[var(--signal-positive)]' : 'text-[var(--text-muted)]'"
           >
-            AEC: {{ voiceStatus.audio_frontend.aec_active ? "已接入扬声器参考" : voiceStatus.audio_frontend.aec_enabled ? "回退原始麦" : "已关闭" }}
+            AEC: {{ aecStatusLabel }}
           </span>
           <span v-if="voiceStatus.audio_frontend.beamforming_active" class="surface-field rounded-full px-2.5 py-1 text-[var(--accent-text)]">
             DOA {{ voiceStatus.audio_frontend.locked_doa_deg }}°

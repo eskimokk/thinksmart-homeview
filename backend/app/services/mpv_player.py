@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from app.config import config_store
 from app.services.netease import netease_service
@@ -41,6 +41,7 @@ class MpvPlayer:
         self._writer: asyncio.StreamWriter | None = None
         self._listener_task: asyncio.Task[None] | None = None
         self._auto_advance_task: asyncio.Task[Any] | None = None
+        self._pending_play: asyncio.Task[dict[str, Any]] | None = None
         self._play_generation = 0
         self._stopping = False
         self._shutting_down = False
@@ -298,7 +299,7 @@ class MpvPlayer:
                     generation = self._play_generation
                     if was_loaded and not self._stopping and not self._shutting_down:
                         await ws_hub.broadcast("music", self.status())
-                        if generation == self._play_generation:
+                        if generation == self._play_generation and self._pending_play is None:
                             self._auto_advance_task = asyncio.create_task(
                                 self.next_track(auto_advance=True, generation=generation)
                             )
@@ -345,21 +346,48 @@ class MpvPlayer:
         async with self._ipc_lock:
             await self._reset_ipc_unlocked(expected_writer)
 
-    def _invalidate_auto_advance(self) -> asyncio.Task[Any] | None:
+    def _supersede_playback(self) -> list[asyncio.Task[Any]]:
         self._play_generation += 1
-        task = self._auto_advance_task
-        if task is not None and task is not asyncio.current_task():
-            self._auto_advance_task = None
-            if not task.done():
-                task.cancel()
-            return task
-        return None
+        cancelled = []
+        for task in (self._auto_advance_task, self._pending_play):
+            if task is not None and task is not asyncio.current_task() and not task.done():
+                if not task.cancelling():
+                    task.cancel()
+                cancelled.append(task)
+        return cancelled
+
+    async def _request_play(
+        self,
+        operation: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        generation: int | None = None,
+    ) -> dict[str, Any]:
+        if self._shutting_down or (generation is not None and generation != self._play_generation):
+            return {**self.status(), "ok": False, "superseded": True, "error": "播放请求已取代"}
+        self._supersede_playback()
+
+        async def run() -> dict[str, Any]:
+            return await operation()
+
+        task = asyncio.create_task(run())
+        self._pending_play = task
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                if task is self._pending_play and not task.cancelling():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            return {**self.status(), "ok": False, "superseded": True, "error": "播放请求已取代"}
+        finally:
+            if self._pending_play is task:
+                self._pending_play = None
 
     async def shutdown(self) -> None:
         self._shutting_down = True
-        task = self._invalidate_auto_advance()
-        if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*self._supersede_playback(), return_exceptions=True)
         if self._persist_debounce_task:
             self._persist_debounce_task.cancel()
             await asyncio.gather(self._persist_debounce_task, return_exceptions=True)
@@ -415,8 +443,24 @@ class MpvPlayer:
         add_to_queue: bool = True,
         queue: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        return await self._request_play(
+            lambda: self._load_track(url, track_meta, add_to_queue=add_to_queue, queue=queue),
+        )
+
+    async def _load_track(
+        self,
+        url: str,
+        track: dict[str, Any],
+        *,
+        add_to_queue: bool = True,
+        queue: list[dict[str, Any]] | None = None,
+        position: float = 0.0,
+    ) -> dict[str, Any]:
         async with self._play_lock:
-            return await self._play_url(url, track_meta, add_to_queue=add_to_queue, queue=queue)
+            result = await self._play_url(url, track, add_to_queue=add_to_queue, queue=queue)
+            if position > 0 and result.get("ok") is not False:
+                return await self._seek_unlocked(position)
+            return result
 
     async def _play_url(
         self,
@@ -425,36 +469,12 @@ class MpvPlayer:
         add_to_queue: bool = True,
         queue: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        self._invalidate_auto_advance()
-        self._file_loaded.clear()
-        self._file_load_error = None
-        self._load_started = False
         if HAS_MPV:
-            if self._duck_depth:
-                async with self._duck_lock:
-                    if self._duck_depth and self._saved_volume is None:
-                        await self._lower_volume()
-            self._loading = True
-            try:
-                res = await self._send_cmd(["loadfile", url, "replace"])
-                if res.get("error") != "success":
-                    return {**self.status(), "ok": False, "error": res.get("error", "mpv load failed")}
-                self._loaded = False
-                self.is_playing = False
-                try:
-                    await asyncio.wait_for(self._file_loaded.wait(), timeout=12.0)
-                except asyncio.TimeoutError:
-                    self._file_load_error = "音源加载超时"
-                    await self._send_cmd(["stop"])
-                if self._file_load_error:
-                    await ws_hub.broadcast("music", {**self.status(), "error": self._file_load_error})
-                    return {**self.status(), "ok": False, "error": self._file_load_error}
-            except asyncio.CancelledError:
-                await self._send_cmd(["stop"])
-                self._loaded = self.is_playing = False
-                raise
-            finally:
-                self._loading = False
+            error = await self._load_native_track(url)
+            if error:
+                result = {**self.status(), "ok": False, "error": error}
+                await ws_hub.broadcast("music", result)
+                return result
         if queue:
             self.queue, self.queue_index = self._normalize_queue(queue, track_meta)
             self._shuffle_bag.clear()
@@ -478,24 +498,45 @@ class MpvPlayer:
         self.position = 0.0
         self.duration = float(track_meta.get("duration") or 0.0)
         self._loaded = True
-        if HAS_MPV:
-            if self._duck_depth:
-                async with self._duck_lock:
-                    if self._duck_depth and self._saved_volume is None:
-                        await self._lower_volume()
-            pause_result = await self._send_cmd(["set_property", "pause", False])
-            self.is_playing = self._loaded and pause_result.get("error") == "success"
-            if not self.is_playing:
-                await self._persist_state_async()
-                result = {**self.status(), "ok": False, "error": "音频播放启动失败"}
-                await ws_hub.broadcast("music", result)
-                return result
-        else:
-            # Allow browser <audio> playback on dev machines without mpv installed
-            self.is_playing = True
+        self.is_playing = True  # Browser <audio> owns the output when mpv is unavailable.
         await self._persist_state_async()
         await ws_hub.broadcast("music", self.status())
         return self.status()
+
+    async def _load_native_track(self, url: str) -> str | None:
+        self._file_loaded.clear()
+        self._file_load_error = None
+        self._load_started = False
+        await self._apply_duck_to_player()
+
+        self._loading = True
+        try:
+            result = await self._send_cmd(["loadfile", url, "replace"])
+            if result.get("error") != "success":
+                return result.get("error") or "音源加载失败"
+            self._loaded = self.is_playing = False
+            try:
+                await asyncio.wait_for(self._file_loaded.wait(), timeout=12.0)
+            except TimeoutError:
+                await self._send_cmd(["stop"])
+                return "音源加载超时"
+            if self._file_load_error:
+                return self._file_load_error
+
+            await self._apply_duck_to_player()
+            result = await self._send_cmd(["set_property", "pause", False])
+            if result.get("error") != "success" or self._file_load_error:
+                await self._send_cmd(["stop"])
+                return self._file_load_error or "音频播放启动失败"
+            return None
+        except asyncio.CancelledError:
+            await self._send_cmd(["stop"])
+            self._loaded = self.is_playing = False
+            # The load owns this transition, including when another client cancels it.
+            await ws_hub.broadcast("music", self.status())
+            raise
+        finally:
+            self._loading = False
 
     async def add_to_queue(self, track_meta: dict[str, Any]) -> dict[str, Any]:
         async with self._play_lock:
@@ -561,30 +602,18 @@ class MpvPlayer:
         skip_unavailable: bool = False,
     ) -> dict[str, Any]:
         """Play a requested track, optionally replacing the active queue (and skipping unavailable songs for Play All)."""
-        async with self._play_lock:
-            if queue:
-                norm_queue, start_idx = self._normalize_queue(queue, song)
-                candidates = (
-                    [(start_idx + offset) % len(norm_queue) for offset in range(min(len(norm_queue), MAX_AUTO_SKIP))]
-                    if skip_unavailable
-                    else [start_idx]
-                )
-                last_error = "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"
-                for idx in candidates:
-                    track = norm_queue[idx]
-                    url = await asyncio.to_thread(netease_service.get_track_url, int(track["id"]))
-                    if not url:
-                        continue
-                    result = await self._play_url(url, track, add_to_queue=True, queue=norm_queue)
-                    if result.get("ok") is not False:
-                        return result
-                    last_error = str(result.get("error") or last_error)
-                return {**self.status(), "ok": False, "error": last_error}
-
-            url = await asyncio.to_thread(netease_service.get_track_url, int(song["id"]))
-            if not url:
-                return {**self.status(), "ok": False, "error": "无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）"}
-            return await self._play_url(url, song, add_to_queue=True)
+        norm_queue = None
+        tracks = [song]
+        if queue:
+            norm_queue, start_idx = self._normalize_queue(queue, song)
+            count = min(len(norm_queue), MAX_AUTO_SKIP) if skip_unavailable else 1
+            tracks = [norm_queue[(start_idx + offset) % len(norm_queue)] for offset in range(count)]
+        return await self._request_play(
+            lambda: self._play_first_available(
+                tracks, queue=norm_queue,
+                unavailable="无法获取该歌曲音源（可能需要登录 VIP 或存在版权限制）",
+            ),
+        )
 
     def _next_shuffle_order(self) -> list[int]:
         """Build a non-repeating shuffle candidate order across the current queue."""
@@ -610,9 +639,7 @@ class MpvPlayer:
         return ordered
 
     async def next_track(self, auto_advance: bool = False, *, generation: int | None = None) -> dict[str, Any]:
-        async with self._play_lock:
-            if generation is not None and generation != self._play_generation:
-                return self.status()
+        async def advance() -> dict[str, Any]:
             n = len(self.queue)
             if n == 0:
                 return {**self.status(), "ok": False, "error": "播放队列为空"}
@@ -624,10 +651,17 @@ class MpvPlayer:
             else:
                 start = (cur + 1) % n if cur >= 0 else 0
                 candidates = [(start + offset) % n for offset in range(n)]
-            return await self._play_first_available_unlocked(candidates, record_shuffle_history=True)
+            previous = self.current_track.get("id") if self.current_track else None
+            result = await self._play_first_available([self.queue[i] for i in candidates])
+            played = self.current_track.get("id") if self.current_track else None
+            if result.get("ok") is not False and self.play_mode == "shuffle" and previous is not None and previous != played:
+                self._shuffle_history = [*self._shuffle_history, previous][-100:]
+            return result
+
+        return await self._request_play(advance, generation=generation)
 
     async def prev_track(self) -> dict[str, Any]:
-        async with self._play_lock:
+        async def go_back() -> dict[str, Any]:
             n = len(self.queue)
             if n == 0:
                 return {**self.status(), "ok": False, "error": "播放队列为空"}
@@ -637,15 +671,10 @@ class MpvPlayer:
                 id_to_idx = {t.get("id"): i for i, t in enumerate(self.queue)}
                 for prev_id in reversed(self._shuffle_history):
                     idx = id_to_idx.get(prev_id)
-                    if idx is not None and idx != cur and idx not in candidates:
+                    if idx is not None and idx != cur:
                         candidates.append(idx)
-            seen = set(candidates)
-            for offset in range(1, n + 1):
-                idx = (cur - offset) % n
-                if idx not in seen:
-                    candidates.append(idx)
-                    seen.add(idx)
-            result = await self._play_first_available_unlocked(candidates, record_shuffle_history=False)
+            candidates.extend((cur - offset) % n for offset in range(1, n + 1))
+            result = await self._play_first_available([self.queue[i] for i in dict.fromkeys(candidates)])
             if result.get("ok") is not False and self.play_mode == "shuffle" and self._shuffle_history:
                 played_id = self.current_track.get("id") if self.current_track else None
                 for i in range(len(self._shuffle_history) - 1, -1, -1):
@@ -654,59 +683,54 @@ class MpvPlayer:
                         break
             return result
 
-    async def _play_first_available_unlocked(
+        return await self._request_play(go_back)
+
+    async def _play_first_available(
         self,
-        candidates: list[int],
+        tracks: list[dict[str, Any]],
         *,
-        record_shuffle_history: bool,
+        queue: list[dict[str, Any]] | None = None,
+        unavailable: str = "队列中部分歌曲暂无可用音源",
+        position: float = 0.0,
     ) -> dict[str, Any]:
-        prev_id = self.current_track.get("id") if self.current_track else None
-        last_error = "队列中没有可播放的歌曲"
-        for idx in candidates[:MAX_AUTO_SKIP]:
-            track = self.queue[idx]
-            tid = track.get("id")
-            if tid in self._shuffle_bag:
-                self._shuffle_bag = [x for x in self._shuffle_bag if x != tid]
+        last_error = unavailable
+        for track in tracks[:MAX_AUTO_SKIP]:
+            tid = track["id"]
+            # Only the native load takes the player lock. A superseded lookup may
+            # finish in its worker, but its result cannot reach the player.
             url = await asyncio.to_thread(netease_service.get_track_url, int(tid))
+            if queue is None and tid in self._shuffle_bag:
+                self._shuffle_bag = [item for item in self._shuffle_bag if item != tid]
             if not url:
                 logger.info("Skipping unavailable track %s (%s)", tid, track.get("name", ""))
-                last_error = "队列中部分歌曲暂无可用音源"
                 continue
-            result = await self._play_url(url, track, add_to_queue=True)
+            result = await self._load_track(url, track, queue=queue, position=position)
             if result.get("ok") is not False:
-                if record_shuffle_history and self.play_mode == "shuffle" and prev_id is not None and prev_id != tid:
-                    self._shuffle_history.append(prev_id)
-                    if len(self._shuffle_history) > 100:
-                        self._shuffle_history = self._shuffle_history[-100:]
                 return result
             last_error = str(result.get("error") or last_error)
-        result = {"ok": False, "error": last_error, **self.status()}
+        result = {**self.status(), "ok": False, "error": last_error}
         await ws_hub.broadcast("music", result)
         return result
 
     async def toggle_pause(self, *, playing: bool | None = None) -> dict[str, Any]:
+        if playing is True and self.is_playing:
+            return {**self.status(), "playback_changed": False}
+        target = not (self.is_playing or self._pending_play is not None) if playing is None else playing
+        if target and not self._loaded:
+            if not self.current_track:
+                return {**self.status(), "ok": False, "error": "当前没有可播放的歌曲"}
+            track, position = self.current_track, self.position
+            return await self._request_play(
+                lambda: self._play_first_available([track], unavailable="无法重新获取音源", position=position),
+            )
+
+        interrupted_load = self._pending_play is not None
+        self._supersede_playback()
         async with self._play_lock:
-            target = not self.is_playing if playing is None else playing
-            if playing is not None and self.is_playing == target:
-                if not target:
-                    self._invalidate_auto_advance()
-                return {**self.status(), "playback_changed": False}
-            if not self._loaded:
-                if not self.current_track:
-                    return {**self.status(), "ok": False, "error": "当前没有可播放的歌曲"}
-                position = self.position
-                url = await asyncio.to_thread(netease_service.get_track_url, int(self.current_track["id"]))
-                if not url:
-                    return {**self.status(), "ok": False, "error": "无法重新获取音源"}
-                result = await self._play_url(url, self.current_track)
-                if result.get("ok") is not False and position > 0:
-                    return await self._seek_unlocked(position)
-                return self.status() if result.get("ok") is not False else result
-            self._invalidate_auto_advance()
-            if target and HAS_MPV and self._duck_depth:
-                async with self._duck_lock:
-                    if self._duck_depth and self._saved_volume is None:
-                        await self._lower_volume()
+            if self.is_playing == target:
+                return {**self.status(), "playback_changed": interrupted_load}
+            if target and HAS_MPV:
+                await self._apply_duck_to_player()
             result = await self._send_cmd(["set_property", "pause", not target])
             if HAS_MPV and result.get("error") != "success":
                 return {**self.status(), "ok": False, "error": result.get("error")}
@@ -716,9 +740,8 @@ class MpvPlayer:
             return self.status()
 
     async def stop(self) -> dict[str, Any]:
-        self._invalidate_auto_advance()
+        self._supersede_playback()
         async with self._play_lock:
-            self._invalidate_auto_advance()
             # Never spawn a fresh mpv process solely to send `stop` when already idle.
             mpv_running = bool(self._proc and self._proc.poll() is None) or bool(self._writer and not self._writer.is_closing())
             if HAS_MPV and mpv_running:
@@ -775,6 +798,12 @@ class MpvPlayer:
         target = min(self._saved_volume, float(config_store.config.music.duck_volume))
         await self._send_cmd(["set_property", "volume", target])
 
+    async def _apply_duck_to_player(self) -> None:
+        if self._duck_depth:
+            async with self._duck_lock:
+                if self._duck_depth and self._saved_volume is None:
+                    await self._lower_volume()
+
     async def unduck(self) -> None:
         """Restore exact previous mpv volume only when the outermost voice scope completes."""
         async with self._duck_lock:
@@ -792,6 +821,8 @@ class MpvPlayer:
 
     async def set_audio_device(self, device: str) -> dict[str, Any]:
         """Switch output and only persist a successful route."""
+        if self._loading:
+            self._supersede_playback()
         async with self._play_lock:
             previous = config_store.config.music.audio_device
             live = bool(self._proc and self._proc.poll() is None)

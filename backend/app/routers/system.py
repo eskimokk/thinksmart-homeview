@@ -33,8 +33,9 @@ class AudioOutputPayload(BaseModel):
 
 @router.get("/config")
 async def get_config(request: Request):
-    data = config_store.config.model_dump()
-    pin = config_store.config.server.lan_pin.strip()
+    snapshot = config_store.config
+    data = snapshot.to_wire()
+    pin = snapshot.server.lan_pin.strip()
     if pin and not _is_loopback(request) and request.headers.get("X-ThinkSmart-Pin", "") != pin:
         return mask_config_secrets(data)
     return data
@@ -43,7 +44,7 @@ async def get_config(request: Request):
 @router.put("/config", dependencies=[Depends(verify_lan_pin)])
 async def update_config(updated: AppConfig):
     saved = await config_store.update(updated)
-    return saved.model_dump()
+    return saved.to_wire()
 
 
 @router.patch("/config", dependencies=[Depends(verify_lan_pin)])
@@ -55,7 +56,7 @@ async def patch_config(partial: dict[str, Any] = Body(...)):
             status_code=422,
             detail=exc.errors(include_context=False, include_input=False),
         ) from exc
-    return saved.model_dump()
+    return saved.to_wire()
 
 
 @router.get("/info")

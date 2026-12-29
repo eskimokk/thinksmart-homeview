@@ -139,12 +139,12 @@ function openAudioSettings() {
 
       <button
         type="button"
-        :aria-label="musicStore.displayPlaying ? '暂停' : '播放'"
+        :aria-label="musicStore.canCancelPlayback ? '取消加载' : musicStore.displayPlaying ? '暂停' : '播放'"
         @click="musicStore.togglePlayPause()"
         class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full transition-transform active:scale-95 sm:h-12 sm:w-12"
       >
         <HalftoneGlow v-if="musicStore.displayPlaying" :size="72" :tone="halftoneTone" />
-        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
+        <LoaderCircle v-if="musicStore.canCancelPlayback" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
         <Pause v-else-if="musicStore.displayPlaying" :size="18" class="relative z-10 sm:h-[20px] sm:w-[20px]" />
         <Play v-else :size="18" class="relative z-10 translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
       </button>

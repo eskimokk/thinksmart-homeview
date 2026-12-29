@@ -377,10 +377,11 @@ const currentTags = computed(() => {
 
             <button
               type="button"
+              :aria-label="store.canCancelPlayback ? '取消加载' : store.displayPlaying ? '暂停' : '播放'"
               @click="store.togglePlayPause()"
               class="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-lg transition-transform active:scale-95 sm:h-14 sm:w-14"
             >
-              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="20" class="animate-spin sm:h-[22px] sm:w-[22px]" />
+              <LoaderCircle v-if="store.canCancelPlayback" :size="20" class="animate-spin sm:h-[22px] sm:w-[22px]" />
               <Pause v-else-if="store.displayPlaying" :size="22" class="sm:h-[24px] sm:w-[24px]" />
               <Play v-else :size="22" class="translate-x-0.5 sm:h-[24px] sm:w-[24px]" />
             </button>

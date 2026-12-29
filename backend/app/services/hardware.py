@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 import logging
 import math
+import os
 import platform
 import shutil
 import socket
@@ -557,8 +558,34 @@ class HardwareService:
         if check_dmic:
             await self.ensure_builtin_microphone()
 
+    async def _watch_audio_events(self, stdout: asyncio.StreamReader) -> None:
+        """Reconcile every event burst, retaining source/card changes within the burst."""
+        await self._refresh_audio_state(check_dmic=True)
+        refresh_at: float | None = None
+        check_dmic = False
+        while True:
+            now = time.monotonic()
+            if refresh_at is not None and now >= refresh_at:
+                await self._refresh_audio_state(check_dmic=check_dmic)
+                refresh_at, check_dmic = None, False
+                continue
+            timeout = 60.0 if refresh_at is None else refresh_at - now
+            try:
+                raw = await asyncio.wait_for(stdout.readline(), timeout)
+            except TimeoutError:
+                if refresh_at is None:
+                    await self._refresh_audio_state(check_dmic=False)
+                continue
+            if not raw:
+                return
+            line = raw.decode("utf-8", errors="ignore").lower()
+            if any(part in line for part in (" on sink ", " on source ", " on card ", " on server ")):
+                if refresh_at is None:
+                    refresh_at = time.monotonic() + 0.35
+                check_dmic |= " on source " in line or " on card " in line
+
     async def _audio_loop(self) -> None:
-        """Event-driven PipeWire monitor via `pactl subscribe` (eliminates 5s subprocess fork storms)."""
+        """Supervise the PipeWire subscription, including clean EOF while the server is down."""
         if not shutil.which("pactl"):
             while True:
                 try:
@@ -567,47 +594,21 @@ class HardwareService:
                     logger.warning("Audio status refresh failed: %s", exc)
                 await asyncio.sleep(30.0)
 
-        try:
-            await self._refresh_audio_state(check_dmic=True)
-        except Exception as exc:
-            logger.warning("Initial audio status refresh failed: %s", exc)
-
+        delay = 1.0
         while True:
+            started = time.monotonic()
             proc: asyncio.subprocess.Process | None = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "pactl", "subscribe",
+                    env={**os.environ, "LC_ALL": "C"},
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 assert proc.stdout is not None
-                last_refresh = time.monotonic()
-                while True:
-                    try:
-                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=60.0)
-                    except asyncio.TimeoutError:
-                        # Low-frequency 60s safety reconciliation tick.
-                        await self._refresh_audio_state(check_dmic=False)
-                        last_refresh = time.monotonic()
-                        continue
-                    if not raw:
-                        break
-                    line = raw.decode("utf-8", errors="ignore").lower()
-                    if not any(tok in line for tok in (" on sink ", " on source ", " on card ", " on server ")):
-                        continue
-                    # Coalesce bursts of PipeWire events (e.g. BT connect emits 5-10 lines in 50ms).
-                    now = time.monotonic()
-                    if now - last_refresh < 0.35:
-                        continue
-                    last_refresh = now
-                    await asyncio.sleep(0.2)
-                    check_dmic = (" on source " in line) or (" on card " in line)
-                    await self._refresh_audio_state(check_dmic=check_dmic)
-            except asyncio.CancelledError:
-                raise
+                await self._watch_audio_events(proc.stdout)
             except Exception as exc:
                 logger.warning("PipeWire subscribe loop interrupted: %s", exc)
-                await asyncio.sleep(5.0)
             finally:
                 if proc is not None and proc.returncode is None:
                     try:
@@ -622,6 +623,10 @@ class HardwareService:
                             await proc.wait()
                         except ProcessLookupError:
                             pass
+            if time.monotonic() - started >= 30.0:
+                delay = 1.0
+            await asyncio.sleep(delay)
+            delay = min(15.0, delay * 2)
 
 
 __all__ = [

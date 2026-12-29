@@ -265,12 +265,12 @@ watch(
             </button>
             <button
               type="button"
-              :aria-label="store.displayPlaying ? '暂停' : '播放'"
+              :aria-label="store.canCancelPlayback ? '取消加载' : store.displayPlaying ? '暂停' : '播放'"
               @click="toggleMusic"
               class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full active:scale-95 sm:h-12 sm:w-12"
             >
               <HalftoneGlow v-if="store.displayPlaying" :size="78" :tone="halftoneTone" />
-              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
+              <LoaderCircle v-if="store.canCancelPlayback" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
               <Pause v-else-if="store.displayPlaying" :size="18" class="relative z-10 sm:h-[20px] sm:w-[20px]" />
               <Play v-else :size="18" class="relative z-10 translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
             </button>

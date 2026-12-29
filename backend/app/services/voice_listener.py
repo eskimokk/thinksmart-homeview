@@ -14,12 +14,13 @@ from app.config import AppConfig, config_store, resolve_dashscope_host
 from app.services.asr_client import asr_client
 from app.services.audio_frontend import AudioFrontend, SAMPLE_RATE
 from app.services.capability_registry import capability_registry
-from app.services.echo_cancellation import CapturedAudio, SpeakerEchoCancellation
+from app.services.echo_cancellation import SpeakerEchoCancellation
 from app.services.ha_client import ha_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
-from app.services.tts_service import TtsService, tts_service
+from app.services.tts_service import tts_service
 from app.services.voice_agent import current_voice_meta, current_voice_turn_id, voice_agent
+from app.services.voice_capture import CapturedAudio, PromptCaptureWindow, play_capture_prompt
 from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.voice_listener")
@@ -135,10 +136,17 @@ def _make_drop_oldest_callback(
 ):
     """Thread-safe sounddevice callback that drops oldest frame on overflow instead of raising QueueFull."""
 
-    def _cb(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
+    def _cb(indata: Any, frames: int, time_info: Any, _status: Any) -> None:
+        received_at = time.monotonic()
         frame = indata.copy()
         if timestamped:
-            frame = CapturedAudio(frame, time.monotonic())
+            # PortAudio supplies ADC start and callback time in the same device clock.
+            adc_start = getattr(time_info, "inputBufferAdcTime", 0.0)
+            driver_now = getattr(time_info, "currentTime", 0.0)
+            capture_end = None
+            if 0 < adc_start <= driver_now and driver_now - adc_start < 1.0:
+                capture_end = received_at + min(0.0, adc_start - driver_now + frames / SAMPLE_RATE)
+            frame = CapturedAudio(frame, received_at, capture_end)
 
         def _enqueue() -> None:
             if audio_q.full():
@@ -364,15 +372,22 @@ class VoiceListener:
                     logger.info("Started software AEC for %s", sink)
                 except (OSError, RuntimeError) as exc:
                     logger.warning("Software AEC unavailable: %s", exc)
-        if self._echo is None:
+        echo = self._echo
+        if echo is None:
             return frame.samples
         try:
-            output = await self._echo.clean(frame)
+            output = await echo.clean(frame)
         except Exception:
             logger.exception("AEC reference processing failed; keeping native microphone open")
-            await self._close_aec()
+            if self._echo is echo:
+                await self._close_aec()
             return frame.samples
-        self._using_aec_mic = self._echo.active
+        if self._echo is not echo:
+            return frame.samples
+        self._using_aec_mic = echo.active
+        if echo.reference_stalled(tts_service.is_speaking() or mpv_player.is_playing):
+            self._next_aec_check = now + AEC_RECHECK_SECONDS
+            await self._close_aec()
         return output
 
     def _resolve_kws_dir(self) -> Path | None:
@@ -430,7 +445,7 @@ class VoiceListener:
             return False, "蓝牙音箱模式无 AEC，播报期自动抑制防自唤醒"
         if not _native_aec_output():
             return False, "当前音频输出与本机扬声器 AEC 参考不匹配"
-        if not self._using_aec_mic:
+        if not self._using_aec_mic or self._echo is None or not self._echo.reference_fresh:
             return False, "当前采音无有效扬声器参考，播报期自动抑制防自唤醒"
         return True, ""
 
@@ -533,7 +548,7 @@ class VoiceListener:
 
     async def _capture_utterance(
         self,
-        audio_q: asyncio.Queue[Any],
+        audio_q: asyncio.Queue[Any] | PromptCaptureWindow,
         on_partial: Callable[[str], Awaitable[None]],
     ) -> tuple[bool, asyncio.Task[str] | None]:
         """Shared VAD endpointing loop with pre-roll; connects to ASR on detected speech."""
@@ -577,10 +592,14 @@ class VoiceListener:
                     continue
 
                 processing_started = time.monotonic()
-                if isinstance(frame, CapturedAudio):
-                    age_ms = round((processing_started - frame.received_at) * 1000)
+                capture = frame if isinstance(frame, CapturedAudio) else None
+                if capture is not None:
+                    age_ms = round((processing_started - capture.received_at) * 1000)
                     diagnostics["queue_age_max_ms"] = max(diagnostics["queue_age_max_ms"], age_ms)
                 frame = await self._clean_capture_frame(frame)
+                if capture is not None and isinstance(audio_q, PromptCaptureWindow):
+                    diagnostics.setdefault("prompt_to_capture_ms", round((processing_started - audio_q.starts_at) * 1000))
+                    frame = audio_q.command_samples(capture, frame, SAMPLE_RATE)
                 enhanced, is_speech = await asyncio.to_thread(
                     self._frontend.process_asr_frame,
                     frame,
@@ -603,6 +622,7 @@ class VoiceListener:
                     if not speech_started:
                         speech_started = True
                         diagnostics["speech_onset_ms"] = round((processing_started - started_at) * 1000)
+                        diagnostics["first_pcm_queued_ms"] = round((time.monotonic() - started_at) * 1000)
                         for pre in pre_roll:
                             pcm_queue.put_nowait(pre)
                         pre_roll.clear()
@@ -841,38 +861,24 @@ class VoiceListener:
                 await ws_hub.broadcast(
                     "voice", {"state": "listening", "text": ack_text, "reply": "", "actions": [], **t_fields}
                 )
-                # Keep feeding AEC frames while wake_ack plays so the adaptive filter never resets right before user speech.
-                ack_done = asyncio.Event()
-
-                async def _pump_aec_during_ack() -> None:
-                    while not ack_done.is_set() and not self._stop_event.is_set():
-                        try:
-                            f = await asyncio.wait_for(audio_q.get(), timeout=0.1)
-                        except asyncio.TimeoutError:
-                            continue
-                        if self._echo is not None:
-                            await self._clean_capture_frame(f)
-
-                pump_task = asyncio.create_task(_pump_aec_during_ack()) if self._echo is not None else None
-                try:
-                    await tts_service.play_wake_ack()
-                finally:
-                    ack_done.set()
-                    if pump_task is not None:
-                        await asyncio.gather(pump_task, return_exceptions=True)
-                self._drain_queue(audio_q)
-                if self._stop_event.is_set():
+                command_audio = await play_capture_prompt(
+                    audio_q, tts_service.play_wake_ack,
+                    self._clean_capture_frame if self._echo is not None else None,
+                    self._stop_event,
+                )
+                if command_audio is None or self._stop_event.is_set():
                     return
                 await ws_hub.broadcast(
                     "voice", {"state": "listening", "text": "请说话…", "reply": "", "actions": [], **t_fields}
                 )
             else:
+                command_audio = audio_q
                 await ws_hub.broadcast(
                     "voice",
                     {"state": "listening", "text": "本机麦克风聆听中，请说话…", "reply": "", "actions": [], **t_fields},
                 )
 
-            speech_started, stream_task = await self._capture_utterance(audio_q, _on_partial)
+            speech_started, stream_task = await self._capture_utterance(command_audio, _on_partial)
             self._listening = False
             if self._active_capture_turn_id == turn_id:
                 self._active_capture_turn_id = None
@@ -923,67 +929,85 @@ class VoiceListener:
         client_turn_id: str | None = None,
         ducked: bool = True,
     ) -> tuple[asyncio.Task[dict[str, Any]], Callable[[], Awaitable[None]]]:
-        """Spawns _complete_response_task with an idempotent cleanup guarantor that runs even if
-        the child task is cancelled BEFORE its very first coroutine step."""
-        t_fields = self._turn_fields(turn_id, client_turn_id)
-        cleanup_task: asyncio.Task[None] | None = None
-        task_ref: asyncio.Task[dict[str, Any]] | None = None
+        """Transfer the captured turn's ASR, manual reply, and duck lease to its response."""
         diagnostics = self._last_capture
+        t_fields = self._turn_fields(turn_id, client_turn_id)
 
-        async def _do_cleanup() -> None:
+        async def release_capture_response() -> None:
+            if stream_task is not None and not stream_task.done():
+                if not stream_task.cancelling():
+                    stream_task.cancel()
+                await asyncio.gather(stream_task, return_exceptions=True)
+            if result_future is not None and not result_future.done():
+                result_future.set_result({"ok": False, "interrupted": True, **t_fields})
+
+        task, ensure_cleanup = self._start_response(
+            lambda: self._complete_response_task(
+                speech_started, stream_task, result_future=result_future,
+                turn_id=turn_id, client_turn_id=client_turn_id,
+            ),
+            turn_id, client_turn_id, ducked=ducked, release=release_capture_response,
+        )
+
+        def note_interruption(finished: asyncio.Task[dict[str, Any]]) -> None:
+            if finished.cancelled():
+                diagnostics["state"] = "interrupted"
+
+        task.add_done_callback(note_interruption)
+        return task, ensure_cleanup
+
+    def _start_response(
+        self,
+        run: Callable[[], Awaitable[dict[str, Any]]],
+        turn_id: int | None,
+        client_turn_id: str | None,
+        *,
+        ducked: bool,
+        release: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[asyncio.Task[dict[str, Any]], Callable[[], Awaitable[None]]]:
+        """One response owner and one cleanup task, including cancellation before the first step."""
+        cleanup_task: asyncio.Task[None] | None = None
+
+        async def cleanup() -> None:
             try:
-                if stream_task and not stream_task.done():
-                    if not stream_task.cancelling():
-                        stream_task.cancel()
-                    await asyncio.gather(stream_task, return_exceptions=True)
-                if result_future and not result_future.done():
-                    result_future.set_result({"ok": False, "interrupted": True, **t_fields})
-                if ducked:
-                    await mpv_player.unduck()
+                if release is not None:
+                    await release()
             finally:
-                if task_ref is not None:
-                    self._response_cleanups.pop(task_ref, None)
-                    if self._response_task is task_ref:
+                try:
+                    if ducked:
+                        await mpv_player.unduck()
+                finally:
+                    self._response_cleanups.pop(task, None)
+                    if self._response_task is task:
                         self._response_task = None
                         self._active_response_turn_id = None
                         self._active_response_client_turn_id = None
 
-        def _get_cleanup_task() -> asyncio.Task[None]:
+        def get_cleanup_task() -> asyncio.Task[None]:
             nonlocal cleanup_task
             if cleanup_task is None:
-                cleanup_task = asyncio.create_task(_do_cleanup())
+                cleanup_task = asyncio.create_task(cleanup())
                 self._background_cleanup_tasks.add(cleanup_task)
                 cleanup_task.add_done_callback(self._background_cleanup_tasks.discard)
             return cleanup_task
 
-        async def _ensure_cleanup() -> None:
-            # Several requests can wait on this task. Cancelling a waiter must not cancel restoration.
-            await asyncio.shield(_get_cleanup_task())
+        async def ensure_cleanup() -> None:
+            # An HTTP waiter may disconnect without giving up this turn's cleanup.
+            await asyncio.shield(get_cleanup_task())
 
+        async def respond() -> dict[str, Any]:
+            try:
+                return await run()
+            finally:
+                await ensure_cleanup()
+
+        task = asyncio.create_task(respond())
+        self._response_task = task
         self._active_response_turn_id = turn_id
         self._active_response_client_turn_id = client_turn_id
-        task = asyncio.create_task(
-            self._complete_response_task(
-                speech_started,
-                stream_task,
-                result_future,
-                turn_id=turn_id,
-                client_turn_id=client_turn_id,
-                cleanup=_ensure_cleanup,
-            )
-        )
-        task_ref = task
-        self._response_task = task
-        self._response_cleanups[task] = _ensure_cleanup
-
-        def _on_done(finished: asyncio.Task[dict[str, Any]]) -> None:
-            if finished.cancelled() and self._response_task is finished:
-                diagnostics["state"] = "interrupted"
-            # A child cancelled before its first step never enters its finally block.
-            _get_cleanup_task()
-
-        task.add_done_callback(_on_done)
-        return task, _ensure_cleanup
+        self._response_cleanups[task] = ensure_cleanup
+        task.add_done_callback(lambda _: get_cleanup_task())
+        return task, ensure_cleanup
 
     async def _complete_response_task(
         self,
@@ -992,7 +1016,6 @@ class VoiceListener:
         result_future: asyncio.Future[dict[str, Any]] | None = None,
         turn_id: int | None = None,
         client_turn_id: str | None = None,
-        cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Completes ASR -> LLM -> TTS in the background while KWS listens for AEC-guarded keyword barge-in."""
         t_fields = self._turn_fields(turn_id, client_turn_id)
@@ -1017,17 +1040,12 @@ class VoiceListener:
             return res
         except asyncio.CancelledError:
             diagnostics["state"] = "interrupted"
-            if stream_task and not stream_task.done():
-                stream_task.cancel()
-            tts_service.stop_playback()
             if result_future and not result_future.done():
                 result_future.set_result({"ok": False, "interrupted": True, **t_fields})
             raise
         except Exception as exc:
             if diagnostics["state"] == "recognizing":
                 diagnostics["state"] = "asr_error"
-            if stream_task and not stream_task.done():
-                stream_task.cancel()
             res = await self._broadcast_failure(exc, turn_id=turn_id, client_turn_id=client_turn_id)
             if result_future and not result_future.done():
                 result_future.set_result(res)
@@ -1035,13 +1053,6 @@ class VoiceListener:
         finally:
             current_voice_meta.reset(meta_token)
             current_voice_turn_id.reset(turn_token)
-            if cleanup is not None:
-                await cleanup()
-            else:
-                if self._active_response_turn_id == turn_id:
-                    self._active_response_turn_id = None
-                    self._active_response_client_turn_id = None
-                await mpv_player.unduck()
 
     async def _broadcast_failure(
         self,
@@ -1058,9 +1069,19 @@ class VoiceListener:
     def get_status(self) -> dict[str, Any]:
         vc = config_store.config.voice
         barge_in_active, suppressed_reason = self._barge_in_state()
+        speaking = tts_service.is_speaking()
+        echo = self._echo
+        aec_active = (
+            vc.aec_enabled and self._using_aec_mic and echo is not None
+            and echo.reference_fresh and (self._kws_running or self._listening)
+        )
+        aec_standby = (
+            vc.aec_enabled and not aec_active and echo is not None and echo.reference_connected
+            and _native_aec_output() and not (speaking or mpv_player.is_playing)
+        )
         return {
             "listening": self._listening,
-            "speaking": tts_service.is_speaking(),
+            "speaking": speaking,
             "mic_available": HAS_SOUNDDEVICE,
             "sherpa_available": HAS_SHERPA,
             "kws_enabled": vc.kws_enabled,
@@ -1075,6 +1096,7 @@ class VoiceListener:
             "barge_in_count": self._barge_in_count,
             "capture": {key: value for key, value in self._last_capture.items() if key != "ended_at"},
             "capture_queue_drops": self._capture_queue_drops,
+            "tts_playback": dict(tts_service.last_speech_timing),
             "audio_frontend": {
                 **self._frontend.get_status(
                     beamforming_enabled=vc.beamforming_enabled,
@@ -1087,13 +1109,15 @@ class VoiceListener:
                 "aec_enabled": vc.aec_enabled,
                 "aec_diagnostics": {
                     "processed_blocks": self._echo.processed_blocks,
+                    "reference_fresh": self._echo.reference_fresh,
                     "alignment_resets": self._echo.alignment_resets,
                     "echo_lag_ms": round(self._echo.echo_lag_samples * 1000 / SAMPLE_RATE, 1) if self._echo.echo_lag_samples is not None else None,
                     "echo_correlation": round(self._echo.echo_correlation, 3) if self._echo.echo_correlation is not None else None,
                     "processing_ms": round(self._echo.processing_ms, 2),
                     "render_active_energy_ratio_db": self._echo.last_energy_ratio_db,
                 } if self._echo is not None else None,
-                "aec_active": vc.aec_enabled and self._using_aec_mic and (self._kws_running or self._listening),
+                "aec_active": aec_active,
+                "aec_standby": aec_standby,
                 "quiet_barge_in_active": vc.enabled and vc.barge_in_enabled and self._kws_running,
             },
         }
@@ -1283,29 +1307,24 @@ class VoiceListener:
 
         is_fast = capability_registry.match_fast_path(cleaned, ha_configured=ha_client.is_configured()) is not None
         asr_ack_task: asyncio.Task[None] | None = None
-        if play_asr_ack and not is_fast:
-            asr_ack_task = asyncio.create_task(tts_service.play_asr_ack())
-
         turn_token = current_voice_turn_id.set(eff_turn_id)
         meta_token = current_voice_meta.set(t_fields)
         try:
+            playback_gen = None
+            if play_asr_ack and not is_fast:
+                playback_gen = tts_service.begin_playback()
+                asr_ack_task = asyncio.create_task(tts_service.play_asr_ack(expected_gen=playback_gen))
             result = await voice_agent.handle_text_command(cleaned)
             reply_text = str(result.get("reply", ""))
-            # Overlap TTS HTTP request start with asr_ack_task completion (wait for asr_ack only before audio output).
-            using_real_tts = (
-                type(tts_service).speak_text is TtsService.speak_text
-                and "speak_text" not in tts_service.__dict__
-            )
-            if asr_ack_task is not None and not asr_ack_task.done() and using_real_tts:
+            if asr_ack_task is not None:
                 async def _wait_asr_ack() -> None:
                     await asr_ack_task
 
-                spoken = await tts_service.speak_text(reply_text, before_play=_wait_asr_ack)
-                if not asr_ack_task.done():
-                    await asr_ack_task
+                spoken = await tts_service.speak_text(
+                    reply_text, before_play=_wait_asr_ack, expected_gen=playback_gen,
+                )
+                await asr_ack_task
             else:
-                if asr_ack_task is not None:
-                    await asr_ack_task
                 spoken = await tts_service.speak_text(reply_text)
             if spoken is False:
                 result["tts_error"] = "语音播报失败"
@@ -1322,9 +1341,6 @@ class VoiceListener:
             action_results = [a.get("result") or {} for a in result.get("actions", [])]
             ok = not result.get("error") and all(a.get("ok") is not False and not a.get("error") for a in action_results)
             return {"ok": ok, "text": cleaned, **t_fields, **result}
-        except asyncio.CancelledError:
-            tts_service.stop_playback()
-            raise
         finally:
             current_voice_meta.reset(meta_token)
             current_voice_turn_id.reset(turn_token)
@@ -1338,79 +1354,51 @@ class VoiceListener:
         allocate_turn: bool = True,
         client_turn_id: str | None = None,
     ) -> dict[str, Any]:
-        """Runs any non-KWS voice request under unified ducking and barge-in task tracking."""
-        turn_id: int | None = None
-        t_fields: dict[str, Any] = self._turn_fields(None, client_turn_id)
+        """Prepare a non-capture response, then pass that turn to the shared owner."""
+        t_fields = self._turn_fields(None, client_turn_id)
         ducked = False
-        owner_registered = False
-        task: asyncio.Task[dict[str, Any]] | None = None
+        response_cleanup: Callable[[], Awaitable[None]] | None = None
+        interrupted = {"ok": False, "reply": "", "actions": [], "interrupted": True}
+
+        def rejected() -> dict[str, Any] | None:
+            if self._is_client_turn_cancelled(client_turn_id):
+                return {**interrupted, **t_fields}
+            if not config_store.config.voice.enabled:
+                return {"ok": False, "error": "语音控制已禁用", **t_fields}
+            if self._listening or self._manual_trigger_event.is_set():
+                return {"ok": False, "error": "设备正在聆听，请先结束当前录音", **t_fields}
+            return None
 
         try:
             async with self._session_lock:
-                if self._is_client_turn_cancelled(client_turn_id):
-                    return {"ok": False, "reply": "", "actions": [], "interrupted": True, **t_fields}
-                if not config_store.config.voice.enabled:
-                    return {"ok": False, "error": "语音控制已禁用", **t_fields}
-                if self._listening or self._manual_trigger_event.is_set():
-                    return {"ok": False, "error": "设备正在聆听，请先结束当前录音", **t_fields}
-
+                if error := rejected():
+                    return error
                 await mpv_player.duck()
                 ducked = True
 
-                # Re-verify cancellation & capture ownership BEFORE interrupting any active playback
-                # so a cancelled/blocked request never kills an unrelated ongoing announcement.
-                if self._is_client_turn_cancelled(client_turn_id):
-                    return {"ok": False, "reply": "", "actions": [], "interrupted": True, **t_fields}
-                if not config_store.config.voice.enabled:
-                    return {"ok": False, "error": "语音控制已禁用", **t_fields}
-                if self._listening or self._manual_trigger_event.is_set():
-                    return {"ok": False, "error": "设备正在聆听，请先结束当前录音", **t_fields}
-
+                # Either await can let a capture or a targeted stop take ownership.
+                if error := rejected():
+                    return error
                 await self.interrupt_active_response()
+                if error := rejected():
+                    return error
 
-                # Re-verify cancellation & capture ownership AFTER interrupt await
-                # before allocating a started turn or launching runner.
-                if self._is_client_turn_cancelled(client_turn_id):
-                    return {"ok": False, "reply": "", "actions": [], "interrupted": True, **t_fields}
-                if not config_store.config.voice.enabled:
-                    return {"ok": False, "error": "语音控制已禁用", **t_fields}
-                if self._listening or self._manual_trigger_event.is_set():
-                    return {"ok": False, "error": "设备正在聆听，请先结束当前录音", **t_fields}
-
-                if allocate_turn:
-                    turn_id = self._next_turn_id()
+                turn_id = self._next_turn_id() if allocate_turn else None
+                if turn_id is not None:
                     self._mark_turn_started(turn_id)
                 t_fields = self._turn_fields(turn_id, client_turn_id)
-
                 self._stop_event.clear()
-                self._active_response_turn_id = turn_id
-                self._active_response_client_turn_id = client_turn_id
-                owner_registered = True
-                task = asyncio.create_task(runner(turn_id))
-                self._response_task = task
+                task, response_cleanup = self._start_response(
+                    lambda: runner(turn_id), turn_id, client_turn_id, ducked=ducked,
+                )
 
-            try:
-                return await task
-            except asyncio.CancelledError:
-                return {"ok": False, "reply": "", "actions": [], "interrupted": True, **t_fields}
+            return await task
+        except asyncio.CancelledError:
+            return {**interrupted, **t_fields}
         finally:
-            if task is not None:
-                if not task.done():
-                    task.cancel()
-                    try:
-                        await asyncio.gather(task, return_exceptions=True)
-                    except BaseException:
-                        pass
-                if self._response_task is task:
-                    self._response_task = None
-            if (
-                owner_registered
-                and self._active_response_turn_id == turn_id
-                and self._active_response_client_turn_id == client_turn_id
-            ):
-                self._active_response_turn_id = None
-                self._active_response_client_turn_id = None
-            if ducked:
+            if response_cleanup is not None:
+                await response_cleanup()
+            elif ducked:
                 await mpv_player.unduck()
 
     async def handle_text_command(self, text: str, client_turn_id: str | None = None) -> dict[str, Any]:

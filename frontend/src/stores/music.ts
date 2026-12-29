@@ -52,6 +52,11 @@ export const useMusicStore = defineStore("music", () => {
   const steppingDirection = ref<"next" | "prev" | null>(null);
   const pendingTrackId = ref<number | null>(null);
   const pendingPlaying = ref<boolean | null>(null);
+  const cancellingPlayback = ref(false);
+  const canCancelPlayback = computed(() =>
+    playbackPending.value && !cancellingPlayback.value && pendingPlaying.value !== false,
+  );
+  let playbackGeneration = 0;
   const displayPlaying = computed(() => pendingPlaying.value ?? music.value.is_playing);
   const pendingPosition = ref<number | null>(null);
   const displayPosition = computed(() => pendingPosition.value ?? music.value.position);
@@ -281,19 +286,23 @@ export const useMusicStore = defineStore("music", () => {
     options?: { queue?: Track[]; skipUnavailable?: boolean },
   ) {
     if (playbackPending.value) return;
+    const generation = ++playbackGeneration;
     playbackPending.value = true;
     pendingTrackId.value = track.id;
     try {
-      await performPlayTrack(track, openVinyl, options);
+      await performPlayTrack(track, openVinyl, generation, options);
     } finally {
-      pendingTrackId.value = null;
-      playbackPending.value = false;
+      if (generation === playbackGeneration) {
+        pendingTrackId.value = null;
+        playbackPending.value = false;
+      }
     }
   }
 
   async function performPlayTrack(
     track: Track | DemoTrack,
     openVinyl: boolean,
+    generation: number,
     options?: { queue?: Track[]; skipUnavailable?: boolean },
   ) {
     clearPlayError();
@@ -310,6 +319,7 @@ export const useMusicStore = defineStore("music", () => {
         // fallback to demo preview below
       }
     }
+    if (generation !== playbackGeneration) return;
 
     if (!findDemoTrack(targetTrack.id)) {
       try {
@@ -319,6 +329,7 @@ export const useMusicStore = defineStore("music", () => {
           if (options.skipUnavailable) payload.skip_unavailable = true;
         }
         const res = await apiPost<MusicState & OperationResult>("/api/music/play", payload);
+        if (generation !== playbackGeneration || res.superseded) return;
         if (Array.isArray(res.queue)) {
           applyMusicEvent(res as unknown as Record<string, unknown>);
         }
@@ -327,7 +338,9 @@ export const useMusicStore = defineStore("music", () => {
         if (openVinyl) vinylPlayerOpen.value = true;
         return;
       } catch (err) {
-        setPlayError(err instanceof Error ? err.message : "播放请求失败");
+        if (generation === playbackGeneration) {
+          setPlayError(err instanceof Error ? err.message : "播放请求失败");
+        }
         return;
       }
     }
@@ -360,7 +373,10 @@ export const useMusicStore = defineStore("music", () => {
   }
 
   async function togglePlayPause() {
-    if (playbackPending.value) return;
+    if (playbackPending.value) {
+      if (canCancelPlayback.value) await cancelPendingPlayback();
+      return;
+    }
     clearPlayError();
     if (!music.value.mpv_available) browserAudio.ensure();
     if (
@@ -373,22 +389,46 @@ export const useMusicStore = defineStore("music", () => {
       return;
     }
     if (!isDemoMusic.value) {
+      const generation = ++playbackGeneration;
       playbackPending.value = true;
       pendingPlaying.value = !music.value.is_playing;
       try {
         const res = await apiPost<MusicState & OperationResult>("/api/music/toggle");
+        if (generation !== playbackGeneration || res.superseded) return;
         applyMusicEvent(res as unknown as Record<string, unknown>);
         requireOperationSuccess(res, "播放状态更新失败");
         return;
       } catch (err) {
-        setPlayError(err instanceof Error ? err.message : "播放状态更新失败");
+        if (generation === playbackGeneration) {
+          setPlayError(err instanceof Error ? err.message : "播放状态更新失败");
+        }
         return;
       } finally {
-        pendingPlaying.value = null;
-        playbackPending.value = false;
+        if (generation === playbackGeneration) {
+          pendingPlaying.value = null;
+          playbackPending.value = false;
+        }
       }
     }
     music.value.is_playing = !music.value.is_playing;
+  }
+
+  async function cancelPendingPlayback() {
+    ++playbackGeneration;
+    cancellingPlayback.value = true;
+    try {
+      const res = await apiPost<MusicState & OperationResult>("/api/music/stop");
+      requireOperationSuccess(res, "停止播放失败");
+      applyMusicEvent(res as unknown as Record<string, unknown>);
+    } catch (err) {
+      setPlayError(err instanceof Error ? err.message : "停止播放失败");
+    } finally {
+      pendingTrackId.value = null;
+      pendingPlaying.value = null;
+      steppingDirection.value = null;
+      cancellingPlayback.value = false;
+      playbackPending.value = false;
+    }
   }
 
   async function cyclePlayMode() {
@@ -408,21 +448,27 @@ export const useMusicStore = defineStore("music", () => {
     if (playbackPending.value) return;
     clearPlayError();
     if (!isDemoMusic.value) {
+      const generation = ++playbackGeneration;
       playbackPending.value = true;
       steppingDirection.value = direction === 1 ? "next" : "prev";
       try {
         const res = await apiPost<MusicState & OperationResult>(
           direction === 1 ? "/api/music/next" : "/api/music/prev",
         );
+        if (generation !== playbackGeneration || res.superseded) return;
         applyMusicEvent(res as unknown as Record<string, unknown>);
         requireOperationSuccess(res, "切歌失败");
         return;
       } catch (err) {
-        setPlayError(err instanceof Error ? err.message : "切歌失败");
+        if (generation === playbackGeneration) {
+          setPlayError(err instanceof Error ? err.message : "切歌失败");
+        }
         return;
       } finally {
-        steppingDirection.value = null;
-        playbackPending.value = false;
+        if (generation === playbackGeneration) {
+          steppingDirection.value = null;
+          playbackPending.value = false;
+        }
       }
     }
     const len = music.value.queue.length;
@@ -484,6 +530,7 @@ export const useMusicStore = defineStore("music", () => {
     playError,
     clearPlayError,
     playbackPending,
+    canCancelPlayback,
     steppingDirection,
     pendingTrackId,
     displayPlaying,

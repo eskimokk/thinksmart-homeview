@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from app.utils.fs import atomic_write_text
 from app.ws_hub import ws_hub
@@ -134,6 +135,8 @@ class VoiceConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
+    _epoch: str = PrivateAttr(default="")
+    _revision: int = PrivateAttr(default=0)
     server: ServerConfig = Field(default_factory=ServerConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     weather: WeatherConfig = Field(default_factory=WeatherConfig)
@@ -141,6 +144,13 @@ class AppConfig(BaseModel):
     home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
     music: MusicConfig = Field(default_factory=MusicConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            **self.model_dump(),
+            "_config_epoch": self._epoch,
+            "_config_revision": self._revision,
+        }
 
 
 def _extract_host(raw: str) -> str:
@@ -196,7 +206,9 @@ class ConfigStore:
         self._listeners: list[ConfigListener] = []
         self._write_lock = asyncio.Lock()
         self._notifications: asyncio.Task[None] | None = None
+        self._epoch = uuid.uuid4().hex
         self.config = self.load()
+        self.config._epoch = self._epoch
 
     def subscribe(self, listener: ConfigListener) -> None:
         if listener not in self._listeners:
@@ -221,9 +233,11 @@ class ConfigStore:
         return AppConfig()
 
     def save(self, updated: AppConfig) -> AppConfig:
-        # A sudden power cut must leave either the old or the new complete YAML.
+        updated = updated.model_copy(deep=True)
         dumped = yaml.safe_dump(updated.model_dump(), allow_unicode=True, sort_keys=False)
         atomic_write_text(CONFIG_PATH, dumped)
+        updated._epoch = self._epoch
+        updated._revision = self.config._revision + 1
         self.config = updated
         return self.config
 
@@ -232,7 +246,7 @@ class ConfigStore:
     ) -> None:
         if pending is not None:
             await pending
-        full_dump = saved.model_dump()
+        full_dump = saved.to_wire()
         pin = saved.server.lan_pin.strip()
         try:
             await ws_hub.broadcast(
