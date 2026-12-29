@@ -92,7 +92,7 @@ const halftoneTone = computed<"light" | "day">(() =>
     :inert="dimmed || undefined"
     :aria-hidden="dimmed ? 'true' : undefined"
     @pointerdown.passive="floatingOverMedia && store.revealPhotoChrome()"
-    class="liquid-capsule z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-[46%] md:right-auto md:bottom-auto md:left-3.5 md:mx-0 md:mb-0 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-y-auto md:rounded-[38px] md:px-2 md:py-3.5"
+    class="liquid-capsule no-scrollbar z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-[46%] md:right-auto md:bottom-auto md:left-3.5 md:mx-0 md:mb-0 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-x-hidden md:overflow-y-auto md:rounded-[38px] md:px-1.5 md:py-3.5"
     :class="[
       floatingOverMedia
         ? 'liquid-capsule-media fixed inset-x-2 bottom-2 rounded-[28px]'

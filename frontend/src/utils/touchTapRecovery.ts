@@ -2,16 +2,15 @@ const CLICKABLE_SELECTOR =
   'button:not(:disabled), a[href], [role="button"], [role="switch"], [role="tab"], summary, [data-ghost-click-guard]';
 const MAX_DRIFT_PX = 24;
 const MAX_DURATION_MS = 420;
-const COMPAT_CLICK_SUPPRESS_MS = 650;
+const COMPAT_CLICK_SUPPRESS_MS = 2500;
+const COMPAT_BURST_EXTEND_MS = 1000;
 const COMPAT_CLICK_COORD_TOLERANCE_PX = 32;
-const COMPAT_MOUSE_BURST_MS = 180;
 const TOUCH_BOUNCE_GUARD_MS = 40;
 const TOUCH_BOUNCE_RADIUS_PX = 12;
 
 export interface TouchTapRecoveryOptions {
   forceEnable?: boolean;
   compatClickSuppressMs?: number;
-  compatMouseBurstMs?: number;
   now?: () => number;
 }
 
@@ -30,6 +29,8 @@ interface TouchTapCandidate {
 interface PendingCompatSuppress {
   target: HTMLElement;
   rawTouchTarget: Element;
+  startX: number;
+  startY: number;
   x: number;
   y: number;
   createdAt: number;
@@ -109,13 +110,10 @@ export function installTouchTapRecovery(
   }
 
   const compatClickSuppressMs = options.compatClickSuppressMs ?? COMPAT_CLICK_SUPPRESS_MS;
-  const compatMouseBurstMs = options.compatMouseBurstMs ?? COMPAT_MOUSE_BURST_MS;
   const getNow = options.now ?? (() => win.performance.now());
 
   let activeTap: TouchTapCandidate | null = null;
   let lastSyntheticTap: LastSyntheticTap | null = null;
-  let realMousePress: { target: Node; x: number; y: number; at: number } | null = null;
-  let sawRealMouseMoveSinceTouch = false;
   let isDispatchingSynthetic = false;
   const pendingCompatQueue: PendingCompatSuppress[] = [];
 
@@ -133,50 +131,56 @@ export function installTouchTapRecovery(
     }
   }
 
-  const onPointerMove = (e: PointerEvent) => {
-    if (e.pointerType !== "mouse" || getTouchDerivedMouseFlag(e) === true) return;
-    const nowTs = getNow();
-    if (
-      !lastSyntheticTap ||
-      nowTs - lastSyntheticTap.at > 40 ||
-      Math.hypot(e.clientX - lastSyntheticTap.x, e.clientY - lastSyntheticTap.y) > 4
-    ) {
-      sawRealMouseMoveSinceTouch = true;
+  function matchesSuppressCoords(rec: PendingCompatSuppress, clientX: number, clientY: number): boolean {
+    const hasCoords = clientX !== 0 || clientY !== 0;
+    if (!hasCoords) return false;
+    return (
+      Math.hypot(clientX - rec.x, clientY - rec.y) <= COMPAT_CLICK_COORD_TOLERANCE_PX ||
+      Math.hypot(clientX - rec.startX, clientY - rec.startY) <= COMPAT_CLICK_COORD_TOLERANCE_PX
+    );
+  }
+
+  function matchesSuppressRecord(
+    rec: PendingCompatSuppress,
+    rawTarget: Node,
+    clientX: number,
+    clientY: number,
+  ): boolean {
+    const hasCoords = clientX !== 0 || clientY !== 0;
+    const withinCoords = matchesSuppressCoords(rec, clientX, clientY);
+    // Match the clickable target, any current descendant, OR the original rawTouchTarget
+    // (which Vue may have synchronously unmounted/replaced during target.click(), e.g. Sparkles->Sun SVG).
+    const sameTarget =
+      rawTarget === rec.target ||
+      rec.target.contains(rawTarget) ||
+      rawTarget === rec.rawTouchTarget ||
+      rec.rawTouchTarget.contains(rawTarget);
+    if (sameTarget) {
+      return !hasCoords || withinCoords;
     }
-  };
+    const guardEl =
+      rawTarget instanceof Element ? rawTarget.closest("[data-ghost-click-guard]") : null;
+    // Cross-node suppression is scoped to newly mounted dismiss scrims ([data-ghost-click-guard])
+    // or controls revealed underneath a target that unmounted during target.click() at the same spot.
+    return (Boolean(guardEl) || !rec.target.isConnected) && withinCoords;
+  }
 
-  const onPointerDown = (e: PointerEvent) => {
-    if (e.pointerType !== "mouse") return;
-    const touchDerived = getTouchDerivedMouseFlag(e);
-    // Explicitly touch-synthesized compat mouse event: keep all pending suppression records.
-    if (touchDerived === true) return;
-
-    realMousePress = null;
+  // On WebKitGTK 2.52.6 + GTK4, a heavy repaint can stall the UIProcess compat mouse sequence
+  // (pointerdown("mouse") -> pointerup("mouse") -> click) by 600–1200ms+. When that compat
+  // mouse press/release arrives, extend the matching record so it never expires right before `click`.
+  const onCompatMousePointer = (event: PointerEvent) => {
+    if (event.pointerType !== "mouse") return;
+    if (getTouchDerivedMouseFlag(event) === false) return;
+    const rawTarget = event.target;
+    if (!(rawTarget instanceof Node)) return;
     const nowTs = getNow();
     pruneExpired(nowTs);
     if (!pendingCompatQueue.length) return;
-
-    const rawTarget = e.target;
-    if (!(rawTarget instanceof Node)) return;
-    const guardEl =
-      rawTarget instanceof Element ? rawTarget.closest("[data-ghost-click-guard]") : null;
-
-    // Authorize the real mouse click separately; an earlier touch may still emit a late click
-    // on the same control. Only use timing and movement when the input source is unknown.
-    const needsMouseAllowance = pendingCompatQueue.some((rec) => {
-      const withinCoords =
-        Math.hypot(e.clientX - rec.x, e.clientY - rec.y) <= COMPAT_CLICK_COORD_TOLERANCE_PX;
-      const sameTarget =
-        rec.target.contains(rawTarget) || rec.rawTouchTarget.contains(rawTarget);
-      if (!sameTarget && !(guardEl && withinCoords)) return false;
-      const looksLikeTouchCompatBurst =
-        !sawRealMouseMoveSinceTouch &&
-        nowTs - rec.createdAt <= compatMouseBurstMs &&
-        withinCoords;
-      return touchDerived === false || !looksLikeTouchCompatBurst;
-    });
-    if (needsMouseAllowance) {
-      realMousePress = { target: rawTarget, x: e.clientX, y: e.clientY, at: nowTs };
+    const rec = pendingCompatQueue.find((item) =>
+      matchesSuppressRecord(item, rawTarget, event.clientX, event.clientY),
+    );
+    if (rec) {
+      rec.expiresAt = Math.max(rec.expiresAt, nowTs + COMPAT_BURST_EXTEND_MS);
     }
   };
 
@@ -185,49 +189,21 @@ export function installTouchTapRecovery(
     // Keyboard activation (Enter/Space) produces detail === 0 — never suppress it.
     if (event.detail === 0) return;
     const touchDerived = getTouchDerivedMouseFlag(event);
+    // Respect explicit hardware-mouse provenance when supported by the engine;
+    // on Linux WebKitGTK (pure touchscreen kiosk), sourceCapabilities is undefined,
+    // so never guess "real mouse" from pointermove/pointerdown timing after a heavy repaint.
+    if (touchDerived === false) return;
+
     const nowTs = getNow();
     const rawTarget = event.target;
     if (!(rawTarget instanceof Node)) return;
-    if (
-      touchDerived !== true &&
-      realMousePress &&
-      nowTs - realMousePress.at <= compatClickSuppressMs &&
-      (realMousePress.target.contains(rawTarget) || rawTarget.contains(realMousePress.target)) &&
-      Math.hypot(event.clientX - realMousePress.x, event.clientY - realMousePress.y) <=
-        COMPAT_CLICK_COORD_TOLERANCE_PX
-    ) {
-      realMousePress = null;
-      return;
-    }
-    if (touchDerived === false) return;
 
     pruneExpired(nowTs);
     if (!pendingCompatQueue.length) return;
 
-    const guardEl =
-      rawTarget instanceof Element ? rawTarget.closest("[data-ghost-click-guard]") : null;
-
-    const idx = pendingCompatQueue.findIndex((rec) => {
-      const hasCoords = event.clientX !== 0 || event.clientY !== 0;
-      const withinCoords = hasCoords
-        ? Math.hypot(event.clientX - rec.x, event.clientY - rec.y) <= COMPAT_CLICK_COORD_TOLERANCE_PX
-        : false;
-      // Match the clickable target, any current descendant, OR the original rawTouchTarget
-      // (which Vue may have synchronously unmounted/replaced during target.click(), e.g. Play->Pause SVG).
-      const sameTarget =
-        rawTarget === rec.target ||
-        rec.target.contains(rawTarget) ||
-        rawTarget === rec.rawTouchTarget ||
-        rec.rawTouchTarget.contains(rawTarget);
-      if (sameTarget) {
-        return !hasCoords || withinCoords;
-      }
-      // Cross-node suppression is strictly scoped to newly mounted dismiss scrims
-      // ([data-ghost-click-guard]) at the exact same touch coordinates — never adjacent buttons.
-      // Genuine second taps on [data-ghost-click-guard] execute synchronously on touchend
-      // (single path, detail===0), so ALL trailing detail>0 compat clicks at that spot are safely suppressed.
-      return Boolean(guardEl) && withinCoords;
-    });
+    const idx = pendingCompatQueue.findIndex((rec) =>
+      matchesSuppressRecord(rec, rawTarget, event.clientX, event.clientY),
+    );
     if (idx >= 0) {
       pendingCompatQueue.splice(idx, 1);
       event.preventDefault();
@@ -256,7 +232,6 @@ export function installTouchTapRecovery(
     }
     const touch = e.touches[0];
     const nowTs = getNow();
-    sawRealMouseMoveSinceTouch = false;
     // Guard against capacitive touchscreen contact bounce (micro lift & re-touch within <40ms at same spot).
     const isBounce = Boolean(
       lastSyntheticTap &&
@@ -315,16 +290,18 @@ export function installTouchTapRecovery(
 
     // Single execution path: cancel native compatibility click and invoke once immediately.
     e.preventDefault();
-    sawRealMouseMoveSinceTouch = false;
     pruneExpired(nowTs);
-    pendingCompatQueue.push({
+    const pendingRec: PendingCompatSuppress = {
       target,
       rawTouchTarget: candidate.rawTouchTarget,
+      startX: candidate.startX,
+      startY: candidate.startY,
       x: endX,
       y: endY,
       createdAt: nowTs,
       expiresAt: nowTs + compatClickSuppressMs,
-    });
+    };
+    pendingCompatQueue.push(pendingRec);
     if (pendingCompatQueue.length > 8) {
       pendingCompatQueue.shift();
     }
@@ -335,11 +312,13 @@ export function installTouchTapRecovery(
       target.click();
     } finally {
       isDispatchingSynthetic = false;
+      // Preserve the full suppression window even if target.click() caused a heavy synchronous repaint.
+      pendingRec.expiresAt = Math.max(pendingRec.expiresAt, getNow() + compatClickSuppressMs);
     }
   };
 
-  win.addEventListener("pointermove", onPointerMove, { capture: true, passive: true });
-  win.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
+  win.addEventListener("pointerdown", onCompatMousePointer, { capture: true, passive: true });
+  win.addEventListener("pointerup", onCompatMousePointer, { capture: true, passive: true });
   win.addEventListener("click", onClickCapture, { capture: true });
   win.addEventListener("touchstart", onTouchStart, { capture: true, passive: true });
   win.addEventListener("touchmove", onTouchMove, { capture: true, passive: true });
@@ -350,10 +329,8 @@ export function installTouchTapRecovery(
     pendingCompatQueue.length = 0;
     activeTap = null;
     lastSyntheticTap = null;
-    realMousePress = null;
-    sawRealMouseMoveSinceTouch = false;
-    win.removeEventListener("pointermove", onPointerMove, { capture: true });
-    win.removeEventListener("pointerdown", onPointerDown, { capture: true });
+    win.removeEventListener("pointerdown", onCompatMousePointer, { capture: true });
+    win.removeEventListener("pointerup", onCompatMousePointer, { capture: true });
     win.removeEventListener("click", onClickCapture, { capture: true });
     win.removeEventListener("touchstart", onTouchStart, { capture: true });
     win.removeEventListener("touchmove", onTouchMove, { capture: true });

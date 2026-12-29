@@ -141,6 +141,9 @@ function makeEnv(
   function pointerDown(pointerType, x, y, target = btn, extra = {}) {
     dispatch("pointerdown", { target, pointerType, clientX: x, clientY: y, ...extra });
   }
+  function pointerUp(pointerType, x, y, target = btn, extra = {}) {
+    dispatch("pointerup", { target, pointerType, clientX: x, clientY: y, ...extra });
+  }
   function pointerMove(pointerType, x, y, target = btn, extra = {}) {
     dispatch("pointermove", { target, pointerType, clientX: x, clientY: y, ...extra });
   }
@@ -156,6 +159,7 @@ function makeEnv(
     compatClick,
     keyboardClick,
     pointerDown,
+    pointerUp,
     pointerMove,
     makeClickable,
   };
@@ -492,115 +496,82 @@ assert.equal(
   assert.equal(e.btn._clicks, 2);
 }
 
-// 13. Mixed touch + real mouse on SAME button:
-//     (a) Touch succeeds with no compat click; 480ms later real mouse pointerdown + click on SAME button -> 2 clicks!
-//     (b) Touch succeeds; 60ms later real mouse pointermove + pointerdown + click on SAME button -> 2 clicks!
-//     (c) Touch succeeds; 300ms later pointerdown with sourceCapabilities.firesTouchEvents=true + click -> 1 click!
+// 13. WebKitGTK delayed compat mouse burst (pointermove + pointerdown + pointerup + click without sourceCapabilities)
+//     after heavy theme/DOM repaint stalls (45ms–1200ms+, including the real-device Cairo 997ms trace) MUST stay exact 1 click!
 {
-  // (a) 480ms later real mouse on SAME button
-  const e1 = makeEnv();
-  installTouchTapRecovery(e1.win);
-  e1.tapStart(1, 50, 50);
-  e1.advance(25);
-  e1.tapEnd(1, 50, 50);
-  assert.equal(e1.btn._clicks, 1);
+  for (const stallMs of [45, 135, 250, 660, 1050]) {
+    const e = makeEnv();
+    const oldSvg = new FakeNode("SVG", e.btn);
+    const newSvg = new FakeNode("SVG", e.btn);
+    installTouchTapRecovery(e.win);
+    e.tapStart(1, 50, 50, oldSvg);
+    e.advance(130);
+    e.tapEnd(1, 50, 50, true, oldSvg);
+    assert.equal(e.btn._clicks, 1);
 
-  e1.advance(480);
-  e1.pointerDown("mouse", 50, 50, e1.btn);
-  e1.advance(4);
-  e1.compatClick(50, 50, e1.btn);
-  assert.equal(e1.btn._clicks, 2);
+    // Simulate theme toggle swapping Sparkles -> Sun SVG + heavy main-thread repaint stall
+    oldSvg.parentElement = null;
+    oldSvg.isConnected = false;
+    e.advance(Math.floor(stallMs * 0.65));
+    e.pointerMove("mouse", 50, 50, newSvg);
+    e.pointerDown("mouse", 50, 50, newSvg);
+    e.advance(Math.ceil(stallMs * 0.35));
+    e.pointerUp("mouse", 50, 50, newSvg);
+    e.compatClick(50, 50, newSvg);
+    assert.equal(e.btn._clicks, 1, `expected 1 click after ${stallMs}ms repaint stall`);
+  }
 
-  // (b) 60ms later after genuine mouse pointermove on SAME button
-  const e2 = makeEnv();
-  installTouchTapRecovery(e2.win);
-  e2.tapStart(1, 50, 50);
-  e2.advance(25);
-  e2.tapEnd(1, 50, 50);
-  assert.equal(e2.btn._clicks, 1);
+  // Even a split burst past the base 2500ms window stays suppressed when pointerdown("mouse") arrives in flight.
+  const eSplit = makeEnv();
+  installTouchTapRecovery(eSplit.win);
+  eSplit.tapStart(1, 55, 504);
+  eSplit.advance(90);
+  eSplit.tapEnd(1, 55, 504);
+  assert.equal(eSplit.btn._clicks, 1);
+  eSplit.advance(2200);
+  eSplit.pointerDown("mouse", 55, 504, eSplit.btn);
+  eSplit.advance(600); // 2800ms total, 600ms after pointerdown -> extended window still covers click!
+  eSplit.pointerUp("mouse", 55, 504, eSplit.btn);
+  eSplit.compatClick(55, 504, eSplit.btn);
+  assert.equal(eSplit.btn._clicks, 1);
 
-  e2.advance(55);
-  e2.pointerMove("mouse", 38, 50, e2.btn);
-  e2.advance(5);
-  e2.pointerDown("mouse", 50, 50, e2.btn);
-  e2.advance(3);
-  e2.compatClick(50, 50, e2.btn);
-  assert.equal(e2.btn._clicks, 2);
-
-  // (c) Explicit touch-derived mouse event (firesTouchEvents=true) even at 300ms -> suppressed!
-  const e3 = makeEnv();
-  installTouchTapRecovery(e3.win);
-  e3.tapStart(1, 50, 50);
-  e3.advance(25);
-  e3.tapEnd(1, 50, 50);
-  assert.equal(e3.btn._clicks, 1);
-
-  e3.advance(300);
-  e3.pointerDown("mouse", 50, 50, e3.btn, { sourceCapabilities: { firesTouchEvents: true } });
-  e3.advance(2);
-  e3.compatClick(50, 50, e3.btn);
-  assert.equal(e3.btn._clicks, 1);
-
-  // (d) Explicit real mouse (firesTouchEvents=false) stationary at SAME spot at 100ms -> MUST NOT be swallowed!
-  const e4 = makeEnv();
-  installTouchTapRecovery(e4.win);
-  e4.tapStart(1, 50, 50);
-  e4.advance(25);
-  e4.tapEnd(1, 50, 50);
-  assert.equal(e4.btn._clicks, 1);
-
-  e4.advance(100);
-  e4.pointerDown("mouse", 50, 50, e4.btn, { sourceCapabilities: { firesTouchEvents: false } });
-  e4.advance(2);
-  e4.compatClick(50, 50, e4.btn);
-  assert.equal(e4.btn._clicks, 2);
-
-  // (e) Touch A -> real mouse clicks adjacent B -> A's late compat pointerdown(firesTouchEvents=true) + click arrives:
-  //     A MUST stay 1 click (B's mouse click MUST NOT erase A's pending compat guard!) and B = 1 click!
-  const e5 = makeEnv();
-  installTouchTapRecovery(e5.win);
-  const btnB = e5.makeClickable(new FakeNode("BUTTON", e5.scroller));
-  e5.tapStart(1, 50, 50, e5.btn);
-  e5.advance(25);
-  e5.tapEnd(1, 50, 50, true, e5.btn);
-  assert.equal(e5.btn._clicks, 1);
-
-  e5.advance(60);
-  e5.pointerDown("mouse", 140, 50, btnB, { sourceCapabilities: { firesTouchEvents: false } });
-  e5.advance(2);
-  e5.compatClick(140, 50, btnB);
-  assert.equal(btnB._clicks, 1);
-
-  e5.advance(40);
-  e5.pointerDown("mouse", 50, 50, e5.btn, { sourceCapabilities: { firesTouchEvents: true } });
-  e5.advance(2);
-  e5.compatClick(50, 50, e5.btn);
-  assert.equal(e5.btn._clicks, 1);
+  // Target unmounted during target.click() (e.g. closing modal / switching view): delayed compat click at exact same spot
+  // MUST NOT ghost-click a newly revealed button underneath.
+  const eUnmount = makeEnv();
+  installTouchTapRecovery(eUnmount.win);
+  const revealedBtn = eUnmount.makeClickable(new FakeNode("BUTTON", eUnmount.scroller));
+  eUnmount.tapStart(1, 55, 504, eUnmount.btn);
+  eUnmount.advance(50);
+  eUnmount.tapEnd(1, 55, 504, true, eUnmount.btn);
+  assert.equal(eUnmount.btn._clicks, 1);
+  eUnmount.btn.isConnected = false;
+  eUnmount.advance(300);
+  eUnmount.compatClick(55, 504, revealedBtn);
+  assert.equal(revealedBtn._clicks, 0);
 }
 
-// 16. A real mouse click on the same button cannot consume the pending touch suppression.
+// 14. Explicit hardware-mouse click (sourceCapabilities.firesTouchEvents === false) still passes through
+//     without consuming pending touch suppression, while explicit touch-derived click is suppressed.
 for (const ghostArrivesFirst of [false, true]) {
   const e = makeEnv();
   const touchSource = { sourceCapabilities: { firesTouchEvents: true } };
+  const mouseSource = { sourceCapabilities: { firesTouchEvents: false } };
   installTouchTapRecovery(e.win);
   e.tapStart(1, 50, 50);
   e.advance(25);
   e.tapEnd(1, 50, 50);
   e.advance(100);
-  e.pointerDown("mouse", 50, 50, e.btn, { sourceCapabilities: { firesTouchEvents: false } });
 
   if (ghostArrivesFirst) {
     e.compatClick(50, 50, e.btn, touchSource);
     assert.equal(e.btn._clicks, 1);
   }
-  // The click can lack provenance even though the preceding pointerdown had it.
-  e.compatClick(50, 50);
+  e.compatClick(50, 50, e.btn, mouseSource);
   assert.equal(e.btn._clicks, 2);
   if (!ghostArrivesFirst) {
-    e.pointerDown("mouse", 50, 50, e.btn, touchSource);
     e.compatClick(50, 50, e.btn, touchSource);
     assert.equal(e.btn._clicks, 2);
   }
 }
 
-console.log("touch-tap-recovery: 17/17 passed");
+console.log("touch-tap-recovery: 18/18 passed");
