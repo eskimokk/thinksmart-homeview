@@ -21,6 +21,8 @@
   <a href="#文档导航与维护约定">文档导航</a>
 </p>
 
+<img src="./docs/assets/hero-thinksmart-desk.jpg" alt="ThinkSmart HomeView 真机桌面效果" width="100%" />
+
 </div>
 
 ---
@@ -289,7 +291,7 @@ thinksmart-homeview/
 ├── REQUIREMENTS.md                        # 产品需求文档（PRD）
 ├── DESIGN.md                              # 系统架构与技术设计文档
 ├── .agents/rules/project-sync-rules.md    # 文档与语音元数据强制同步工程规范
-├── docs/assets/                           # README 界面截图
+├── docs/assets/                           # README 真机桌面主图与界面截图
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 基础依赖含 NumPy/Pillow，music / voice / hardware 可选组
 │   ├── config.example.yaml                # 默认配置模板（首次保存配置时生成 config.yaml）
