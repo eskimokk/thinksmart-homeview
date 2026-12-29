@@ -26,6 +26,9 @@ screen:
   proximity_wake: true
   proximity_threshold: 35
   auto_brightness: false
+  schedule_enabled: false
+  schedule_on_time: "07:30"
+  schedule_off_time: "23:00"
 
 home_assistant:
   enabled: false

@@ -116,7 +116,6 @@ def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
         while process.poll() is None:
             if _stop_requested:
                 return 0
-            _trim_kiosk_log_if_needed()
             try:
                 stamp = heartbeat.stat().st_mtime_ns
             except FileNotFoundError:
@@ -130,6 +129,7 @@ def run_kiosk(mode: str, heartbeat: Path, args: list[str]) -> int:
                     print("ThinkSmart kiosk: Sway GL_CONTEXT_LOST detected; exiting Sway for clean GPU restart", flush=True)
                     _request_sway_restart()
                     return 0
+            _trim_kiosk_log_if_needed()
             if mode == "gpu" and time.monotonic() - last_response > HEARTBEAT_TIMEOUT:
                 print(f"ThinkSmart kiosk: {mode} renderer stopped responding", flush=True)
                 return 1

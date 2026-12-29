@@ -16,6 +16,11 @@ sys.exit(not (any(d.get("type") == "touch" for d in devices)
 '
 }
 
+if [ "${1:-}" = "--check" ]; then
+  inputs_ready
+  exit $?
+fi
+
 for _ in 1 2 3; do
   sleep 2
   if inputs_ready; then

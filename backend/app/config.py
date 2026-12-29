@@ -1,11 +1,13 @@
 import asyncio
+import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.ws_hub import ws_hub
 
@@ -39,12 +41,50 @@ class WeatherConfig(BaseModel):
     longitude: float = 121.4737
 
 
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def normalize_hhmm(value: str) -> str:
+    text = str(value).strip()
+    m = _HHMM_RE.match(text)
+    if not m:
+        raise ValueError(f"时间格式必须为 HH:MM（如 07:30），当前值: {value!r}")
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时间超出范围（00:00-23:59），当前值: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def is_valid_screen_schedule(enabled: bool, on_time: str, off_time: str) -> bool:
+    """Return True only when schedule is enabled with two distinct valid HH:MM boundaries."""
+    if not enabled:
+        return False
+    try:
+        return normalize_hhmm(on_time) != normalize_hhmm(off_time)
+    except ValueError:
+        return False
+
+
 class ScreenConfig(BaseModel):
     brightness: int = Field(default=70, ge=0, le=100)
     auto_sleep_seconds: int = Field(default=300, ge=0, le=86400)
     proximity_wake: bool = True
     proximity_threshold: int = Field(default=35, ge=1, le=65535)
     auto_brightness: bool = False
+    schedule_enabled: bool = False
+    schedule_on_time: str = "07:30"
+    schedule_off_time: str = "23:00"
+
+    @field_validator("schedule_on_time", "schedule_off_time")
+    @classmethod
+    def validate_schedule_time(cls, value: str) -> str:
+        return normalize_hhmm(value)
+
+    @model_validator(mode="after")
+    def validate_schedule_bounds(self) -> "ScreenConfig":
+        if self.schedule_enabled and self.schedule_on_time == self.schedule_off_time:
+            raise ValueError("开启定时开关屏时，亮屏时间与息屏时间不能相同")
+        return self
 
 
 class HomeAssistantConfig(BaseModel):
@@ -148,12 +188,14 @@ def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
 
 
 ConfigListener = Callable[[AppConfig, AppConfig], Awaitable[None]]
+logger = logging.getLogger("thinksmart.config")
 
 
 class ConfigStore:
     def __init__(self) -> None:
         self._listeners: list[ConfigListener] = []
         self._write_lock = asyncio.Lock()
+        self._notifications: asyncio.Task[None] | None = None
         self.config = self.load()
 
     def subscribe(self, listener: ConfigListener) -> None:
@@ -164,6 +206,17 @@ class ConfigStore:
         src = CONFIG_PATH if CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH
         if src.exists():
             raw: dict[str, Any] = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+            screen_raw = raw.get("screen")
+            if isinstance(screen_raw, dict) and screen_raw.get("schedule_enabled"):
+                on_raw = str(screen_raw.get("schedule_on_time", "07:30"))
+                off_raw = str(screen_raw.get("schedule_off_time", "23:00"))
+                if not is_valid_screen_schedule(True, on_raw, off_raw):
+                    logger.warning(
+                        "Ignoring invalid legacy screen schedule (%s -> %s); keeping idle auto-sleep",
+                        on_raw,
+                        off_raw,
+                    )
+                    raw = {**raw, "screen": {**screen_raw, "schedule_enabled": False}}
             return AppConfig.model_validate(raw)
         return AppConfig()
 
@@ -183,32 +236,61 @@ class ConfigStore:
         self.config = updated
         return self.config
 
-    async def _update_unlocked(self, updated: AppConfig) -> AppConfig:
-        prev = self.config.model_copy(deep=True)
-        saved = await asyncio.to_thread(self.save, updated)
+    async def _notify(
+        self, pending: asyncio.Task[None] | None, prev: AppConfig, saved: AppConfig,
+    ) -> None:
+        if pending is not None:
+            await pending
         full_dump = saved.model_dump()
         pin = saved.server.lan_pin.strip()
-        await ws_hub.broadcast(
-            "config",
-            full_dump,
-            unauthed_payload=mask_config_secrets(full_dump) if pin else None,
-            required_pin=pin,
-        )
+        try:
+            await ws_hub.broadcast(
+                "config", full_dump,
+                unauthed_payload=mask_config_secrets(full_dump) if pin else None,
+                required_pin=pin,
+            )
+        except Exception:
+            logger.exception("Failed to broadcast saved configuration")
         for listener in self._listeners:
-            await listener(prev, saved)
+            try:
+                await listener(prev, saved)
+            except Exception:
+                logger.exception("Failed to apply saved configuration")
+
+    async def _commit(
+        self, build: Callable[[AppConfig], AppConfig],
+    ) -> tuple[AppConfig, asyncio.Task[None]]:
+        # The task owns the write lock through the eMMC write, even if its caller is cancelled.
+        async with self._write_lock:
+            prev = self.config.model_copy(deep=True)
+            saved = await asyncio.to_thread(self.save, build(self.config))
+            self._notifications = asyncio.create_task(self._notify(self._notifications, prev, saved))
+            return saved, self._notifications
+
+    async def _apply(
+        self, build: Callable[[AppConfig], AppConfig], wait_for_notifications: bool = True,
+    ) -> AppConfig:
+        commit = asyncio.create_task(self._commit(build))
+        try:
+            saved, notifications = await asyncio.shield(commit)
+        except asyncio.CancelledError:
+            # The committed configuration still needs to be published.
+            commit.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+            raise
+        if wait_for_notifications:
+            await asyncio.shield(notifications)
         return saved
 
     async def update(self, updated: AppConfig) -> AppConfig:
         """Persist full config, broadcast to WebSocket clients (masking secrets for unauthed LAN peers), and notify subscribers."""
-        async with self._write_lock:
-            return await self._update_unlocked(updated)
+        return await self._apply(lambda _current: updated)
 
-    async def patch(self, partial: dict[str, Any]) -> AppConfig:
+    async def patch(self, partial: dict[str, Any], *, wait_for_notifications: bool = True) -> AppConfig:
         """Atomically merge and validate a partial config dictionary, persist, and broadcast."""
-        async with self._write_lock:
-            merged = _deep_merge(self.config.model_dump(), partial)
-            validated = AppConfig.model_validate(merged)
-            return await self._update_unlocked(validated)
+        return await self._apply(
+            lambda current: AppConfig.model_validate(_deep_merge(current.model_dump(), partial)),
+            wait_for_notifications,
+        )
 
 
 config_store = ConfigStore()

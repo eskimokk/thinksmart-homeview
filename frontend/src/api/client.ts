@@ -21,6 +21,9 @@ export interface AppConfig {
     proximity_wake: boolean;
     proximity_threshold: number;
     auto_brightness: boolean;
+    schedule_enabled: boolean;
+    schedule_on_time: string;
+    schedule_off_time: string;
   };
   home_assistant: { enabled: boolean; url: string; token: string; entities: string[] };
   music: { mpv_socket: string; duck_volume: number; audio_device: string };
@@ -122,7 +125,18 @@ export interface VoiceState {
   text: string;
   reply: string;
   actions: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
+  turn_id?: number;
+  turn_epoch?: string;
+  client_turn_id?: string;
 }
+
+export type VoiceCommandResult = Partial<Pick<VoiceState, "text" | "reply" | "actions" | "turn_id" | "turn_epoch" | "client_turn_id">> & {
+  ok?: boolean;
+  error?: string;
+  tts_error?: string;
+  interrupted?: boolean;
+  silent_dismiss?: boolean;
+};
 
 export interface BluetoothDevice {
   mac: string;

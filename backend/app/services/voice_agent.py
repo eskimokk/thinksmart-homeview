@@ -1,9 +1,10 @@
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime
 import json
 from typing import Any, Awaitable, Callable
 
-from app.config import config_store
+from app.config import config_store, normalize_hhmm
 from app.http_client import get_http_client
 from app.services.capability_registry import capability_registry
 from app.services.ha_client import ha_client
@@ -16,6 +17,8 @@ from app.services.weather_service import fetch_weather, geocode_city
 from app.ws_hub import ws_hub
 
 PLAY_MODE_LABELS = {"list": "列表循环", "single": "单曲循环", "shuffle": "随机播放"}
+current_voice_turn_id: ContextVar[int | None] = ContextVar("voice_turn_id", default=None)
+current_voice_meta: ContextVar[dict[str, Any] | None] = ContextVar("voice_turn_meta", default=None)
 
 
 class VoiceAgent:
@@ -37,6 +40,7 @@ class VoiceAgent:
             "display_set_brightness": self._tool_display_set_brightness,
             "display_sleep": self._tool_display_sleep,
             "display_wake": self._tool_display_wake,
+            "display_set_schedule": self._tool_display_set_schedule,
             "audio_set_volume": self._tool_audio_set_volume,
             "audio_switch_output": self._tool_audio_switch_output,
             "audio_list_devices": self._tool_audio_list_devices,
@@ -150,8 +154,7 @@ class VoiceAgent:
         if args.get("delta") is not None:
             res = await hardware_service.adjust_brightness_async(int(args["delta"]))
         else:
-            raw_pct = args.get("percent")
-            res = await hardware_service.set_brightness_async(int(raw_pct if raw_pct is not None else 70))
+            res = await hardware_service.set_brightness_async(args["percent"])
         return {**res, "spoken": "亮度调整失败。" if res.get("error") else f"亮度已调至 {res['brightness']}%。"}
 
     async def _tool_display_sleep(self, _args: dict[str, Any]) -> dict[str, Any]:
@@ -162,12 +165,52 @@ class VoiceAgent:
         res = await hardware_service.wake_screen()
         return {**res, "spoken": "点亮屏幕失败。" if res.get("error") else "屏幕已点亮。"}
 
+    async def _tool_display_set_schedule(self, args: dict[str, Any]) -> dict[str, Any]:
+        screen_patch: dict[str, Any] = {}
+        try:
+            if args.get("on_time") is not None:
+                screen_patch["schedule_on_time"] = normalize_hhmm(str(args["on_time"]))
+            if args.get("off_time") is not None:
+                screen_patch["schedule_off_time"] = normalize_hhmm(str(args["off_time"]))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "spoken": "时间格式不对，请说明几点几分。"}
+        if args.get("enabled") is not None:
+            screen_patch["schedule_enabled"] = bool(args["enabled"])
+        elif screen_patch:
+            screen_patch["schedule_enabled"] = True
+        if not screen_patch:
+            return {"ok": False, "error": "未指定定时开关屏参数", "spoken": "请告诉我开启还是关闭，或指定亮屏与息屏时间。"}
+
+        cur = config_store.config.screen
+        next_enabled = bool(screen_patch.get("schedule_enabled", cur.schedule_enabled))
+        next_on = str(screen_patch.get("schedule_on_time", cur.schedule_on_time))
+        next_off = str(screen_patch.get("schedule_off_time", cur.schedule_off_time))
+        if next_enabled and next_on == next_off:
+            return {
+                "ok": False,
+                "error": "亮屏时间与息屏时间不能相同",
+                "spoken": "亮屏时间和息屏时间不能相同，请设置不同的时间。",
+            }
+
+        saved = await config_store.patch({"screen": screen_patch})
+        sc = saved.screen
+        if sc.schedule_enabled:
+            spoken = f"已开启定时开关屏，每天 {sc.schedule_on_time} 亮屏，{sc.schedule_off_time} 息屏，期间不再自动息屏。"
+        else:
+            spoken = "已关闭定时开关屏。"
+        return {
+            "ok": True,
+            "schedule_enabled": sc.schedule_enabled,
+            "schedule_on_time": sc.schedule_on_time,
+            "schedule_off_time": sc.schedule_off_time,
+            "spoken": spoken,
+        }
+
     async def _tool_audio_set_volume(self, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("delta") is not None:
             res = await hardware_service.adjust_volume_async(int(args["delta"]))
         else:
-            raw_pct = args.get("percent")
-            res = await hardware_service.set_volume_async(int(raw_pct if raw_pct is not None else 50))
+            res = await hardware_service.set_volume_async(args["percent"])
         return {**res, "spoken": "音量调整失败。" if res.get("error") else f"音量已调至 {res['volume']}%。"}
 
     async def _tool_audio_switch_output(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -200,14 +243,14 @@ class VoiceAgent:
     async def _tool_music_toggle_pause(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "toggle").strip().lower()
         if action == "pause":
-            if not mpv_player.is_playing:
-                return {**mpv_player.status(), "ok": True, "spoken": "当前已经暂停播放了。"}
-            res = await mpv_player.toggle_pause()
+            res = await mpv_player.toggle_pause(playing=False)
+            if res.get("playback_changed") is False:
+                return {**res, "ok": True, "spoken": "当前已经暂停播放了。"}
             return {**res, "spoken": "暂停播放失败。" if res.get("ok") is False else "已暂停播放。"}
         if action == "resume":
-            if mpv_player.is_playing:
-                return {**mpv_player.status(), "ok": True, "spoken": "当前已经在播放了。"}
-            res = await mpv_player.toggle_pause()
+            res = await mpv_player.toggle_pause(playing=True)
+            if res.get("playback_changed") is False:
+                return {**res, "ok": True, "spoken": "当前已经在播放了。"}
             return {**res, "spoken": "继续播放失败。" if res.get("ok") is False else "已继续播放。"}
         res = await mpv_player.toggle_pause()
         return {**res, "spoken": "切换播放状态失败。" if res.get("ok") is False else "已切换播放状态。"}
@@ -296,6 +339,8 @@ class VoiceAgent:
         handler = self._handlers.get(name)
         if not handler:
             return {"ok": False, "error": f"Unknown capability: {name}"}
+        if error := capability_registry.validate_arguments(name, args, ha_configured=ha_client.is_configured()):
+            return {"ok": False, "error": error, "spoken": f"{error}。"}
         return await handler(args)
 
     def _resolve_llm_key(self) -> str:
@@ -339,9 +384,21 @@ class VoiceAgent:
             lines.append(f"可控 Home Assistant 实体：{summary}")
         return "\n".join(lines)
 
-    async def handle_text_command(self, text: str) -> dict[str, Any]:
+    async def handle_text_command(self, text: str, turn_id: int | None = None) -> dict[str, Any]:
         """Executes transcribed voice text via metadata fast-path or LLM Function Calling."""
-        await ws_hub.broadcast("voice", {"state": "thinking", "text": text})
+        meta = dict(current_voice_meta.get() or {})
+        eff_turn_id = turn_id if turn_id is not None else meta.get("turn_id", current_voice_turn_id.get())
+        if eff_turn_id is not None:
+            meta["turn_id"] = eff_turn_id
+
+        def _payload(**fields: Any) -> dict[str, Any]:
+            if meta:
+                for k, v in meta.items():
+                    if v is not None and k not in fields:
+                        fields[k] = v
+            return fields
+
+        await ws_hub.broadcast("voice", _payload(state="thinking", text=text))
         try:
             ha_ready = ha_client.is_configured()
             fast = capability_registry.match_fast_path(text, ha_configured=ha_ready)
@@ -350,15 +407,15 @@ class VoiceAgent:
                 result = await self.execute_tool(cap_id, cap_args)
                 reply = str(result.get("spoken") or result.get("error") or "已完成。")
                 actions = [{"tool": cap_id, "args": cap_args, "result": result}]
-                await ws_hub.broadcast("voice", {"state": "done", "text": text, "reply": reply, "actions": actions})
-                return {"reply": reply, "actions": actions, "fast_path": True}
+                await ws_hub.broadcast("voice", _payload(state="done", text=text, reply=reply, actions=actions))
+                return _payload(reply=reply, actions=actions, fast_path=True)
 
             vc = config_store.config.voice
             llm_key = self._resolve_llm_key()
             if not vc.llm_base_url or not llm_key or not vc.llm_model:
                 reply = "未命中本地快捷指令，请在「设置 → 语音与大模型」配置大模型地址与 Key。"
-                await ws_hub.broadcast("voice", {"state": "done", "text": text, "reply": reply, "actions": []})
-                return {"reply": reply, "actions": []}
+                await ws_hub.broadcast("voice", _payload(state="done", text=text, reply=reply, actions=[]))
+                return _payload(reply=reply, actions=[])
 
             client = get_http_client()
             chat_url = f"{vc.llm_base_url.rstrip('/')}/chat/completions"
@@ -381,18 +438,28 @@ class VoiceAgent:
             if tool_calls:
                 messages.append(msg)
                 for tc in tool_calls:
-                    fn_name = tc["function"]["name"]
+                    function = tc.get("function", {}) if isinstance(tc, dict) else {}
+                    fn_name = function.get("name", "") if isinstance(function, dict) else ""
                     try:
-                        parsed_args = json.loads(tc["function"].get("arguments") or "{}")
-                        fn_args = parsed_args if isinstance(parsed_args, dict) else {}
-                    except json.JSONDecodeError:
+                        if not isinstance(fn_name, str) or not fn_name:
+                            raise ValueError("invalid tool name")
+                        raw_args = function.get("arguments", "")
+                        if isinstance(raw_args, str) and not raw_args.strip():
+                            raw_args = "{}"
+                        fn_args = json.loads(raw_args)
+                        if not isinstance(fn_args, dict):
+                            raise ValueError("invalid tool call")
+                    except (TypeError, ValueError):
+                        fn_name = fn_name if isinstance(fn_name, str) else ""
                         fn_args = {}
-                    result = await self.execute_tool(fn_name, fn_args)
+                        result = {"ok": False, "error": "工具参数无法解析", "spoken": "没能确认要执行的操作，请再说一次。"}
+                    else:
+                        result = await self.execute_tool(fn_name, fn_args)
                     actions.append({"tool": fn_name, "args": fn_args, "result": result})
                     messages.append(
                         {
                             "role": "tool",
-                            "tool_call_id": tc["id"],
+                            "tool_call_id": tc.get("id", "") if isinstance(tc, dict) else "",
                             "name": fn_name,
                             "content": json.dumps(result, ensure_ascii=False),
                         }
@@ -404,7 +471,12 @@ class VoiceAgent:
                     and any(k in text for k in ("明", "后天", "下雨", "穿"))
                     and actions[0]["args"].get("day") != "tomorrow"
                 )
-                if len(actions) == 1 and actions[0]["result"].get("spoken") and not needs_llm_summary:
+                failures = [a["result"] for a in actions if a["result"].get("ok") is False or a["result"].get("error")]
+                if len(failures) == len(actions):
+                    reply = " ".join(dict.fromkeys(
+                        str(result.get("spoken") or result.get("error") or "操作失败。") for result in failures
+                    ))
+                elif len(actions) == 1 and actions[0]["result"].get("spoken") and not needs_llm_summary:
                     reply = str(actions[0]["result"]["spoken"])
                 else:
                     reply = ""
@@ -417,19 +489,20 @@ class VoiceAgent:
                         )
                         if follow.status_code < 400:
                             reply = str(follow.json()["choices"][0]["message"].get("content") or "").strip()
-                    except Exception as follow_exc:
-                        logger.warning("2nd-turn LLM summary failed after tool execution: %s", follow_exc)
+                    except Exception:
+                        pass
                     if not reply:
-                        reply = str(actions[-1]["result"].get("spoken") or "已经帮您处理好了。")
+                        reply = str(actions[-1]["result"].get("spoken") or
+                                    ("部分操作失败，请查看结果。" if failures else "已经帮您处理好了。"))
             else:
                 reply = str(msg.get("content") or "").strip() or "没听明白，请再说一次。"
 
-            await ws_hub.broadcast("voice", {"state": "done", "text": text, "reply": reply, "actions": actions})
-            return {"reply": reply, "actions": actions}
+            await ws_hub.broadcast("voice", _payload(state="done", text=text, reply=reply, actions=actions))
+            return _payload(reply=reply, actions=actions)
         except Exception as exc:
             reply = f"执行失败：{exc}"
-            await ws_hub.broadcast("voice", {"state": "done", "text": text, "reply": reply, "actions": []})
-            return {"reply": reply, "actions": [], "error": str(exc)}
+            await ws_hub.broadcast("voice", _payload(state="done", text=text, reply=reply, actions=[]))
+            return _payload(reply=reply, actions=[], error=str(exc))
 
 
 voice_agent = VoiceAgent()

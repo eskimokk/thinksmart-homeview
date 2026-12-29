@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.routers.system import verify_lan_pin
@@ -12,6 +12,21 @@ MAX_VOICE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cap to protect 2 GB RAM
 class WakeAckPayload(BaseModel):
     text: str | None = None
     voice: str | None = None
+
+
+class VoiceCommandPayload(BaseModel):
+    text: str
+    client_turn_id: str | None = None
+
+
+class VoiceListenStartPayload(BaseModel):
+    client_turn_id: str | None = None
+
+
+class VoiceListenStopPayload(BaseModel):
+    turn_id: int | None = None
+    turn_epoch: str | None = None
+    client_turn_id: str | None = None
 
 
 @router.get("/status")
@@ -31,9 +46,9 @@ async def list_voice_capabilities():
 
 
 @router.post("/command", dependencies=[Depends(verify_lan_pin)])
-async def run_text_command(text: str = Body(..., embed=True)):
+async def run_text_command(body: VoiceCommandPayload):
     """Test or trigger voice intent execution directly via text (unified duck + barge-in lifecycle)."""
-    return await voice_listener.handle_text_command(text)
+    return await voice_listener.handle_text_command(body.text, client_turn_id=body.client_turn_id)
 
 
 @router.post("/wake-ack/regenerate", dependencies=[Depends(verify_lan_pin)])
@@ -55,18 +70,25 @@ async def regenerate_asr_ack(body: WakeAckPayload):
 
 
 @router.post("/listen/start", dependencies=[Depends(verify_lan_pin)])
-async def start_local_listen():
+async def start_local_listen(body: VoiceListenStartPayload | None = Body(default=None)):
     """Capture audio directly from the host microphone with VAD auto-stop, transcribe, and execute."""
-    return await voice_listener.start_local_listen()
+    return await voice_listener.start_local_listen(client_turn_id=body.client_turn_id if body else None)
 
 
 @router.post("/listen/stop", dependencies=[Depends(verify_lan_pin)])
-async def stop_local_listen():
-    return await voice_listener.stop_listening()
+async def stop_local_listen(body: VoiceListenStopPayload | None = Body(default=None)):
+    return await voice_listener.stop_listening(
+        target_turn_id=body.turn_id if body else None,
+        target_turn_epoch=body.turn_epoch if body else None,
+        target_client_turn_id=body.client_turn_id if body else None,
+    )
 
 
 @router.post("/audio", dependencies=[Depends(verify_lan_pin)])
-async def upload_voice_audio(file: UploadFile = File(...)):
+async def upload_voice_audio(
+    file: UploadFile = File(...),
+    client_turn_id: str | None = Form(default=None),
+):
     """Accept 16kHz WAV audio recorded by the browser/phone microphone, transcribe, and execute."""
     try:
         raw = await file.read(MAX_VOICE_UPLOAD_BYTES + 1)
@@ -74,4 +96,4 @@ async def upload_voice_audio(file: UploadFile = File(...)):
         await file.close()
     if len(raw) > MAX_VOICE_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="音频文件过大（最大 10 MB）")
-    return await voice_listener.handle_uploaded_wav(raw)
+    return await voice_listener.handle_uploaded_wav(raw, client_turn_id=client_turn_id)

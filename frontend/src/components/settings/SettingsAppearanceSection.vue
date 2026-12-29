@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, watch } from "vue";
+import { computed, onUnmounted, watch } from "vue";
 import { Check, ChevronRight, Sparkles, SunMoon } from "lucide-vue-next";
 import { apiPost, requireOperationSuccess, type OperationResult, type AppConfig } from "../../api/client";
 import AppleSwitch from "../AppleSwitch.vue";
@@ -9,12 +9,44 @@ const props = defineProps<{ draft: AppConfig }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
 const store = useAppStore();
 
+const hourOptions = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
+const minuteOptions = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0"));
+
+function splitHhmm(raw: string | undefined, fallback: string): [string, string] {
+  const parts = (raw || fallback).trim().split(":");
+  const hRaw = (parts[0] || "").padStart(2, "0");
+  const mRaw = (parts[1] || "").padStart(2, "0");
+  const h = hourOptions.includes(hRaw) ? hRaw : fallback.slice(0, 2);
+  const m = minuteOptions.includes(mRaw) ? mRaw : fallback.slice(3, 5);
+  return [h, m];
+}
+
+const scheduleOnParts = computed(() => splitHhmm(props.draft.screen.schedule_on_time, "07:30"));
+const scheduleOffParts = computed(() => splitHhmm(props.draft.screen.schedule_off_time, "23:00"));
+const scheduleSameTime = computed(
+  () =>
+    props.draft.screen.schedule_enabled &&
+    `${scheduleOnParts.value[0]}:${scheduleOnParts.value[1]}` ===
+      `${scheduleOffParts.value[0]}:${scheduleOffParts.value[1]}`,
+);
+
+function updateSchedulePart(
+  field: "schedule_on_time" | "schedule_off_time",
+  part: "hour" | "minute",
+  value: string,
+) {
+  const fallback = field === "schedule_on_time" ? "07:30" : "23:00";
+  const [h, m] = splitHhmm(props.draft.screen[field], fallback);
+  props.draft.screen[field] = part === "hour" ? `${value}:${m}` : `${h}:${value}`;
+}
+
 let isDraggingBrightness = false;
 let hadPreviewInGesture = false;
 let brightnessInFlight = false;
 let pendingPreviewPercent: number | null = null;
 let pendingCommitPercent: number | null = null;
 let inFlightCommitPercent: number | null = null;
+let restoreAfterInFlightCommit = false;
 let lastConfirmedCommitPercent: number | null = null;
 let gestureLastPreviewPercent = -1;
 let unmounted = false;
@@ -80,11 +112,24 @@ async function drainBrightnessQueue() {
         } else {
           lastConfirmedCommitPercent = req.percent;
           gestureLastPreviewPercent = -1;
+          if (
+            restoreAfterInFlightCommit &&
+            !isDraggingBrightness &&
+            pendingCommitPercent === null &&
+            pendingPreviewPercent === null &&
+            !unmounted
+          ) {
+            restoreAfterInFlightCommit = false;
+            props.draft.screen.brightness = req.percent;
+          }
           if (!store.wsConnected && !unmounted) {
             await store.refreshConfig();
           }
         }
       } catch (err) {
+        if (!req.preview) {
+          restoreAfterInFlightCommit = false;
+        }
         // Preview failure must never drop a newer preview or pending final commit
         if (pendingPreviewPercent !== null || (!isDraggingBrightness && pendingCommitPercent !== null)) {
           continue;
@@ -113,6 +158,7 @@ async function drainBrightnessQueue() {
 function onBrightnessPointerDown() {
   isDraggingBrightness = true;
   hadPreviewInGesture = false;
+  restoreAfterInFlightCommit = false;
   gestureLastPreviewPercent = -1;
 }
 
@@ -132,6 +178,7 @@ function onBrightnessInput() {
 function onBrightnessCommit() {
   isDraggingBrightness = false;
   hadPreviewInGesture = false;
+  restoreAfterInFlightCommit = false;
   gestureLastPreviewPercent = -1;
   pendingPreviewPercent = null;
   pendingCommitPercent = props.draft.screen.brightness;
@@ -144,24 +191,34 @@ function onBrightnessPointerCancel() {
   hadPreviewInGesture = false;
   gestureLastPreviewPercent = -1;
   pendingPreviewPercent = null;
-  const recoveryTarget =
-    pendingCommitPercent ??
-    inFlightCommitPercent ??
-    lastConfirmedCommitPercent ??
-    store.config.screen.brightness;
-  if (shouldRestorePreview) {
-    props.draft.screen.brightness = recoveryTarget;
-    if (pendingCommitPercent === null) {
-      pendingPreviewPercent = recoveryTarget;
+
+  if (pendingCommitPercent !== null) {
+    if (shouldRestorePreview) {
+      props.draft.screen.brightness = pendingCommitPercent;
     }
+    void drainBrightnessQueue();
+    return;
   }
-  if (pendingCommitPercent !== null || pendingPreviewPercent !== null) {
+
+  if (inFlightCommitPercent !== null) {
+    // Wait for the in-flight commit outcome instead of eagerly previewing an unconfirmed value.
+    if (shouldRestorePreview) {
+      restoreAfterInFlightCommit = true;
+    }
+    return;
+  }
+
+  if (shouldRestorePreview) {
+    const confirmedTarget = lastConfirmedCommitPercent ?? store.config.screen.brightness;
+    props.draft.screen.brightness = confirmedTarget;
+    pendingPreviewPercent = confirmedTarget;
     void drainBrightnessQueue();
   }
 }
 
 onUnmounted(() => {
   unmounted = true;
+  restoreAfterInFlightCommit = false;
   pendingPreviewPercent = null;
   pendingCommitPercent = null;
 });
@@ -307,15 +364,95 @@ onUnmounted(() => {
 
         <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
           <div>
+            <p class="text-sm font-medium text-[var(--text-primary)]">定时开关屏</p>
+            <p class="text-xs text-[var(--text-muted)]">
+              <template v-if="draft.screen.schedule_enabled">
+                每天 {{ scheduleOnParts[0] }}:{{ scheduleOnParts[1] }} 亮屏、{{ scheduleOffParts[0] }}:{{ scheduleOffParts[1] }} 息屏（仅到点触发，不抢手动开关，开机不强制黑屏）
+              </template>
+              <template v-else>
+                按设定时间自动亮屏与息屏；开启后关闭无操作自动息屏
+              </template>
+            </p>
+          </div>
+          <AppleSwitch v-model="draft.screen.schedule_enabled" label="定时开关屏" />
+        </div>
+
+        <template v-if="draft.screen.schedule_enabled">
+          <div class="flex min-h-[58px] flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <span class="text-sm font-medium text-[var(--text-primary)]">定时亮屏时间</span>
+            <div class="flex items-center gap-1.5">
+              <select
+                aria-label="定时亮屏小时"
+                :value="scheduleOnParts[0]"
+                @change="updateSchedulePart('schedule_on_time', 'hour', ($event.target as HTMLSelectElement).value)"
+                class="surface-field tabular-clock h-11 rounded-xl px-3 text-sm font-medium outline-none"
+              >
+                <option v-for="h in hourOptions" :key="h" :value="h">{{ h }} 时</option>
+              </select>
+              <span class="text-sm font-semibold text-[var(--text-muted)]">:</span>
+              <select
+                aria-label="定时亮屏分钟"
+                :value="scheduleOnParts[1]"
+                @change="updateSchedulePart('schedule_on_time', 'minute', ($event.target as HTMLSelectElement).value)"
+                class="surface-field tabular-clock h-11 rounded-xl px-3 text-sm font-medium outline-none"
+              >
+                <option v-for="m in minuteOptions" :key="m" :value="m">{{ m }} 分</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="flex min-h-[58px] flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <span class="text-sm font-medium text-[var(--text-primary)]">定时息屏时间</span>
+            <div class="flex items-center gap-1.5">
+              <select
+                aria-label="定时息屏小时"
+                :value="scheduleOffParts[0]"
+                @change="updateSchedulePart('schedule_off_time', 'hour', ($event.target as HTMLSelectElement).value)"
+                class="surface-field tabular-clock h-11 rounded-xl px-3 text-sm font-medium outline-none"
+              >
+                <option v-for="h in hourOptions" :key="h" :value="h">{{ h }} 时</option>
+              </select>
+              <span class="text-sm font-semibold text-[var(--text-muted)]">:</span>
+              <select
+                aria-label="定时息屏分钟"
+                :value="scheduleOffParts[1]"
+                @change="updateSchedulePart('schedule_off_time', 'minute', ($event.target as HTMLSelectElement).value)"
+                class="surface-field tabular-clock h-11 rounded-xl px-3 text-sm font-medium outline-none"
+              >
+                <option v-for="m in minuteOptions" :key="m" :value="m">{{ m }} 分</option>
+              </select>
+            </div>
+          </div>
+
+          <div
+            v-if="scheduleSameTime"
+            class="px-4 py-2.5 text-xs font-medium text-[var(--signal-warning)]"
+          >
+            亮屏与息屏时间不能相同，请设置不同时间后再保存。
+          </div>
+        </template>
+
+        <div
+          class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3 transition-opacity"
+          :class="draft.screen.schedule_enabled && !scheduleSameTime ? 'opacity-50' : ''"
+        >
+          <div>
             <p class="text-sm font-medium text-[var(--text-primary)]">无操作自动息屏（秒）</p>
-            <p class="text-xs text-[var(--text-muted)]">设为 0 表示常亮不息屏</p>
+            <p class="text-xs text-[var(--text-muted)]">
+              {{
+                draft.screen.schedule_enabled && !scheduleSameTime
+                  ? "已开启定时开关屏，不会无操作自动息屏，仅到定时点息屏"
+                  : "设为 0 表示常亮不息屏"
+              }}
+            </p>
           </div>
           <input
             v-model.number="draft.screen.auto_sleep_seconds"
             type="number"
             min="0"
             step="30"
-            class="surface-field w-24 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none"
+            :disabled="draft.screen.schedule_enabled && !scheduleSameTime"
+            class="surface-field w-24 rounded-xl px-3 py-1.5 text-right text-sm text-[var(--text-primary)] outline-none disabled:cursor-not-allowed"
           />
         </div>
       </div>

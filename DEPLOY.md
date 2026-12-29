@@ -15,7 +15,7 @@
 | 网易云音乐库 `pyncm` | `git+https://github.com/zixing131/pyncm.git` | **Mac 本地打包纯 Python `.whl`（34 KB，`py3-none-any` 跨架构）同步上机**，本地安装，依赖走清华 PyPI |
 | 其余 Python 依赖（FastAPI、`sherpa-onnx`、`numpy` 等） | `pypi.org` | `pip` 全局切清华 PyPI 镜像（含全部 ARM64 `aarch64` 预编译 wheel） |
 | 语音 ONNX 模型（KWS / GTCRN / Silero VAD） | `github.com/k2-fsa/sherpa-onnx/releases` | **直接从 Mac 的 `backend/models/` 精简同步**（排除 25 MB 未用的 fp32 模型，仅同步 ~6 MB） |
-| 前端 Vue 3 SPA | `npmjs.org` + 设备端编译慢 | **Mac 端 `npm run build` 构建后直接同步 `frontend/dist/`**（~74 kB gzip） |
+| 前端 Vue 3 SPA | `npmjs.org` + 设备端编译慢 | **Mac 端 `npm run build` 构建后直接同步 `frontend/dist/`**（当前约 110 kB JS + 15 kB CSS，gzip） |
 
 ---
 
@@ -153,8 +153,9 @@ export THINKSMART_IP=172.16.42.1
 
 # 1. 同步项目源码、预构建前端 frontend/dist、离线包 backend/vendor 与 deploy 模板
 chmod +x deploy/kiosk/launch-sway.sh deploy/kiosk/launch-kiosk.py deploy/kiosk/thinksmart-kiosk.py
-rsync -avz --delete \
+rsync -avz --delay-updates --delete-delay \
   --exclude '.git/' \
+  --exclude 'docs/' \
   --exclude 'backend/.venv/' \
   --exclude 'backend/models/' \
   --exclude 'backend/photos/' \
@@ -264,7 +265,7 @@ bash deploy/scripts/purge-kde-safe.sh
 sudo systemctl reboot
 ```
 
-准备脚本安装文件及权限，保留当前显示管理器；激活脚本先验证配置、Python 环境和后端健康，再试启动 Sway 并确认 Kiosk 窗口已出现。验证失败则恢复原显示管理器和先前运行的传感器服务。只有提示新界面验证完成后才重启。
+准备脚本安装文件及权限，保留当前显示管理器。激活脚本验证配置、Python 环境和后端健康后试启动 Sway，确认 Kiosk 窗口、触摸屏和 `gpio-keys` 全部出现再切换开机入口。验证失败时恢复原显示管理器和先前运行的传感器服务。只有提示新界面验证完成后才重启。
 
 上述脚本完成以下真机必需项：
 1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev,input` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot` 与 `udevadm trigger`（供冷开机输入设备补发），并禁用/屏蔽上游系统级 `screen-wake.service`（防止其绕过后端改写背光导致息屏黑屏常亮）。
@@ -302,10 +303,10 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 * `"kws_running": true`（唤醒词 `"你好小刘"`）
 * `"audio_frontend.input_channels": 2`
 * `"audio_frontend.beamforming_active": true`
-* `"audio_frontend.enc_active": true`（GTCRN 就绪）
+* `audio_frontend.enc_enabled` 应与设备配置一致。未启用 ENC 时 `enc_active: false` 是正常状态；GTCRN 启用且模型加载成功才会报告 active。样例配置默认启用，A53 低负载配置可关闭。
 * `"audio_frontend.vad_backend": "silero_vad"`
 * `amixer -c cd18781y sget 'TX1 Digital'` 与 `amixer -c cd18781y sget 'TX2 Digital'` 均显示 `105`（+21 dB）。后端在采音流打开及音频状态刷新时恢复双麦数字增益，防止初始化后的 0 dB 弱信号无法触发 VAD。
-* `"audio_frontend.aec_enabled": true`、`"audio_frontend.aec_active": true`（内置扬声器参考已正确连接），开启语音打断后 `"audio_frontend.barge_in_active": true`；链路不可用或蓝牙模式时回退原始麦克风。开启唤醒和打断后 `"audio_frontend.quiet_barge_in_active": true`（无播报的思考期可用唤醒词打断）。 `audio_frontend.aec_diagnostics` 提供 AEC 处理块数、对齐次数、回声相关性及处理耗时，播放时输入/输出能量比用于辅助判断实际消除效果。
+* `"audio_frontend.aec_enabled": true`、`"audio_frontend.aec_active": true`（内置扬声器参考已正确连接），开启语音打断后 `"audio_frontend.barge_in_active": true`；链路不可用或蓝牙模式时回退原始麦克风。开启唤醒和打断后 `"audio_frontend.quiet_barge_in_active": true`（无播报的思考期可用唤醒词打断）。 `audio_frontend.aec_diagnostics` 提供处理块数、校准、相关性与耗时。使用内置扬声器播放时，结合播放输入/输出能量和真人识别结果判断消除效果。
 
 ### 3. 真机互动验收
 
@@ -314,11 +315,13 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 - 打开自动亮度，遮挡或照亮传感器，检查系统页光照读数、亮度与手动配置；息屏后背光值为 10，靠近传感器或首次触摸应唤醒。
 - 手机打开页面时，设备息屏计时保持独立。
 - 播放歌曲、按物理音量键，连接并关闭指定蓝牙音箱，检查回落和双麦稳定性。
-- 息屏时喊唤醒词，确认背光恢复并显示对话浮层；测试静默、停止录音、ASR 超时及手动打断。重启后台检查队列、播放模式、进度和登录状态恢复。
+- 息屏时喊唤醒词，确认背光恢复并显示语音胶囊。等待本地应答播完后再讲话，分别验证本地「降低音量」、需要模型处理的问句、静默退出与播报打断。在设置与音乐页重复短按，确认单次触摸只执行一次。
+- 测试 KWS 刚启动时的点麦、从浏览器麦切回本机、听写期间断开手机连接再连回。对照 `/api/voice/status` 的 `capture.queue_drops`、`capture.queue_age_max_ms`、`capture.frame_processing_max_ms` 与 `capture.asr_finalize_ms` 判断延迟出在本机还是识别尾部，并记录测试时的音频输出与 ENC 状态。
+- 重启后台检查队列、播放模式、进度和登录状态恢复。检查网页入口引用的哈希与本次构建一致，确认 `journalctl -u greetd` 及 `/tmp/kiosk.log` 正常。
 - 确认上游 idle-blanker、screen-wake-daemon、vcnl4200-proximity-daemon 与 rotation-daemon 已停用。
 
 ### 4. 日常更新与安全关机提醒
-* **后续代码更新**：在 Mac 端执行 `npm --prefix frontend run build` 后，重跑阶段 2 的第 1 条 `rsync` 命令，再到真机执行 `systemctl --user restart thinksmart-backend.service` 即可（无需重装依赖、无需重新同步模型）。
+* **日常更新**。在开发机执行 `npm --prefix frontend run build`，重跑阶段 2 的第一条同步命令，保留设备上的配置、相册与播放状态。同步完成后在真机执行 `systemctl --user restart thinksmart-backend.service`，等 `/api/health` 返回 `spa_ready: true` 后再刷新前端。Kiosk 脚本或触控配置变化时执行 `sudo systemctl restart greetd`。服务与系统模板变化时按阶段 4 重新应用对应配置，依赖或模型变更时才补同步。
 * **查看后台日志**：`journalctl --user -u thinksmart-backend.service -f`
 * **安全关机（重要）**：ThinkSmart View 无物理电源键，插电执行 `poweroff` 会自动重启。请通过界面「设置 → 系统与电源 → 安全关机」或 SSH 执行 `sudo systemctl halt`，**等待屏幕完全熄灭满 10 秒后再拔除电源**。
 

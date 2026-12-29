@@ -95,6 +95,7 @@ capabilities:
       - "打开蓝牙设置"
     parameters:
       type: object
+      minProperties: 1
       properties:
         tab:
           type: string
@@ -200,6 +201,8 @@ capabilities:
       - "暗一点"
     parameters:
       type: object
+      minProperties: 1
+      maxProperties: 1
       properties:
         percent:
           type: integer
@@ -207,6 +210,8 @@ capabilities:
           maximum: 100
         delta:
           type: integer
+          minimum: -100
+          maximum: 100
           description: "相对增减值，如 +20 或 -20"
     fast_path_rules:
       - pattern: "^(?:把|将)?(?:屏幕)?亮度(?:调|调整|设|设置|调节|降低|提高|调低|调高)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
@@ -252,6 +257,34 @@ capabilities:
         - "^(亮屏|打开屏幕|点亮屏幕|唤醒屏幕|开屏)$"
       args: {}
 
+  - id: display_set_schedule
+    module: appearance
+    title: "设置定时开关屏"
+    ui_sync: "设置 → 外观与显示 → 定时开关屏"
+    enabled_when: always
+    description: "开启或关闭定时开关屏，并可设置每日自动亮屏时间（on_time，24小时制 HH:MM）和自动息屏时间（off_time，24小时制 HH:MM）。开启后自动关闭无操作息屏，仅到定时点息屏。"
+    examples:
+      - "开启定时开关屏"
+      - "关闭定时开关屏"
+      - "设置每天早上7点半亮屏晚上11点息屏"
+    parameters:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: "是否开启定时开关屏"
+        on_time:
+          type: string
+          description: "每日自动亮屏时间（HH:MM，如 07:30）"
+        off_time:
+          type: string
+          description: "每日自动息屏时间（HH:MM，如 23:00）"
+    fast_path_rules:
+      - pattern: "^(开启|打开)定时开关屏$"
+        args: { enabled: true }
+      - pattern: "^(关闭|关掉)定时开关屏$"
+        args: { enabled: false }
+
   # ----------------------------------------------------------------------------
   # 3. 声音与蓝牙音箱
   # ----------------------------------------------------------------------------
@@ -267,6 +300,8 @@ capabilities:
       - "小声一点"
     parameters:
       type: object
+      minProperties: 1
+      maxProperties: 1
       properties:
         percent:
           type: integer
@@ -274,6 +309,8 @@ capabilities:
           maximum: 100
         delta:
           type: integer
+          minimum: -100
+          maximum: 100
           description: "相对增减值，如 +15 或 -15"
     fast_path_rules:
       - pattern: "^(?:把|将)?(?:音量|声音)(?:调|调整|设|设置|调节|降低|提高|调低|调高|调小|调大)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"

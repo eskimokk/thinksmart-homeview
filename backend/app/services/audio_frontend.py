@@ -135,6 +135,8 @@ class SoftFarFieldAGC:
 class DualMicBeamformer:
     """2-channel GCC-PHAT DOA lock + integer/phase-shift Delay-and-Sum + gentle STFT coherence post-filter."""
 
+    MIN_ALIGNED_CORRELATION = 0.30
+
     def __init__(
         self,
         sample_rate: int = SAMPLE_RATE,
@@ -226,9 +228,19 @@ class DualMicBeamformer:
                 shift_interp += 0.5 * (y0 - y2) / denom
 
         delay_samples = float(np.clip(shift_interp / interp, -self.max_tau_samples, self.max_tau_samples))
+        # PHAT normalizes away spectral magnitude, so diffuse noise can still produce a sharp peak.
+        # Validate the peak against the original mic signals at the nearest sample delay.
+        shift = round(delay_samples)
+        if shift > 0:
+            x0, x1 = x0[:-shift], x1[shift:]
+        elif shift < 0:
+            x0, x1 = x0[-shift:], x1[:shift]
+        correlation = float(np.dot(x0, x1) / (np.linalg.norm(x0) * np.linalg.norm(x1) + 1e-12))
+        if correlation < self.MIN_ALIGNED_CORRELATION:
+            return 0.0, 0.0
         return delay_samples, confidence
 
-    def lock_doa(self, audio_2ch: np.ndarray, min_confidence: float = 2.2) -> dict[str, float]:
+    def lock_doa(self, audio_2ch: np.ndarray, min_confidence: float = 1.4) -> dict[str, float]:
         """Lock speaker direction from the wake-word 2ch ring buffer snapshot."""
         delay, conf = self.estimate_tdoa_gcc_phat(audio_2ch, interp=4)
         self.last_confidence = conf
@@ -387,7 +399,7 @@ class FarFieldVAD:
                     model=str(self._model_path),
                     threshold=threshold,
                     min_silence_duration=0.15,
-                    min_speech_duration=0.10,
+                    min_speech_duration=0.064,  # two 32 ms windows for short commands
                     window_size=self.WINDOW_SAMPLES,
                 ),
                 sample_rate=SAMPLE_RATE,

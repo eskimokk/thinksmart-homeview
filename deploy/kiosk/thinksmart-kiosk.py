@@ -77,6 +77,14 @@ class KioskApp(Gtk.Application):
         self._heartbeat_file = Path(heartbeat) if heartbeat else None
 
     def do_activate(self) -> None:
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            # On the 8" 1280x800 (~189 PPI) ft5x06 touchscreen (fuzz=0), GTK4's
+            # default 8px (~1mm) drag threshold turns casual fingertip taps into
+            # cancelled drags in WebKitGTK. Raise it to ~3mm touch slop.
+            gtk_settings.set_property("gtk-dnd-drag-threshold", 24)
+            gtk_settings.set_property("gtk-double-click-distance", 16)
+
         win = Gtk.ApplicationWindow(application=self)
         win.set_title("ThinkSmart HomeView")
         win.set_decorated(False)
@@ -121,6 +129,7 @@ class KioskApp(Gtk.Application):
         settings.set_media_playback_requires_user_gesture(False)
         settings.set_enable_back_forward_navigation_gestures(False)
 
+        webview.set_has_tooltip(False)
         webview.connect("context-menu", lambda *_args: True)
         webview.connect("permission-request", self._on_permission_request)
         webview.connect("load-failed", self._on_load_failed)

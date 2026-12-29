@@ -63,7 +63,7 @@ async def health():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    if not await ws_hub.connect(ws):
+    if not await ws_hub.connect(ws, voice_epoch=voice_listener.turn_epoch):
         return
     try:
         while True:

@@ -1,22 +1,36 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { CloudSun, Disc3, Keyboard, Mic, Pin, Radio, Send, Sparkles, Square, Sun, Volume2, X } from "lucide-vue-next";
-import { apiPost, apiUpload } from "../api/client";
+import { apiPost, apiUpload, type VoiceCommandResult } from "../api/client";
+import { encodeWav16k } from "../utils/voicePcm";
 import { useAppStore } from "../stores/app";
+import HalftoneGlow from "./HalftoneGlow.vue";
+import SiriAuroraRibbon from "./SiriAuroraRibbon.vue";
 
 const store = useAppStore();
 const input = ref("");
+const stopError = ref("");
 const recordingMode = ref<"none" | "browser" | "device">("none");
 const audioLevel = ref(0);
 const showControls = ref(false);
 const stageInsets = ref({ left: 0, right: 0 });
 let sessionGen = 0;
+let scrimGuardUntil = 0;
+let scrimPointerDown = false;
+let activeDeviceListenPromise: Promise<void> | null = null;
+let stoppingForCommand = false;
+
+const isFullBleedPhoto = computed(
+  () => store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame",
+);
+
+const glassTone = computed<"media" | "theme">(() =>
+  isFullBleedPhoto.value || store.vinylPlayerOpen ? "media" : "theme",
+);
 
 async function syncStageInsets() {
   await nextTick();
-  const isFullBleedPhoto =
-    store.activeTab === "standby" && store.config.ui.standby_mode === "photo_frame";
-  if (store.vinylPlayerOpen || isFullBleedPhoto) {
+  if (store.vinylPlayerOpen || isFullBleedPhoto.value) {
     stageInsets.value = { left: 0, right: 0 };
     return;
   }
@@ -146,15 +160,25 @@ const orbScaleStyle = computed(() => {
   return { transform: `scale(${s.toFixed(3)})` };
 });
 
-// Hands-free wake stays ultra-minimal; manual click on sidebar Mic opens compact controls.
+// Unified wake & manual-tap UX: always start compact; user can tap Keyboard anytime.
 watch(
   () => store.voice.visible,
   (visible) => {
     if (visible) {
+      scrimGuardUntil = performance.now() + 400;
+      scrimPointerDown = false;
       void syncStageInsets();
-      showControls.value = store.voice.state === "listening" && !store.voice.text && recordingMode.value === "none";
-    } else {
-      showControls.value = false;
+    }
+    showControls.value = false;
+    stopError.value = "";
+  },
+);
+
+watch(
+  () => store.voiceManualListenSeq,
+  (seq) => {
+    if (seq > 0 && recordingMode.value !== "device") {
+      void triggerDeviceMic();
     }
   },
 );
@@ -190,6 +214,7 @@ let audioCtx: AudioContext | null = null;
 let workletNode: AudioWorkletNode | null = null;
 let silentGain: GainNode | null = null;
 let pcmChunks: Float32Array[] = [];
+let browserClientTurnId: string | null = null;
 let speechDetected = false;
 let silenceMs = 0;
 let elapsedMs = 0;
@@ -221,43 +246,6 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor("thinksmart-pcm-capture", PcmCaptureProcessor);
 `;
 
-function encodeWav16k(samples: Float32Array, inputSampleRate: number): Blob {
-  const targetRate = 16000;
-  const ratio = inputSampleRate / targetRate;
-  const outLength = Math.max(1, Math.floor(samples.length / ratio));
-  const buffer = new ArrayBuffer(44 + outLength * 2);
-  const view = new DataView(buffer);
-
-  const writeStr = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i += 1) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + outLength * 2, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, targetRate, true);
-  view.setUint32(28, targetRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, outLength * 2, true);
-
-  let offset = 44;
-  for (let i = 0; i < outLength; i += 1) {
-    const idx = Math.min(samples.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, samples[idx]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    offset += 2;
-  }
-  return new Blob([buffer], { type: "audio/wav" });
-}
-
 function cleanupBrowserMic() {
   if (workletNode) {
     workletNode.port.onmessage = null;
@@ -277,11 +265,17 @@ async function finishBrowserRecording(sendAudio: boolean) {
   const gen = sessionGen;
   const sampleRate = audioCtx?.sampleRate || 48000;
   const chunks = pcmChunks;
+  const cid = browserClientTurnId;
+  browserClientTurnId = null;
   pcmChunks = [];
   recordingMode.value = "none";
   cleanupBrowserMic();
 
-  if (!sendAudio || !chunks.length) return;
+  if (!sendAudio || !cid) return;
+  if (!chunks.length) {
+    store.dismissVoiceTurnIfActive({ client_turn_id: cid });
+    return;
+  }
 
   const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
   const merged = new Float32Array(totalLen);
@@ -292,36 +286,18 @@ async function finishBrowserRecording(sendAudio: boolean) {
   }
 
   const wavBlob = encodeWav16k(merged, sampleRate);
-  store.setVoiceState({ state: "thinking", text: "正在上传并语音识别…" });
+  store.setVoiceState({ state: "thinking", text: "正在上传并语音识别…", client_turn_id: cid });
 
   try {
     const form = new FormData();
     form.append("file", wavBlob, "voice.wav");
-    const data = await apiUpload<{
-      silent_dismiss?: boolean;
-      text?: string;
-      reply?: string;
-      actions?: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
-    }>("/api/voice/audio", form, 140000);
+    form.append("client_turn_id", cid);
+    const data = await apiUpload<VoiceCommandResult>("/api/voice/audio", form, 140000);
     if (gen !== sessionGen) return;
-    if (data.silent_dismiss) {
-      store.closeVoiceOverlay();
-      return;
-    }
-    store.setVoiceState({
-      state: "done",
-      text: data.text || "",
-      reply: data.reply || "已完成。",
-      actions: data.actions || [],
-    });
-    await store.refreshSystemInfo();
+    if (store.applyVoiceResult(data, cid)) await store.refreshSystemInfo();
   } catch (err) {
     if (gen !== sessionGen) return;
-    store.setVoiceState({
-      state: "done",
-      text: "",
-      reply: err instanceof Error ? err.message : "上传语音失败",
-    });
+    store.applyVoiceRequestError(cid, err, "上传语音失败");
   }
 }
 
@@ -331,10 +307,14 @@ async function toggleBrowserMic() {
     return;
   }
   const gen = ++sessionGen;
-  if (recordingMode.value === "device") {
-    await apiPost("/api/voice/listen/stop").catch(() => {});
+  if (recordingMode.value === "device" || store.voice.state === "listening") {
+    const stopped = await stopActiveCaptureForCommand();
     if (gen !== sessionGen) return;
-    recordingMode.value = "none";
+    if (!stopped.ok) {
+      stopError.value = stopped.error || "麦克风仍在录音中，暂无法切换浏览器麦，请重试";
+      showControls.value = true;
+      return;
+    }
   }
 
   let stream: MediaStream | null = null;
@@ -370,7 +350,10 @@ async function toggleBrowserMic() {
     recordingMode.value = "browser";
     showControls.value = false;
 
-    store.setVoiceState({ state: "listening", text: "请说话（说完自动停顿识别）…" });
+    browserClientTurnId = store.nextClientTurnId();
+    store.setVoiceState({
+      state: "listening", text: "请说话（说完自动停顿识别）…", client_turn_id: browserClientTurnId,
+    });
 
     const sampleRate = audioCtx.sampleRate;
     workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
@@ -417,10 +400,90 @@ async function toggleBrowserMic() {
   }
 }
 
-async function triggerDeviceMic() {
-  if (recordingMode.value === "device") {
-    await apiPost("/api/voice/listen/stop").catch(() => {});
+function buildCurrentStopBody(): {
+  turn_id?: number;
+  turn_epoch?: string;
+  client_turn_id?: string;
+} | undefined {
+  const body: { turn_id?: number; turn_epoch?: string; client_turn_id?: string } = {};
+  if (typeof store.voice.turn_id === "number") body.turn_id = store.voice.turn_id;
+  if (store.voice.turn_epoch) body.turn_epoch = store.voice.turn_epoch;
+  if (store.voice.client_turn_id) body.client_turn_id = store.voice.client_turn_id;
+  return Object.keys(body).length ? body : undefined;
+}
+
+async function stopActiveCaptureForCommand(): Promise<{ ok: boolean; error?: string }> {
+  if (recordingMode.value === "browser") {
+    await finishBrowserRecording(false);
+    return { ok: true };
+  }
+  const shouldStopDevice = recordingMode.value === "device" || store.voice.state === "listening";
+  const pendingListen = activeDeviceListenPromise;
+  if (!shouldStopDevice && !pendingListen) {
+    return { ok: true };
+  }
+
+  const stopBody = buildCurrentStopBody();
+  stoppingForCommand = true;
+  try {
+    try {
+      const res = await apiPost<{
+        ok?: boolean;
+        listening?: boolean;
+        released?: boolean;
+        superseded?: boolean;
+        error?: string;
+      }>("/api/voice/listen/stop", stopBody);
+      if (res.ok === false || res.listening === true || res.released === false || res.superseded === true) {
+        return {
+          ok: false,
+          error:
+            res.error ||
+            (res.superseded ? "新一轮语音已接管，请稍后再发送文字指令" : "麦克风仍在录音中，暂无法发送文字指令，请重试"),
+        };
+      }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : "停止录音失败，请重试" };
+    }
+
     recordingMode.value = "none";
+    if (pendingListen) {
+      let released = false;
+      await Promise.race([
+        pendingListen.catch(() => {}).then(() => {
+          released = true;
+        }),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+      ]);
+      if (!released) {
+        return { ok: false, error: "等待录音结束超时，请重试" };
+      }
+    }
+    return { ok: true };
+  } finally {
+    stoppingForCommand = false;
+  }
+}
+
+async function stopRemoteVoiceSession(stopBody?: {
+  turn_id?: number;
+  turn_epoch?: string;
+  client_turn_id?: string;
+}): Promise<void> {
+  if (recordingMode.value === "browser") {
+    await finishBrowserRecording(false);
+  }
+  recordingMode.value = "none";
+  await apiPost("/api/voice/listen/stop", stopBody).catch(() => {});
+}
+
+async function triggerDeviceMic() {
+  stopError.value = "";
+  if (recordingMode.value === "device") {
+    const stopBody = buildCurrentStopBody();
+    sessionGen += 1;
+    void stopRemoteVoiceSession(stopBody);
+    store.closeVoiceOverlay();
     return;
   }
   if (recordingMode.value === "browser") {
@@ -428,31 +491,43 @@ async function triggerDeviceMic() {
   }
 
   const gen = ++sessionGen;
+  const cid = store.consumePendingManualClientTurnId();
   recordingMode.value = "device";
   showControls.value = false;
-  store.setVoiceState({ state: "listening", text: "请说话…" });
-  try {
-    const res = await apiPost<{ ok?: boolean; error?: string; interrupted?: boolean; silent_dismiss?: boolean }>("/api/voice/listen/start");
-    if (gen !== sessionGen) return;
-    if (res.ok === false && res.error && !res.interrupted && !res.silent_dismiss) {
-      store.setVoiceState({ state: "done", reply: res.error });
+  store.setVoiceState({ state: "listening", text: "请说话…", client_turn_id: cid });
+
+  let run: Promise<void> | null = null;
+  run = (async () => {
+    try {
+      const res = await apiPost<VoiceCommandResult>("/api/voice/listen/start", { client_turn_id: cid });
+      if (gen !== sessionGen) return;
+      if (store.applyVoiceResult(res, cid, { keepOpenOnDismiss: stoppingForCommand })) {
+        await store.refreshSystemInfo();
+      }
+    } catch (err) {
+      if (gen !== sessionGen) return;
+      store.applyVoiceRequestError(cid, err, "录音失败");
+    } finally {
+      if (gen === sessionGen) recordingMode.value = "none";
+      if (activeDeviceListenPromise === run) activeDeviceListenPromise = null;
     }
-  } catch (err) {
-    if (gen !== sessionGen) return;
-    store.setVoiceState({ state: "done", reply: err instanceof Error ? err.message : "录音失败" });
-  } finally {
-    if (gen === sessionGen) recordingMode.value = "none";
-  }
+  })();
+
+  activeDeviceListenPromise = run;
+  await run;
 }
 
 function handleOrbTap() {
+  stopError.value = "";
   if (recordingMode.value === "browser") {
     void finishBrowserRecording(true);
     return;
   }
-  if (recordingMode.value === "device" || store.voice.state === "listening") {
-    void apiPost("/api/voice/listen/stop").catch(() => {});
-    recordingMode.value = "none";
+  if (recordingMode.value === "device" || store.voice.state === "listening" || store.voice.state === "thinking") {
+    const stopBody = buildCurrentStopBody();
+    sessionGen += 1;
+    void stopRemoteVoiceSession(stopBody);
+    store.closeVoiceOverlay();
     return;
   }
   if (isDone.value) {
@@ -460,22 +535,46 @@ function handleOrbTap() {
   }
 }
 
+function handleScrimPointerDown() {
+  scrimPointerDown = true;
+}
+
+function handleScrimClick(event: MouseEvent) {
+  const fromGenuinePointer = scrimPointerDown;
+  scrimPointerDown = false;
+  // Block only stray ghost clicks without a pointerdown on the scrim during opening;
+  // genuine taps/clicks anywhere on the scrim (or keyboard detail===0) always dismiss immediately.
+  if (!fromGenuinePointer && event.detail !== 0 && performance.now() < scrimGuardUntil) return;
+  handleClose();
+}
+
 async function submitCommand(text?: string) {
-  const cmd = (text ?? input.value).trim();
+  const fromInput = text === undefined;
+  const rawSnapshot = fromInput ? input.value : "";
+  const cmd = (text ?? rawSnapshot).trim();
   if (!cmd) return;
-  input.value = "";
+  stopError.value = "";
+  const beforeGen = sessionGen;
+  const stopped = await stopActiveCaptureForCommand();
+  if (beforeGen !== sessionGen) return;
+  if (!stopped.ok) {
+    stopError.value = stopped.error || "停止录音失败，请重试";
+    showControls.value = true;
+    return;
+  }
+  sessionGen += 1;
+  if (fromInput && input.value === rawSnapshot) {
+    input.value = "";
+  }
   showControls.value = false;
   await store.sendVoiceText(cmd);
 }
 
 function handleClose() {
+  const stopBody = buildCurrentStopBody();
   sessionGen += 1;
-  if (recordingMode.value === "browser") {
-    void finishBrowserRecording(false);
-  } else {
-    void apiPost("/api/voice/listen/stop").catch(() => {});
-    recordingMode.value = "none";
-  }
+  stopError.value = "";
+  void stopRemoteVoiceSession(stopBody);
   store.closeVoiceOverlay();
 }
 
@@ -494,182 +593,206 @@ onUnmounted(() => {
   <Transition name="siri-overlay">
     <div
       v-if="store.voice.visible && store.screenOn"
-      class="siri-stage fixed inset-0 z-40 flex flex-col justify-start"
+      class="siri-stage fixed inset-0 z-40 flex flex-col justify-start overflow-hidden"
       :data-phase="siriPhase"
+      :data-glass-tone="glassTone"
+      role="dialog"
+      aria-label="语音助手"
     >
-      <!-- Transparent tap-outside scrim to dismiss (no distracting screen-edge marquee) -->
-      <div class="siri-scrim absolute inset-0" @click="handleClose" />
+      <!-- Subtle tap-outside scrim to dismiss -->
+      <div
+        class="siri-scrim absolute inset-0"
+        data-ghost-click-guard
+        @pointerdown.passive="handleScrimPointerDown"
+        @click="handleScrimClick"
+      />
 
-      <!-- Align top capsule horizontally to the active <main> content area (auto-accounts for left NavRail & any future right sidebar) -->
+      <!-- Align top capsule horizontally to the active <main> content area (auto-accounts for left NavRail & right HA rail) -->
       <div class="pointer-events-none relative z-10 flex w-full justify-center" :style="stageSlotStyle">
-        <!-- Floating Top-Center Liquid Glass Siri Capsule -->
+        <!-- Floating Top-Center Aurora Ribbon + Smoked Liquid Glass Capsule -->
         <div
-          class="pointer-events-auto relative mt-4 px-3 transition-all duration-200 sm:mt-6"
-          :class="showControls ? 'w-full max-w-[min(94%,680px)]' : 'w-fit min-w-0 max-w-full sm:min-w-[290px] sm:max-w-[min(90%,640px)]'"
+          class="siri-capsule-stage pointer-events-none relative mt-5 flex flex-col items-center px-3 transition-all duration-200 sm:mt-7"
+          :class="showControls ? 'w-full max-w-[min(94%,680px)]' : 'w-fit min-w-0 max-w-full sm:min-w-[340px] sm:max-w-[min(90%,640px)]'"
         >
-        <div class="siri-capsule-halo pointer-events-none" aria-hidden="true" />
+          <!-- Flowing WebGL/Canvas Neon Aurora Silk Ribbons behind the smoked glass capsule -->
+          <div class="siri-aurora-backdrop pointer-events-none" aria-hidden="true">
+            <SiriAuroraRibbon :phase="siriPhase" :audio-level="audioLevel" />
+          </div>
 
-        <div
-          class="siri-glass-shell relative overflow-hidden text-white"
-          :class="showControls || isDone ? 'rounded-[32px] px-5 py-3.5' : 'rounded-full py-2.5 pr-4 pl-3'"
-        >
-          <div class="siri-glass-specular pointer-events-none" aria-hidden="true" />
+          <div
+            class="siri-glass-shell pointer-events-auto relative w-full overflow-hidden"
+            :class="showControls || isDone ? 'rounded-[30px] px-4 py-3.5' : 'rounded-full py-2.5 pr-3.5 pl-3'"
+          >
+            <div class="siri-glass-specular pointer-events-none" aria-hidden="true" />
+            <div class="siri-glass-bottom-rim pointer-events-none" aria-hidden="true" />
 
-          <!-- Minimal Main Row: Living Siri Liquid Glass Orb + Single Clean Line + Wave/Dots + Dismiss -->
-          <div class="relative z-10 flex items-center gap-3.5">
-            <!-- Showstopper Siri AI Liquid Glass Orb -->
-            <button
-              type="button"
-              @click="handleOrbTap"
-              :title="isActiveListening ? '轻触停止' : '轻触继续说话'"
-              class="siri-orb-wrap relative flex h-[60px] w-[60px] shrink-0 items-center justify-center rounded-full active:scale-95"
-              :style="orbScaleStyle"
-            >
-              <span class="siri-orb-aura" aria-hidden="true" />
-              <span class="siri-orb-ring" aria-hidden="true" />
-              <span class="siri-orb-core" aria-hidden="true">
-                <span class="siri-orb-ribbon siri-orb-ribbon-1" />
-                <span class="siri-orb-ribbon siri-orb-ribbon-2" />
-                <span class="siri-orb-ribbon siri-orb-ribbon-3" />
-                <span class="siri-orb-ribbon siri-orb-ribbon-4" />
-                <span class="siri-orb-heart" />
-                <span class="siri-orb-caustic" />
-                <span class="siri-orb-gloss" />
-              </span>
-              <Sparkles
-                v-if="isThinking"
-                :size="20"
-                class="pointer-events-none absolute z-10 text-white"
-              />
-            </button>
-
-            <!-- Single Clean Text Line + Optional Compact Snippet Chip (tap in done state to pin) -->
-            <div class="min-w-0 flex-1" @click="isDone && store.pauseVoiceAutoHide()">
-              <p
-                class="leading-snug font-medium tracking-tight"
-                :class="[
-                  isDone ? 'line-clamp-3 text-base text-white/95' : 'line-clamp-2 text-lg',
-                  isGenericListening ? 'text-white/75' : 'text-white',
-                ]"
+            <!-- Minimal Main Row: Halftone-Lit Voice Focus Button + Single Clean Line + 44px Controls -->
+            <div class="relative z-10 flex items-center gap-3.5">
+              <!-- Focal Voice Trigger with Signature Radial Halftone Dot-Matrix Specular Glow -->
+              <button
+                type="button"
+                @click="handleOrbTap"
+                :title="isActiveListening ? '轻触停止' : '轻触继续说话'"
+                :aria-label="isActiveListening ? '停止聆听' : '继续说话'"
+                class="siri-focus-btn relative flex h-[54px] w-[54px] shrink-0 items-center justify-center rounded-full active:scale-95"
+                :style="orbScaleStyle"
               >
-                {{ primaryText }}
-              </p>
-              <div v-if="resultSnippet || store.voicePinned" class="mt-1.5 flex max-w-full flex-wrap items-center gap-2">
+                <HalftoneGlow :size="112" pulse />
+
+                <!-- Crisp Monochrome Center Icon (Symmetrical Optical Voice Bars / Sparkles / Mic) -->
                 <span
-                  v-if="resultSnippet"
-                  class="inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-full bg-white/12 px-2.5 py-0.5 text-xs font-medium text-white/90"
+                  v-if="isActiveListening"
+                  class="siri-wave relative z-10 flex h-6 items-center gap-[3.5px]"
+                  aria-hidden="true"
                 >
-                  <CloudSun v-if="resultSnippet.kind === 'weather'" :size="13" class="shrink-0 text-sky-300" />
-                  <Disc3 v-else-if="resultSnippet.kind === 'music'" :size="13" class="shrink-0 text-rose-300" />
-                  <Volume2 v-else-if="resultSnippet.kind === 'volume'" :size="13" class="shrink-0 text-emerald-300" />
-                  <Sun v-else :size="13" class="shrink-0 text-amber-300" />
-                  <span class="min-w-0 truncate">{{ resultSnippet.label }}</span>
+                  <span class="siri-wave-bar siri-wave-bar-1" />
+                  <span class="siri-wave-bar siri-wave-bar-2" />
+                  <span class="siri-wave-bar siri-wave-bar-3" />
+                  <span class="siri-wave-bar siri-wave-bar-4" />
+                  <span class="siri-wave-bar siri-wave-bar-5" />
                 </span>
-                <span
-                  v-if="store.voicePinned"
-                  class="inline-flex shrink-0 items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[12px] text-white/70"
+                <Sparkles
+                  v-else-if="isThinking"
+                  :size="22"
+                  class="siri-thinking-spark relative z-10 text-white"
+                />
+                <Mic
+                  v-else
+                  :size="21"
+                  class="relative z-10 text-white/95"
+                />
+              </button>
+
+              <!-- Single Clean Text Line + Optional Compact Result Snippet (tap in done state to pin) -->
+              <div class="min-w-0 flex-1" aria-live="polite" @click="isDone && store.pauseVoiceAutoHide()">
+                <p
+                  class="leading-snug font-medium tracking-tight"
+                  :class="[
+                    isDone ? 'line-clamp-3 text-base' : 'line-clamp-2 text-[17px]',
+                    isGenericListening ? 'siri-text-muted' : 'siri-text-primary',
+                  ]"
                 >
-                  <Pin :size="11" />
-                  <span>已固定</span>
-                </span>
+                  {{ primaryText }}
+                </p>
+                <div v-if="resultSnippet || store.voicePinned" class="mt-1.5 flex max-w-full flex-wrap items-center gap-2">
+                  <span
+                    v-if="resultSnippet"
+                    class="siri-snippet-chip inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-full px-2.5 py-0.5 text-xs font-medium"
+                  >
+                    <CloudSun v-if="resultSnippet.kind === 'weather'" :size="14" class="siri-snippet-weather shrink-0" />
+                    <Disc3 v-else-if="resultSnippet.kind === 'music'" :size="14" class="siri-snippet-music shrink-0" />
+                    <Volume2 v-else-if="resultSnippet.kind === 'volume'" :size="14" class="siri-snippet-volume shrink-0" />
+                    <Sun v-else :size="14" class="siri-snippet-brightness shrink-0" />
+                    <span class="min-w-0 truncate">{{ resultSnippet.label }}</span>
+                  </span>
+                  <span
+                    v-if="store.voicePinned"
+                    class="siri-pin-chip inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[12px]"
+                  >
+                    <Pin :size="11" />
+                    <span>已固定</span>
+                  </span>
+                </div>
               </div>
-            </div>
 
-            <!-- Live Listening Waveform or Thinking Shimmer Dots -->
-            <div v-if="isActiveListening" class="siri-wave flex h-5 shrink-0 items-center gap-[3px] pr-1" aria-hidden="true">
-              <span class="siri-wave-bar siri-wave-bar-1" />
-              <span class="siri-wave-bar siri-wave-bar-2" />
-              <span class="siri-wave-bar siri-wave-bar-3" />
-              <span class="siri-wave-bar siri-wave-bar-4" />
-              <span class="siri-wave-bar siri-wave-bar-5" />
-            </div>
+              <!-- Subtle Thinking Shimmer Dots -->
+              <div v-if="isThinking" class="siri-thinking-dots flex shrink-0 items-center gap-1.5 pr-1" aria-hidden="true">
+                <span class="siri-think-dot siri-think-dot-1" />
+                <span class="siri-think-dot siri-think-dot-2" />
+                <span class="siri-think-dot siri-think-dot-3" />
+              </div>
 
-            <div v-else-if="isThinking" class="siri-thinking-dots flex shrink-0 items-center gap-1.5 pr-1" aria-hidden="true">
-              <span class="siri-think-dot siri-think-dot-1" />
-              <span class="siri-think-dot siri-think-dot-2" />
-              <span class="siri-think-dot siri-think-dot-3" />
-            </div>
-
-            <!-- Subtle Keyboard Toggle (always reachable unless thinking) + Close -->
-            <button
-              v-if="!isThinking"
-              type="button"
-              @click="showControls = !showControls"
-              :title="showControls ? '收起快捷控制' : '展开快捷指令与键盘'"
-              class="siri-icon-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
-              :class="showControls ? 'siri-icon-btn-active' : ''"
-            >
-              <Keyboard :size="17" />
-            </button>
-            <button
-              type="button"
-              @click="handleClose"
-              title="关闭"
-              class="siri-icon-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full active:scale-95"
-            >
-              <X :size="17" />
-            </button>
-          </div>
-
-          <!-- Live Browser Audio Level Ribbon -->
-          <div v-if="recordingMode === 'browser'" class="relative z-10 mt-3 h-1 w-full overflow-hidden rounded-full bg-white/10">
-            <div
-              class="siri-level-fill h-full rounded-full transition-transform duration-75"
-              :style="{ transform: `scaleX(${Math.max(0.06, audioLevel)})` }"
-            />
-          </div>
-
-          <!-- Expandable Compact Controls (Only shown when manually opened via sidebar Mic) -->
-          <div v-if="showControls" class="relative z-10 mt-3.5 space-y-2.5 border-t border-white/12 pt-3.5">
-            <div class="flex flex-wrap items-center gap-2">
+              <!-- 44x44 Touch Targets: Smoked Glass Keyboard Toggle + Close -->
               <button
+                v-if="!isThinking"
                 type="button"
-                @click="triggerDeviceMic"
-                class="siri-primary-btn flex h-10 items-center gap-2 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+                @click="showControls = !showControls"
+                :title="showControls ? '收起快捷控制' : '展开快捷指令与键盘'"
+                :aria-label="showControls ? '收起快捷控制' : '展开快捷指令与键盘'"
+                :aria-expanded="showControls"
+                class="siri-icon-btn relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-95"
+                :class="showControls ? 'siri-icon-btn-active' : ''"
               >
-                <Square v-if="recordingMode === 'device'" :size="13" class="fill-current" />
-                <Radio v-else :size="15" />
-                <span>{{ recordingMode === "device" ? "停止录音" : "本机说话" }}</span>
+                <Keyboard :size="19" class="relative z-10" />
               </button>
-
               <button
                 type="button"
-                @click="toggleBrowserMic"
-                class="siri-chip-btn flex h-10 items-center gap-2 rounded-full px-3.5 text-xs font-medium text-white/90 active:scale-95"
+                @click="handleClose"
+                title="关闭"
+                aria-label="关闭语音助手"
+                class="siri-icon-btn flex h-11 w-11 shrink-0 items-center justify-center rounded-full active:scale-95"
               >
-                <Square v-if="recordingMode === 'browser'" :size="13" class="fill-current text-[#ff5a8a]" />
-                <Mic v-else :size="14" />
-                <span>{{ recordingMode === "browser" ? "停止并识别" : "浏览器麦" }}</span>
-              </button>
-
-              <button
-                v-for="chip in quickChips"
-                :key="chip"
-                type="button"
-                @click="submitCommand(chip)"
-                class="siri-chip-btn rounded-full px-3 py-1.5 text-xs font-medium text-white/85 active:scale-95"
-              >
-                {{ chip }}
+                <X :size="19" />
               </button>
             </div>
 
-            <form class="flex gap-2" @submit.prevent="submitCommand()">
-              <input
-                v-model="input"
-                type="text"
-                placeholder="输入指令…"
-                class="siri-text-input h-10 flex-1 rounded-full px-4 text-sm text-white placeholder-white/45 outline-none"
+            <!-- Live Browser Audio Level Ribbon -->
+            <div v-if="recordingMode === 'browser'" class="siri-level-track relative z-10 mt-3 h-1 w-full overflow-hidden rounded-full">
+              <div
+                class="siri-level-fill h-full rounded-full transition-transform duration-75"
+                :style="{ transform: `scaleX(${Math.max(0.06, audioLevel)})` }"
               />
-              <button
-                type="submit"
-                class="siri-primary-btn flex h-10 items-center gap-1.5 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+            </div>
+
+            <!-- Expandable Compact Controls (Only shown when manually expanded via Keyboard button) -->
+            <div v-if="showControls" class="siri-controls-divider relative z-10 mt-3.5 space-y-3 border-t pt-3.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  @click="triggerDeviceMic"
+                  class="siri-primary-btn flex h-11 items-center gap-2 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+                >
+                  <Square v-if="recordingMode === 'device'" :size="13" class="fill-current" />
+                  <Radio v-else :size="15" />
+                  <span>{{ recordingMode === "device" ? "停止录音" : "本机说话" }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  @click="toggleBrowserMic"
+                  class="siri-chip-btn flex h-11 items-center gap-2 rounded-full px-4 text-xs font-medium active:scale-95"
+                >
+                  <Square v-if="recordingMode === 'browser'" :size="13" class="fill-current text-[var(--siri-active-ink)]" />
+                  <Mic v-else :size="15" />
+                  <span>{{ recordingMode === "browser" ? "停止并识别" : "浏览器麦" }}</span>
+                </button>
+
+                <button
+                  v-for="chip in quickChips"
+                  :key="chip"
+                  type="button"
+                  @click="submitCommand(chip)"
+                  class="siri-chip-btn flex min-h-[40px] items-center rounded-full px-3.5 py-2 text-xs font-medium active:scale-95"
+                >
+                  {{ chip }}
+                </button>
+              </div>
+
+              <form class="flex gap-2" @submit.prevent="submitCommand()">
+                <input
+                  v-model="input"
+                  type="text"
+                  placeholder="输入指令…"
+                  aria-label="输入语音指令"
+                  class="siri-text-input h-11 flex-1 rounded-full px-4 text-sm outline-none"
+                />
+                <button
+                  type="submit"
+                  class="siri-primary-btn flex h-11 items-center gap-1.5 rounded-full px-4 text-xs font-semibold text-white active:scale-95"
+                >
+                  <Send :size="14" />
+                  <span>发送</span>
+                </button>
+              </form>
+              <p
+                v-if="stopError"
+                role="alert"
+                class="text-xs font-medium text-[var(--siri-active-ink)]"
               >
-                <Send :size="14" />
-                <span>发送</span>
-              </button>
-            </form>
+                {{ stopError }}
+              </p>
+            </div>
           </div>
-        </div>
         </div>
       </div>
     </div>

@@ -17,13 +17,12 @@ import {
   WifiOff,
 } from "lucide-vue-next";
 import type { HaEntity } from "../api/client";
+import HalftoneGlow from "../components/HalftoneGlow.vue";
 import VinylDisc from "../components/VinylDisc.vue";
 import PhotoFrameCanvas from "../components/PhotoFrameCanvas.vue";
-import { usePlayerControls } from "../composables/usePlayerControls";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
-const { progressPct } = usePlayerControls();
 const showForecast = ref(false);
 
 const clockNow = computed(() =>
@@ -57,6 +56,7 @@ const dateStr = computed(() => {
 
 const showHaPanel = computed(() => store.haEnabled && store.haEntities.length > 0);
 const hasTomorrow = computed(() => Boolean(store.weather?.tomorrow));
+const halftoneTone = computed<"light" | "day">(() => (store.resolvedTheme === "day" ? "day" : "light"));
 
 function entityIcon(entityId: string) {
   const domain = entityId.split(".")[0];
@@ -111,10 +111,13 @@ watch(
     v-if="store.config.ui.standby_mode === 'clock'"
     class="flex h-full w-full flex-col overflow-hidden md:flex-row"
   >
-    <!-- Main Centered Standby Canvas (Plan C: iOS Lock Screen Single-Axis Sculpture) -->
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-4 sm:px-7 sm:py-6 md:px-11 md:py-7">
+    <!-- Main Centered Standby Canvas (Container-Query Scaled for 320px Phones, 768px+HA Tablets, Short Landscape & 1280x800) -->
+    <div
+      style="container-type: size"
+      class="standby-stage flex min-h-0 min-w-0 flex-1 flex-col justify-between px-4 py-4 sm:px-7 sm:py-6 md:px-11 md:py-7"
+    >
       <!-- Top Bar: Silent when healthy; only surface connection warning when offline -->
-      <header class="relative flex min-h-[12px] items-center justify-end sm:min-h-[24px]">
+      <header class="standby-header relative flex min-h-[12px] items-center justify-end sm:min-h-[24px]">
         <div
           v-if="!store.wsConnected"
           class="flex items-center gap-1.5 rounded-full border border-[var(--signal-warning-border)] bg-[var(--signal-warning-bg)] px-3 py-1 text-xs font-medium text-[var(--signal-warning)]"
@@ -125,7 +128,7 @@ watch(
       </header>
 
       <!-- Centerpiece: Compact 2-Line Weather Crown -> Giant Clock -> 1-Line Date -->
-      <div class="my-auto flex w-full min-w-0 flex-col items-center justify-center pb-5 text-center sm:pb-8 md:pb-10">
+      <div class="standby-center my-auto flex w-full min-w-0 flex-col items-center justify-center pb-5 text-center sm:pb-8 md:pb-10">
         <!-- Top: Background-Removed 2-Line Centered Weather (Tap for Tomorrow Popover) -->
         <div class="relative z-20 flex max-w-full flex-col items-center">
           <div
@@ -200,54 +203,57 @@ watch(
           </div>
         </div>
 
-        <!-- Center: Giant Unobstructed Sculpted Clock -->
-        <div class="mt-3.5 flex max-w-full items-baseline justify-center gap-2 sm:mt-4 sm:gap-4">
-          <h1 class="tabular-clock text-[76px] font-medium tracking-tight leading-[0.92] text-[var(--text-primary)] min-[390px]:text-[100px] sm:text-[164px] md:text-[216px] xl:text-[248px]">
+        <!-- Center: Giant Unobstructed Sculpted Clock (scales to actual center content-box width & height; exact 248px at 1280x800) -->
+        <div class="standby-clock-row mt-3.5 flex max-w-full items-baseline justify-center gap-2 sm:mt-4 sm:gap-4">
+          <h1
+            class="tabular-clock font-medium tracking-tight leading-[0.92] text-[var(--text-primary)]"
+            style="font-size: clamp(64px, min(25.2cqi, 34cqh), 248px)"
+          >
             {{ timeHHMM }}
           </h1>
-          <span class="tabular-clock text-xl font-normal text-[var(--text-secondary)] min-[390px]:text-2xl sm:text-3xl md:text-[44px] xl:text-[52px]">
+          <span
+            class="tabular-clock font-normal text-[var(--text-secondary)]"
+            style="font-size: clamp(18px, min(5.3cqi, 7.1cqh), 52px)"
+          >
             {{ timeSec }}
           </span>
         </div>
 
         <!-- Bottom: Clean 1-Line Date & Weekday -->
-        <p class="mt-6 text-sm font-normal tracking-wide text-[var(--text-secondary)] sm:mt-8 md:mt-9 sm:text-base md:text-lg">
+        <p class="standby-date mt-6 text-sm font-normal tracking-wide text-[var(--text-secondary)] sm:mt-8 md:mt-9 sm:text-base md:text-lg">
           {{ dateStr }}
         </p>
       </div>
 
-      <!-- Bottom Floating Now-Playing Pill (The Single Floating Material Chrome on Stage) -->
-      <footer class="flex w-full min-w-0 items-center justify-center pt-2">
+      <!-- Bottom Floating Optical Liquid Glass Now-Playing Pill -->
+      <footer class="standby-footer flex w-full min-w-0 items-center justify-center pt-2">
         <div
           v-if="store.music.track"
           role="button"
           tabindex="0"
           @click="store.vinylPlayerOpen = true"
-          class="surface-chrome relative flex w-full max-w-2xl cursor-pointer items-center gap-2.5 overflow-hidden rounded-[24px] px-3 py-2.5 transition-transform active:scale-[0.99] sm:gap-4 sm:rounded-[28px] sm:px-4 sm:py-3"
+          class="liquid-capsule relative flex w-full max-w-2xl cursor-pointer items-center gap-2.5 overflow-hidden rounded-[28px] px-3.5 py-2.5 transition-transform active:scale-[0.99] sm:gap-4 sm:rounded-full sm:px-5 sm:py-3"
         >
-          <!-- Thin GPU-composited top progress line -->
-          <div class="pointer-events-none absolute inset-x-4 top-0 h-[2px] overflow-hidden rounded-full bg-white/10">
-            <div
-              class="h-full w-full origin-left bg-[var(--accent-text)]"
-              :style="{ transform: `scaleX(${progressPct / 100})` }"
-            />
+          <div class="liquid-capsule-chrome" aria-hidden="true">
+            <span class="liquid-capsule-specular" />
+            <span class="liquid-capsule-bottom-rim" />
           </div>
 
           <VinylDisc
             :cover="store.music.track.cover"
             :gradient="store.currentTrackCoverGradient"
             :playing="store.displayPlaying"
-            size-class="h-10 w-10 sm:h-12 sm:w-12"
+            size-class="relative z-10 h-10 w-10 sm:h-12 sm:w-12"
             padding-class="p-1.5 sm:p-2"
           />
-          <div class="min-w-0 flex-1">
+          <div class="relative z-10 min-w-0 flex-1">
             <p class="truncate text-xs font-semibold text-[var(--text-primary)] sm:text-sm">{{ store.music.track.name }}</p>
             <p class="truncate text-[12px] text-[var(--text-secondary)] sm:text-xs">
               {{ store.music.track.artists }}
             </p>
           </div>
 
-          <div class="flex shrink-0 items-center gap-0.5 sm:gap-1.5" @click.stop>
+          <div class="relative z-10 flex shrink-0 items-center gap-0.5 sm:gap-1.5" @click.stop>
             <button
               type="button"
               aria-label="上一首"
@@ -262,11 +268,12 @@ watch(
               type="button"
               :aria-label="store.displayPlaying ? '暂停' : '播放'"
               @click="toggleMusic"
-              class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md active:scale-95 sm:h-12 sm:w-12"
+              class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full active:scale-95 sm:h-12 sm:w-12"
             >
-              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="18" class="animate-spin sm:h-[20px] sm:w-[20px]" />
-              <Pause v-else-if="store.displayPlaying" :size="18" class="sm:h-[20px] sm:w-[20px]" />
-              <Play v-else :size="18" class="translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
+              <HalftoneGlow v-if="store.displayPlaying" :size="78" :tone="halftoneTone" />
+              <LoaderCircle v-if="store.playbackPending && store.pendingTrackId !== null" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
+              <Pause v-else-if="store.displayPlaying" :size="18" class="relative z-10 sm:h-[20px] sm:w-[20px]" />
+              <Play v-else :size="18" class="relative z-10 translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
             </button>
             <button
               type="button"
@@ -286,30 +293,60 @@ watch(
       </footer>
     </div>
 
-    <!-- Optional Right Slim Floating Rail: Home Assistant Quick Controls -->
+    <!-- Optional Right Slim Floating Optical Liquid Glass Rail: Home Assistant Quick Controls -->
     <aside
       v-if="showHaPanel"
       aria-label="Home Assistant 快捷控制"
-      class="surface-chrome z-20 flex shrink-0 items-center gap-2 overflow-x-auto px-3 py-2 md:my-auto md:mr-3.5 md:max-h-[90%] md:w-[88px] md:-translate-y-4 md:flex-col md:overflow-x-hidden md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-4"
+      class="liquid-capsule relative z-20 flex shrink-0 items-center gap-2 overflow-x-auto px-3 py-2 md:my-auto md:mr-3.5 md:max-h-[90%] md:w-[88px] md:-translate-y-4 md:flex-col md:overflow-x-hidden md:overflow-y-auto md:rounded-[38px] md:px-2 md:py-4"
     >
+      <div class="liquid-capsule-chrome" aria-hidden="true">
+        <span class="liquid-capsule-specular" />
+        <span class="liquid-capsule-bottom-rim" />
+        <span class="liquid-capsule-left-rim hidden md:block" />
+      </div>
       <button
         v-for="entity in store.haEntities"
         :key="entity.entity_id"
         type="button"
         :title="`${entity.name} (${entity.state})`"
         @click="store.toggleHaEntity(entity)"
-        class="flex h-16 w-[74px] shrink-0 flex-col items-center justify-center gap-1 rounded-[20px] px-1.5 transition-colors active:scale-95 md:h-[70px] md:w-[70px]"
+        class="relative z-10 flex h-16 w-[74px] shrink-0 flex-col items-center justify-center gap-1 overflow-hidden rounded-[22px] px-1.5 transition-colors active:scale-95 md:h-[70px] md:w-[70px]"
         :class="
           isEntityActive(entity)
-            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-            : 'text-[var(--text-secondary)] hover:bg-white/5'
+            ? 'liquid-nav-active'
+            : 'text-[var(--text-secondary)] hover:bg-white/6'
         "
       >
-        <component :is="entityIcon(entity.entity_id)" :size="24" />
-        <span class="w-full truncate text-center text-[12px] font-medium leading-none">
+        <HalftoneGlow v-if="isEntityActive(entity)" :size="82" :tone="halftoneTone" />
+        <component :is="entityIcon(entity.entity_id)" :size="24" class="relative z-10" />
+        <span class="relative z-10 w-full truncate text-center text-[12px] font-medium leading-none">
           {{ entity.name }}
         </span>
       </button>
     </aside>
   </section>
 </template>
+
+<style scoped>
+@media (max-height: 520px) {
+  .standby-stage {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .standby-header {
+    min-height: 0;
+  }
+  .standby-center {
+    padding-bottom: 6px;
+  }
+  .standby-clock-row {
+    margin-top: 6px;
+  }
+  .standby-date {
+    margin-top: 8px;
+  }
+  .standby-footer {
+    padding-top: 4px;
+  }
+}
+</style>

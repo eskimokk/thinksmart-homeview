@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onDeactivated, ref, watch } from "vue";
+import { computed, onDeactivated, ref, watch } from "vue";
 import {
   Heart,
   ListMusic,
@@ -14,6 +14,7 @@ import {
   Volume2,
 } from "lucide-vue-next";
 import AudioOutputPicker from "./AudioOutputPicker.vue";
+import HalftoneGlow from "../HalftoneGlow.vue";
 import VinylDisc from "../VinylDisc.vue";
 import { usePlayerControls } from "../../composables/usePlayerControls";
 import { useAppStore } from "../../stores/app";
@@ -24,6 +25,7 @@ const musicStore = useMusicStore();
 const { progressPct, playModeLabel, positionForDisplay, previewSeek, commitSeek, cancelSeek } = usePlayerControls();
 
 const showQueueDrawer = ref(false);
+const halftoneTone = computed<"light" | "day">(() => (appStore.resolvedTheme === "day" ? "day" : "light"));
 
 onDeactivated(() => {
   showQueueDrawer.value = false;
@@ -43,29 +45,33 @@ function openAudioSettings() {
 </script>
 
 <template>
-  <!-- Bottom Persistent NetEase Player Dock -->
+  <!-- Bottom Floating Optical Liquid Glass NetEase Player Capsule -->
   <footer
     @click="musicStore.vinylPlayerOpen = true"
-    class="relative z-20 flex h-[80px] shrink-0 cursor-pointer items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 sm:h-[96px] sm:gap-3 sm:px-5"
-    style="background: var(--music-dock)"
+    class="liquid-capsule relative z-20 mx-2.5 mb-2.5 flex h-[74px] shrink-0 cursor-pointer items-center justify-between gap-2 rounded-[28px] px-3.5 sm:mx-5 sm:mb-3.5 sm:h-[84px] sm:gap-3 sm:rounded-full sm:px-6"
     title="点击播放条展开黑胶唱盘与歌词"
   >
+    <div class="liquid-capsule-chrome" aria-hidden="true">
+      <span class="liquid-capsule-specular" />
+      <span class="liquid-capsule-bottom-rim" />
+    </div>
+
     <div
       @click.stop
-      class="absolute inset-x-0 top-0 h-1.5 cursor-pointer bg-black/10 dark:bg-white/10"
+      class="absolute inset-x-10 bottom-[5px] z-10 h-[3px] cursor-pointer rounded-full bg-black/12 sm:inset-x-14 dark:bg-white/14"
     >
-      <div class="h-full bg-[var(--accent-fill)]" :style="{ width: `${progressPct}%` }" />
+      <div class="liquid-progress-fill h-full rounded-full" :style="{ width: `${progressPct}%` }" />
       <input
         type="range" min="0" :max="musicStore.music.duration || 1" step="0.1"
         :value="positionForDisplay" :disabled="!musicStore.music.duration"
         aria-label="播放进度"
-        class="absolute inset-x-0 -top-3 h-8 w-full cursor-pointer opacity-0 touch-none"
+        class="absolute inset-x-0 -top-3.5 h-8 w-full cursor-pointer opacity-0 touch-none"
         @input="previewSeek" @change="commitSeek" @pointercancel="cancelSeek"
       />
     </div>
 
     <!-- Left: Rotating Mini Vinyl Disc + Track Title + Heart -->
-    <div class="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5">
+    <div class="relative z-10 flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5">
       <div class="group flex min-w-0 items-center gap-2.5 text-left sm:gap-3.5">
         <VinylDisc
           :cover="musicStore.music.track?.cover"
@@ -104,7 +110,7 @@ function openAudioSettings() {
     </div>
 
     <!-- Center: Transport Controls -->
-    <div class="flex shrink-0 items-center gap-1 sm:gap-4" @click.stop>
+    <div class="relative z-10 flex shrink-0 items-center gap-1 sm:gap-4" @click.stop>
       <button
         type="button"
         @click="musicStore.cyclePlayMode()"
@@ -132,11 +138,12 @@ function openAudioSettings() {
         type="button"
         :aria-label="musicStore.displayPlaying ? '暂停' : '播放'"
         @click="musicStore.togglePlayPause()"
-        class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-md transition-transform active:scale-95 sm:h-12 sm:w-12"
+        class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full transition-transform active:scale-95 sm:h-12 sm:w-12"
       >
-        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="18" class="animate-spin sm:h-[20px] sm:w-[20px]" />
-        <Pause v-else-if="musicStore.displayPlaying" :size="18" class="sm:h-[20px] sm:w-[20px]" />
-        <Play v-else :size="18" class="translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
+        <HalftoneGlow v-if="musicStore.displayPlaying" :size="72" :tone="halftoneTone" />
+        <LoaderCircle v-if="musicStore.playbackPending && musicStore.pendingTrackId !== null" :size="18" class="relative z-10 animate-spin sm:h-[20px] sm:w-[20px]" />
+        <Pause v-else-if="musicStore.displayPlaying" :size="18" class="relative z-10 sm:h-[20px] sm:w-[20px]" />
+        <Play v-else :size="18" class="relative z-10 translate-x-0.5 fill-current sm:h-[20px] sm:w-[20px]" />
       </button>
 
       <button
@@ -152,7 +159,7 @@ function openAudioSettings() {
     </div>
 
     <!-- Right: Lyrics ("词"), Queue Drawer, Shared In-Place Audio Output Picker, Volume -->
-    <div class="flex shrink-0 items-center justify-end gap-0.5 sm:flex-1 sm:gap-2">
+    <div class="relative z-10 flex shrink-0 items-center justify-end gap-0.5 sm:flex-1 sm:gap-2">
       <button
         type="button"
         @click.stop="musicStore.vinylPlayerOpen = true"

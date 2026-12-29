@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 import math
 import platform
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from app.config import config_store
+from app.config import config_store, is_valid_screen_schedule
 from app.services.audio_routing import AudioRoutingService, DMIC_GAIN
 from app.services.mpv_player import mpv_player
 from app.services.vcnl4200 import Vcnl4200
@@ -28,6 +29,38 @@ _run_cmd = default_run_cmd
 _split_nmcli_terse = split_nmcli_terse
 
 
+def parse_hhmm_minutes(value: str) -> int | None:
+    """Convert 'HH:MM' to minutes since midnight [0, 1439], or None if invalid."""
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return None
+
+
+def is_in_schedule_on_window(now_minutes: int, on_minutes: int, off_minutes: int) -> bool | None:
+    """Return True if now_minutes is inside [on, off) (supports overnight windows), or None if on == off."""
+    if on_minutes == off_minutes:
+        return None
+    if on_minutes < off_minutes:
+        return on_minutes <= now_minutes < off_minutes
+    return now_minutes >= on_minutes or now_minutes < off_minutes
+
+
+def has_effective_screen_schedule(cfg: Any) -> bool:
+    """Shared guard: schedule suppresses idle auto-sleep only when enabled with distinct valid times."""
+    return is_valid_screen_schedule(
+        bool(getattr(cfg, "schedule_enabled", False)),
+        str(getattr(cfg, "schedule_on_time", "")),
+        str(getattr(cfg, "schedule_off_time", "")),
+    )
+
+
 def compute_auto_brightness(lux: int) -> int:
     """Logarithmic ambient-light mapping for VCNL4200 raw illuminance -> [20, 100]%."""
     clamped = max(0, lux)
@@ -39,16 +72,29 @@ class HardwareService:
     """ThinkSmart View hardware facade: display/VCNL4200/power + delegated Wi-Fi & audio routing."""
 
     BT_CACHE_TTL_SEC = AudioRoutingService.BT_CACHE_TTL_SEC
+    SCHEDULE_MAX_RETRIES = 3
+    SCHEDULE_RETRY_INTERVAL_SEC = 5.0
+    BRIGHTNESS_RETRY_INTERVAL_SEC = 5.0
+    BRIGHTNESS_MAX_ATTEMPTS = 3
 
     def __init__(self) -> None:
         self._proximity_task: asyncio.Task[None] | None = None
         self._audio_task: asyncio.Task[None] | None = None
         self._screen_on: bool = True
         self._brightness = config_store.config.screen.brightness
+        self._configured_brightness = self._brightness
+        self._brightness_lock = asyncio.Lock()
+        self._pending_brightness: int | None = None
+        self._brightness_attempts = 0
+        self._next_brightness_attempt = 0.0
         self._last_activity = time.monotonic()
         self._last_proximity: int | None = None
         self._last_illuminance: int | None = None
         self._last_auto_brightness_ts: float = 0.0
+        self._last_schedule_in_on_window: bool | None = None
+        self._pending_schedule_action: str | None = None
+        self._pending_schedule_retries: int = 0
+        self._pending_schedule_next_retry_at: float = 0.0
         self._sensor = Vcnl4200()
         self._sensor_error = ""
 
@@ -104,7 +150,7 @@ class HardwareService:
                 # Rickx's dark-but-awake WLED setting keeps the DSI panel usable.
                 value = max(BLANK_BRIGHTNESS + 1, int(max_b * percent / 100)) if screen_on else BLANK_BRIGHTNESS
                 (bl / "brightness").write_text(str(min(max_b, value)))
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 error = str(exc)
                 logger.warning("Backlight write failed: %s", error)
         if not error:
@@ -117,40 +163,107 @@ class HardwareService:
     async def _broadcast_screen(self, result: dict[str, Any]) -> None:
         await ws_hub.broadcast("screen", result)
 
-    async def set_brightness_async(self, percent: int) -> dict[str, Any]:
+    async def set_brightness_async(self, percent: int, *, preview: bool = False) -> dict[str, Any]:
+        async with self._brightness_lock:
+            return await self._set_brightness(percent, preview=preview)
+
+    async def _set_brightness(self, percent: int, *, preview: bool = False) -> dict[str, Any]:
         percent = max(0, min(100, percent))
+        if preview:
+            res = self._apply_brightness(max(1, percent), True)
+            if self._pending_brightness is not None:
+                self._next_brightness_attempt = time.monotonic() + self.BRIGHTNESS_RETRY_INTERVAL_SEC
+            await self._broadcast_screen(res)
+            return res
         if percent == 0:
             return await self.sleep_screen()
         res = self._apply_brightness(percent, True)
         if not res["error"]:
-            await config_store.patch({"screen": {"brightness": percent}})
+            if config_store.config.screen.brightness != percent:
+                await config_store.patch({"screen": {"brightness": percent}}, wait_for_notifications=False)
+            self._configured_brightness = percent
+            self._pending_brightness = None
         await self._broadcast_screen(res)
         return res
 
     async def adjust_brightness_async(self, delta: int) -> dict[str, Any]:
-        return await self.set_brightness_async(self._brightness + delta)
+        async with self._brightness_lock:
+            return await self._set_brightness(self._brightness + delta)
 
-    async def wake_screen(self) -> dict[str, Any]:
-        res = self._apply_brightness(max(1, self._brightness), True)
+    def _clear_pending_schedule_action(self) -> None:
+        self._pending_schedule_action = None
+        self._pending_schedule_retries = 0
+        self._pending_schedule_next_retry_at = 0.0
+
+    async def wake_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+        if not _from_schedule:
+            self._clear_pending_schedule_action()
+        cfg = config_store.config.screen
+        if cfg.auto_brightness:
+            self._pending_brightness = None
+        target = max(1, cfg.brightness) if self._pending_brightness is not None else None
+        res = self._apply_brightness(max(1, target if target is not None else self._brightness), True)
+        if target is not None and not res["error"]:
+            self._configured_brightness = target
+            self._pending_brightness = None
         await self._broadcast_screen(res)
         return res
 
-    async def sleep_screen(self) -> dict[str, Any]:
+    async def sleep_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+        if not _from_schedule:
+            self._clear_pending_schedule_action()
         res = self._apply_brightness(0, False)
         await self._broadcast_screen(res)
         return res
 
+    async def _retry_configured_brightness(self, now: float) -> None:
+        cfg = config_store.config.screen
+        if cfg.auto_brightness:
+            self._pending_brightness = None
+            return
+        target = self._pending_brightness
+        if (target is None or not self._screen_on or target != max(1, cfg.brightness)
+                or now < self._next_brightness_attempt or self._brightness_attempts >= self.BRIGHTNESS_MAX_ATTEMPTS):
+            return
+        self._brightness_attempts += 1
+        self._next_brightness_attempt = now + self.BRIGHTNESS_RETRY_INTERVAL_SEC
+        last_activity = self._last_activity
+        result = self._apply_brightness(target, True)
+        self._last_activity = last_activity
+        if not result["error"]:
+            self._configured_brightness = target
+            self._pending_brightness = None
+        await self._broadcast_screen(result)
+
     async def on_config_updated(self, prev, saved) -> None:
-        auto_disabled = prev.screen.auto_brightness and not saved.screen.auto_brightness
-        if prev.screen.brightness != saved.screen.brightness or auto_disabled:
-            target = max(1, saved.screen.brightness)
-            already_applied = self._screen_on and self._brightness == target and not auto_disabled
-            self._brightness = target
-            if self._screen_on and not already_applied:
-                res = self._apply_brightness(self._brightness, True)
-                await self._broadcast_screen(res)
+        auto_changed = prev.screen.auto_brightness != saved.screen.auto_brightness
+        if prev.screen.brightness != saved.screen.brightness or auto_changed:
+            async with self._brightness_lock:
+                current = config_store.config.screen
+                if (current.brightness, current.auto_brightness) == (saved.screen.brightness, saved.screen.auto_brightness):
+                    target = max(1, current.brightness)
+                    if current.auto_brightness:
+                        self._pending_brightness = None
+                    elif target != self._configured_brightness or auto_changed or self._pending_brightness is not None:
+                        self._pending_brightness = target
+                        self._brightness_attempts = 0
+                        self._next_brightness_attempt = 0.0
+                        await self._retry_configured_brightness(time.monotonic())
+                    else:
+                        self._pending_brightness = None
         if prev.screen.auto_sleep_seconds != saved.screen.auto_sleep_seconds:
             self.note_activity()
+        schedule_changed = (
+            prev.screen.schedule_enabled != saved.screen.schedule_enabled
+            or prev.screen.schedule_on_time != saved.screen.schedule_on_time
+            or prev.screen.schedule_off_time != saved.screen.schedule_off_time
+        )
+        if schedule_changed:
+            # Re-baseline schedule window cleanly without abruptly blanking the screen mid-edit.
+            self._last_schedule_in_on_window = None
+            self._clear_pending_schedule_action()
+            if prev.screen.schedule_enabled and not saved.screen.schedule_enabled:
+                self.note_activity()
 
     # --- Delegated Volume, Wi-Fi, Bluetooth & Audio Routing ---
 
@@ -233,35 +346,50 @@ class HardwareService:
             "storage": self.get_storage_usage(),
         }
 
-    def safe_halt(self) -> dict[str, Any]:
-        """ThinkSmart View has no power button: use `systemctl halt` instead of `poweroff`."""
-        if IS_LINUX:
-            try:
-                subprocess.Popen(["sudo", "-n", "systemctl", "halt"])
-            except OSError as exc:
-                logger.error("Failed to invoke systemctl halt: %s", exc)
-                return {"ok": False, "action": "halt", "error": str(exc)}
-        return {"ok": True, "action": "halt", "note": "屏幕完全黑屏后请等待 10 秒再拔除电源。"}
+    async def _request_power_action(self, action: str) -> dict[str, Any]:
+        if not IS_LINUX:
+            return {"ok": False, "action": action, "error": "当前平台不支持设备电源控制"}
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run, ["sudo", "-n", "systemctl", action],
+                capture_output=True, text=True, timeout=6.0, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "action": action, "error": "电源请求超时，请确认设备状态"}
+        except OSError as exc:
+            return {"ok": False, "action": action, "error": str(exc)}
+        if result.returncode != 0:
+            return {"ok": False, "action": action, "error": result.stderr.strip() or f"systemctl exited with {result.returncode}"}
+        return {"ok": True, "action": action}
 
-    def reboot(self) -> dict[str, Any]:
-        if IS_LINUX:
-            try:
-                subprocess.Popen(["sudo", "-n", "systemctl", "reboot"])
-            except OSError as exc:
-                logger.error("Failed to invoke systemctl reboot: %s", exc)
-                return {"ok": False, "action": "reboot", "error": str(exc)}
-        return {"ok": True, "action": "reboot"}
+    async def safe_halt(self) -> dict[str, Any]:
+        """ThinkSmart View has no power button: use `systemctl halt` instead of `poweroff`."""
+        result = await self._request_power_action("halt")
+        if result["ok"]:
+            result["note"] = "关机请求已受理，屏幕完全黑屏后请等待 10 秒再拔除电源。"
+        return result
+
+    async def reboot(self) -> dict[str, Any]:
+        return await self._request_power_action("reboot")
 
     # --- Background Watchers ---
 
     async def start_proximity_watcher(self) -> None:
-        self._brightness = max(1, config_store.config.screen.brightness)
+        target = max(1, config_store.config.screen.brightness)
         backlight = self._find_backlight_path()
         try:
-            self._screen_on = not backlight or int((backlight / "brightness").read_text()) != BLANK_BRIGHTNESS
+            if backlight:
+                level = int((backlight / "brightness").read_text())
+                maximum = int((backlight / "max_brightness").read_text())
+                self._screen_on = level != BLANK_BRIGHTNESS
+                if self._screen_on and maximum > 0:
+                    self._brightness = max(1, min(100, round(100 * level / maximum)))
         except (OSError, ValueError):
             self._screen_on = True
-        self._apply_brightness(self._brightness, self._screen_on)
+        if self._screen_on and not self._apply_brightness(target, True)["error"]:
+            self._configured_brightness = target
+        else:
+            self._pending_brightness = target
         if IS_LINUX and shutil.which("wpctl"):
             await self.audio.read_wpctl_volume()
         await self.ensure_builtin_microphone()
@@ -284,14 +412,89 @@ class HardwareService:
             except OSError as exc:
                 logger.warning("VCNL4200 shutdown failed: %s", exc)
 
+    async def _evaluate_screen_schedule(
+        self,
+        now_dt: datetime | None = None,
+        mono_now: float | None = None,
+    ) -> None:
+        """Pure edge-triggered scheduled screen on/off with bounded retry on backlight failure.
+
+        Cold-boot / mid-window semantics: starting or reconfiguring inside an OFF window
+        baselines cleanly without forcing an immediate blank-out; transitions fire only
+        when crossing the configured on/off boundaries.
+        """
+        cfg = config_store.config.screen
+        if not has_effective_screen_schedule(cfg):
+            self._last_schedule_in_on_window = None
+            self._clear_pending_schedule_action()
+            return
+        on_min = parse_hhmm_minutes(cfg.schedule_on_time)
+        off_min = parse_hhmm_minutes(cfg.schedule_off_time)
+        if on_min is None or off_min is None:
+            self._last_schedule_in_on_window = None
+            self._clear_pending_schedule_action()
+            return
+        dt = now_dt or datetime.now()
+        now_mono = time.monotonic() if mono_now is None else mono_now
+        now_min = dt.hour * 60 + dt.minute
+        in_on = is_in_schedule_on_window(now_min, on_min, off_min)
+        if in_on is None:
+            self._last_schedule_in_on_window = None
+            self._clear_pending_schedule_action()
+            return
+
+        prev_in_on = self._last_schedule_in_on_window
+        self._last_schedule_in_on_window = in_on
+        if prev_in_on is not None and prev_in_on != in_on:
+            self._pending_schedule_action = "wake" if in_on else "sleep"
+            self._pending_schedule_retries = 0
+            self._pending_schedule_next_retry_at = 0.0
+
+        if self._pending_schedule_action is None or now_mono < self._pending_schedule_next_retry_at:
+            return
+
+        action = self._pending_schedule_action
+        if (action == "wake" and self._screen_on) or (action == "sleep" and not self._screen_on):
+            self._clear_pending_schedule_action()
+            return
+
+        logger.info("Scheduled screen %s triggered at %02d:%02d", action, dt.hour, dt.minute)
+        res = (
+            await self.wake_screen(_from_schedule=True)
+            if action == "wake"
+            else await self.sleep_screen(_from_schedule=True)
+        )
+        if not res.get("error"):
+            self._clear_pending_schedule_action()
+            return
+
+        self._pending_schedule_retries += 1
+        if self._pending_schedule_retries >= self.SCHEDULE_MAX_RETRIES:
+            logger.warning(
+                "Scheduled screen %s gave up after %d failed attempts: %s",
+                action,
+                self._pending_schedule_retries,
+                res.get("error"),
+            )
+            self._clear_pending_schedule_action()
+        else:
+            self._pending_schedule_next_retry_at = now_mono + self.SCHEDULE_RETRY_INTERVAL_SEC
+
     async def _proximity_loop(self) -> None:
-        """The backend owns screen idleness; only the sleeping panel enables IR."""
+        """The backend owns screen idleness and schedule; only the sleeping panel enables IR."""
         next_sensor_poll = 0.0
         while True:
             cfg = config_store.config.screen
             now = time.monotonic()
-            if self._screen_on and cfg.auto_sleep_seconds and now - self._last_activity >= cfg.auto_sleep_seconds:
+            await self._evaluate_screen_schedule(mono_now=now)
+            if (
+                self._screen_on
+                and not has_effective_screen_schedule(cfg)
+                and cfg.auto_sleep_seconds
+                and now - self._last_activity >= cfg.auto_sleep_seconds
+            ):
                 await self.sleep_screen()
+            await self._retry_configured_brightness(now)
             if IS_LINUX and now >= next_sensor_poll:
                 next_sensor_poll = now + 0.5
                 try:
@@ -336,7 +539,15 @@ class HardwareService:
             await asyncio.sleep(5.0)
 
 
-__all__ = ["DMIC_GAIN", "HardwareService", "compute_auto_brightness", "hardware_service"]
+__all__ = [
+    "DMIC_GAIN",
+    "HardwareService",
+    "compute_auto_brightness",
+    "hardware_service",
+    "has_effective_screen_schedule",
+    "is_in_schedule_on_window",
+    "parse_hhmm_minutes",
+]
 
 hardware_service = HardwareService()
 config_store.subscribe(hardware_service.on_config_updated)

@@ -124,6 +124,9 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 msg=f"TDOA mismatch at {target_deg}°: est={est_delay:.2f}, true={true_delay:.2f}",
             )
 
+        diffuse_noise = rng.normal(0, 0.02, (SAMPLE_RATE, 2)).astype(np.float32)
+        self.assertEqual(bf.estimate_tdoa_gcc_phat(diffuse_noise), (0.0, 0.0))
+
     def test_03_wake_word_doa_lock_and_beamformer_snr_gain(self) -> None:
         bf = DualMicBeamformer(sample_rate=SAMPLE_RATE, mic_distance_m=0.07)
         rng = np.random.default_rng(99)
@@ -349,6 +352,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 patch.object(tts_service, "play_wake_ack", side_effect=_fake_wake_ack),
                 patch.object(tts_service, "play_asr_ack", new=AsyncMock()),
                 patch.object(tts_service, "speak_text", new=AsyncMock()),
+                patch("app.services.voice_listener.asr_client.start_prewarm"),
                 patch("app.services.voice_listener.asr_client.stream_pcm_dashscope", side_effect=_fake_asr),
                 patch("app.services.voice_listener.voice_agent.handle_text_command", side_effect=_fake_handle),
             ):
@@ -556,12 +560,25 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
         from app.services.capability_registry import capability_registry
 
         caps = capability_registry.list_capabilities()
-        self.assertEqual(len(caps), 24)
+        ids = [c["id"] for c in caps]
+        self.assertEqual(len(ids), len(set(ids)))
+        for required_id in (
+            "weather_get",
+            "ui_navigate",
+            "ui_set_standby_mode",
+            "display_sleep",
+            "display_wake",
+            "display_set_schedule",
+            "voice_set_audio_options",
+        ):
+            self.assertIn(required_id, ids)
         self.assertEqual(capability_registry.match_fast_path("开启背景降噪"), ("voice_set_audio_options", {"enc_enabled": True}))
         self.assertEqual(capability_registry.match_fast_path("关闭语音打断"), ("voice_set_audio_options", {"barge_in_enabled": False}))
         self.assertEqual(capability_registry.match_fast_path("切换到左麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "mono"}))
         self.assertEqual(capability_registry.match_fast_path("开启双麦唤醒"), ("voice_set_audio_options", {"kws_input_mode": "dual_channel"}))
         self.assertEqual(capability_registry.match_fast_path("开启回声消除"), ("voice_set_audio_options", {"aec_enabled": True}))
+        self.assertEqual(capability_registry.match_fast_path("开启定时开关屏"), ("display_set_schedule", {"enabled": True}))
+        self.assertEqual(capability_registry.match_fast_path("关闭定时开关屏"), ("display_set_schedule", {"enabled": False}))
 
     def test_common_local_commands_match_complete_transcripts(self) -> None:
         from app.services.capability_registry import capability_registry
@@ -788,6 +805,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                     slow_done.set()
 
             with (
+                patch("app.services.voice_listener.asr_client.start_prewarm"),
                 patch.object(listener, "_capture_utterance", side_effect=_fake_capture),
                 patch.object(listener, "_run_transcript_pipeline", side_effect=_slow_pipeline),
             ):
@@ -820,12 +838,15 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                     self.query_params = {"pin": pin} if pin else {}
                     self.headers: dict[str, str] = {}
                     self.received: list[dict[str, Any]] = []
+                    self.config_received = asyncio.Event()
 
                 async def accept(self) -> None:
                     pass
 
                 async def send_json(self, msg: dict[str, Any]) -> None:
                     self.received.append(msg)
+                    if msg["type"] == "config":
+                        self.config_received.set()
 
             orig_cfg = config_store.config.model_copy(deep=True)
             ws_loopback = _FakeWs("127.0.0.1")
@@ -846,6 +867,8 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                                 "home_assistant": {"token": "ha-secret-token"},
                             }
                         )
+                        for peer in (ws_loopback, ws_lan_unauthed, ws_lan_authed):
+                            await asyncio.wait_for(peer.config_received.wait(), 1)
                         # Loopback and PIN-authenticated LAN clients get full secrets
                         self.assertEqual(ws_loopback.received[-1]["payload"]["voice"]["dashscope_api_key"], "sk-secret-bailian")
                         self.assertEqual(ws_lan_authed.received[-1]["payload"]["voice"]["dashscope_api_key"], "sk-secret-bailian")
@@ -929,6 +952,7 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 return True, asyncio.create_task(_fake_asr_task())
 
             with (
+                patch("app.services.voice_listener.asr_client.start_prewarm"),
                 patch("app.services.voice_listener.sd.InputStream", _DummyInputStream),
                 patch.object(listener, "_capture_utterance", side_effect=_fake_capture),
                 patch.object(listener, "_run_transcript_pipeline", side_effect=_slow_pipeline),
@@ -974,20 +998,20 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
             # 3) Explicit pause when already paused must NOT resume playback
             with (
                 patch.object(mpv_player, "is_playing", False),
-                patch.object(mpv_player, "toggle_pause", AsyncMock()) as toggle_mock,
+                patch.object(mpv_player, "_send_cmd", AsyncMock()) as send_mock,
             ):
                 res = await voice_agent.execute_tool("music_toggle_pause", {"action": "pause"})
                 self.assertIn("已经暂停", res["spoken"])
-                toggle_mock.assert_not_awaited()
+                send_mock.assert_not_awaited()
 
             # Explicit resume when already playing must NOT pause playback
             with (
                 patch.object(mpv_player, "is_playing", True),
-                patch.object(mpv_player, "toggle_pause", AsyncMock()) as toggle_mock,
+                patch.object(mpv_player, "_send_cmd", AsyncMock()) as send_mock,
             ):
                 res = await voice_agent.execute_tool("music_toggle_pause", {"action": "resume"})
                 self.assertIn("在播放", res["spoken"])
-                toggle_mock.assert_not_awaited()
+                send_mock.assert_not_awaited()
 
             # 4) Tomorrow weather spoken summary uses forecast data
             fake_weather = {
@@ -1015,6 +1039,668 @@ class FarFieldVoicePipelineTests(unittest.TestCase):
                 llm_mock.assert_not_awaited()
 
         asyncio.run(_scenario())
+
+    def test_22_asr_prewarm_reuses_socket_discards_on_silence_and_falls_back_on_stale_drop(self) -> None:
+        import json
+        from app.services.asr_client import AsrClient
+
+        class _FakeWs:
+            def __init__(self, events: list[dict[str, Any]], *, fail_first_send: bool = False) -> None:
+                self.events = events
+                self.fail_first_send = fail_first_send
+                self.closed = False
+                self.sent: list[Any] = []
+
+            async def __aenter__(self) -> "_FakeWs":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                self.closed = True
+
+            async def send(self, data: Any) -> None:
+                if self.fail_first_send:
+                    self.fail_first_send = False
+                    raise ConnectionError("idle socket reset")
+                self.sent.append(data)
+
+            async def recv(self) -> str:
+                return json.dumps({"header": {"event": "task-started"}})
+
+            async def __aiter__(self):
+                for ev in self.events:
+                    yield json.dumps(ev)
+
+        async def _scenario() -> None:
+            orig_voice = config_store.config.voice.model_copy(deep=True)
+            try:
+                config_store.config.voice.dashscope_api_key = "sk-prewarm-test"
+                config_store.config.voice.dashscope_host = "dashscope.aliyuncs.com"
+                config_store.config.voice.dashscope_model = "fun-asr-realtime"
+
+                ok_events = [
+                    {"header": {"event": "result-generated"}, "payload": {"output": {"sentence": {"text": "今天天气", "sentence_end": True}}}},
+                    {"header": {"event": "task-finished"}},
+                ]
+
+                # 1) Prewarmed socket is reused -> only ONE websockets.connect call total
+                client = AsrClient()
+                ws1 = _FakeWs(ok_events)
+                connect_mock = unittest.mock.MagicMock(return_value=ws1)
+                with patch("websockets.connect", connect_mock):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(connect_mock.call_count, 1)
+                    q: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    q.put_nowait(b"\x00" * 3200)
+                    q.put_nowait(None)
+                    text = await client.stream_pcm_dashscope(q)
+                    self.assertEqual(text, "今天天气")
+                    self.assertEqual(connect_mock.call_count, 1)
+                    self.assertTrue(ws1.closed)
+
+                # 2) Unused prewarmed socket is cleanly closed on discard_prewarm()
+                ws2 = _FakeWs(ok_events)
+                with patch("websockets.connect", return_value=ws2):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(ws2.closed)
+                    await client.discard_prewarm()
+                    self.assertTrue(ws2.closed)
+
+                # 3) If prewarmed socket drops on initial run-task send, falls back once to fresh connect
+                stale_ws = _FakeWs(ok_events, fail_first_send=True)
+                fresh_ws = _FakeWs(ok_events)
+                connect_seq = unittest.mock.MagicMock(side_effect=[stale_ws, fresh_ws])
+                with patch("websockets.connect", connect_seq):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.02)
+                    q2: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    q2.put_nowait(b"\x00" * 3200)
+                    q2.put_nowait(None)
+                    text2 = await client.stream_pcm_dashscope(q2)
+                    self.assertEqual(text2, "今天天气")
+                    self.assertEqual(connect_seq.call_count, 2)
+                    self.assertTrue(stale_ws.closed)
+                    self.assertTrue(fresh_ws.closed)
+            finally:
+                config_store.config.voice = orig_voice
+
+        asyncio.run(_scenario())
+
+    def test_23_prewarm_cancellation_qwen_fallback_ttl_expiry_and_stop_release(self) -> None:
+        import json
+        from app.services.asr_client import AsrClient
+        import app.services.asr_client as asr_mod
+
+        class _PendingWs:
+            def __init__(self, unblock: asyncio.Event) -> None:
+                self.unblock = unblock
+                self.closed = False
+                self.sent: list[Any] = []
+
+            async def __aenter__(self) -> "_PendingWs":
+                await self.unblock.wait()
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                self.closed = True
+
+            async def send(self, data: Any) -> None:
+                self.sent.append(data)
+
+        class _QwenWs:
+            def __init__(self, events: list[dict[str, Any]]) -> None:
+                self.events = events
+                self.closed = False
+                self.sent: list[Any] = []
+
+            async def __aenter__(self) -> "_QwenWs":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                self.closed = True
+
+            async def send(self, data: Any) -> None:
+                self.sent.append(data)
+
+            async def __aiter__(self):
+                for ev in self.events:
+                    yield json.dumps(ev)
+
+        async def _scenario() -> None:
+            orig_voice = config_store.config.voice.model_copy(deep=True)
+            try:
+                config_store.config.voice.dashscope_api_key = "sk-prewarm-test"
+                config_store.config.voice.dashscope_host = "dashscope.aliyuncs.com"
+                config_store.config.voice.dashscope_model = "fun-asr-realtime"
+
+                # 1) Cancelling official ASR while prewarm handshake is pending MUST propagate CancelledError
+                #    and NEVER open a second cold WebSocket or send PCM.
+                client = AsrClient()
+                unblock = asyncio.Event()
+                pending_ws = _PendingWs(unblock)
+                connect_mock = unittest.mock.MagicMock(return_value=pending_ws)
+                with patch("websockets.connect", connect_mock):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.02)
+                    q: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    q.put_nowait(b"\x01" * 3200)
+                    q.put_nowait(None)
+                    asr_task = asyncio.create_task(client.stream_pcm_dashscope(q))
+                    await asyncio.sleep(0.02)
+                    asr_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asr_task
+                    self.assertEqual(connect_mock.call_count, 1)
+                    self.assertEqual(pending_ws.sent, [])
+                    self.assertFalse(q.empty())
+
+                # 2) Qwen prewarmed socket closes cleanly or terminates with session.created -> session.finished
+                #    before session.updated -> ZERO PCM consumed, falls back once to fresh connect and succeeds.
+                config_store.config.voice.dashscope_model = "qwen3-asr-flash-realtime"
+                for stale_events in (
+                    [],
+                    [{"type": "session.created"}, {"type": "session.finished"}],
+                ):
+                    closed_prewarm = _QwenWs(stale_events)
+                    fresh_qwen = _QwenWs(
+                        [
+                            {"type": "session.updated"},
+                            {"type": "conversation.item.input_audio_transcription.completed", "transcript": "打开音乐"},
+                            {"type": "session.finished"},
+                        ]
+                    )
+                    qwen_connect = unittest.mock.MagicMock(side_effect=[closed_prewarm, fresh_qwen])
+                    with patch("websockets.connect", qwen_connect):
+                        client.start_prewarm()
+                        await asyncio.sleep(0.02)
+                        q2: asyncio.Queue[bytes | None] = asyncio.Queue()
+                        q2.put_nowait(b"\x02" * 3200)
+                        q2.put_nowait(None)
+                        text = await client.stream_pcm_dashscope(q2)
+                        self.assertEqual(text, "打开音乐")
+                        self.assertEqual(qwen_connect.call_count, 2)
+                        # Only session.update was sent on stale prewarm socket; PCM went to fresh socket!
+                        self.assertEqual(len(closed_prewarm.sent), 1)
+                        self.assertGreaterEqual(len(fresh_qwen.sent), 3)
+
+                # 3) Qwen real server error on prewarmed socket MUST raise immediately (no silent retry)
+                err_prewarm = _QwenWs([{"type": "error", "error": {"message": "invalid model"}}])
+                err_connect = unittest.mock.MagicMock(return_value=err_prewarm)
+                with patch("websockets.connect", err_connect):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.02)
+                    q3: asyncio.Queue[bytes | None] = asyncio.Queue()
+                    q3.put_nowait(None)
+                    with self.assertRaises(RuntimeError):
+                        await client.stream_pcm_dashscope(q3)
+                    self.assertEqual(err_connect.call_count, 1)
+
+                # 4) TTL expiry timer closes unused prewarmed socket automatically without needing another turn
+                idle_ws = _QwenWs([])
+                with (
+                    patch.object(asr_mod, "PREWARM_TTL_SEC", 0.05),
+                    patch("websockets.connect", return_value=idle_ws),
+                ):
+                    client.start_prewarm()
+                    await asyncio.sleep(0.01)
+                    self.assertFalse(idle_ws.closed)
+                    await asyncio.sleep(0.1)
+                    self.assertTrue(idle_ws.closed)
+
+                # 5) stop_listening() awaits capture release and honestly reports timeout if still listening
+                listener = VoiceListener()
+                listener._listening = True
+                listener._capture_idle.clear()
+
+                async def _delayed_capture_exit() -> None:
+                    await asyncio.sleep(0.05)
+                    listener._listening = False
+                    listener._capture_idle.set()
+
+                exit_task = asyncio.create_task(_delayed_capture_exit())
+                stop_ok = await listener.stop_listening()
+                await exit_task
+                self.assertTrue(stop_ok["ok"])
+                self.assertFalse(stop_ok["listening"])
+                self.assertTrue(stop_ok["released"])
+                self.assertFalse(listener._listening)
+                self.assertTrue(listener._capture_idle.is_set())
+
+                # Timeout case: capture refuses to release -> MUST report released=False, listening=True
+                listener._listening = True
+                listener._capture_idle.clear()
+                async def _fast_timeout(coro: Any, **_kwargs: Any) -> Any:
+                    coro.close()
+                    raise asyncio.TimeoutError()
+                with patch("app.services.voice_listener.asyncio.wait_for", side_effect=_fast_timeout):
+                    stop_timeout = await listener.stop_listening()
+                self.assertFalse(stop_timeout["ok"])
+                self.assertTrue(stop_timeout["listening"])
+                self.assertFalse(stop_timeout["released"])
+                self.assertIn("error", stop_timeout)
+            finally:
+                config_store.config.voice = orig_voice
+
+        asyncio.run(_scenario())
+
+    def test_24_voice_broadcasts_carry_monotonic_turn_id_across_lifecycle(self) -> None:
+        from app.services.hardware import hardware_service
+        from app.services.voice_agent import voice_agent
+        from app.ws_hub import ws_hub
+
+        async def _scenario() -> None:
+            listener = VoiceListener()
+            events: list[dict[str, Any]] = []
+
+            async def _capture_broadcast(event_type: str, payload: dict[str, Any]) -> None:
+                if event_type == "voice":
+                    events.append(dict(payload))
+
+            with (
+                patch.object(ws_hub, "broadcast", side_effect=_capture_broadcast),
+                patch.object(hardware_service, "adjust_volume_async", AsyncMock(return_value={"volume": 40, "error": None})),
+                patch.object(tts_service, "speak_text", AsyncMock(return_value=True)),
+            ):
+                res1 = await listener.handle_text_command("降低音量", client_turn_id="c-1")
+                res2 = await listener.handle_text_command("现在几点了", client_turn_id="c-2")
+
+            turn1_events = [e for e in events if e.get("turn_id") == res1["turn_id"]]
+            turn2_events = [e for e in events if e.get("turn_id") == res2["turn_id"]]
+            self.assertIsInstance(res1.get("turn_id"), int)
+            self.assertIsInstance(res2.get("turn_id"), int)
+            self.assertTrue(bool(res1.get("turn_epoch")))
+            self.assertEqual(res1["turn_epoch"], res2["turn_epoch"])
+            self.assertEqual(res1.get("client_turn_id"), "c-1")
+            self.assertEqual(res2.get("client_turn_id"), "c-2")
+            self.assertGreater(res2["turn_id"], res1["turn_id"])
+            self.assertEqual([e["state"] for e in turn1_events], ["thinking", "done"])
+            self.assertEqual([e["state"] for e in turn2_events], ["thinking", "done"])
+            self.assertTrue(all(e.get("turn_epoch") == res1["turn_epoch"] for e in turn1_events + turn2_events))
+            self.assertTrue(all(e.get("client_turn_id") == "c-1" for e in turn1_events))
+
+            # Delayed stop_listening() bound to old turn_id must NOT tag idle with a newer turn or report released=True
+            # when a newer capture starts during cleanup.
+            events.clear()
+            old_turn = listener._next_turn_id()
+            listener._listening = True
+            listener._active_capture_turn_id = old_turn
+            listener._capture_idle.clear()
+
+            async def _swap_to_newer_turn() -> None:
+                await asyncio.sleep(0.03)
+                new_turn = listener._next_turn_id()
+                listener._active_capture_turn_id = new_turn
+                listener._listening = True
+                listener._capture_idle.set()
+
+            swap_task = asyncio.create_task(_swap_to_newer_turn())
+            with patch.object(ws_hub, "broadcast", side_effect=_capture_broadcast):
+                stop_res = await listener.stop_listening()
+            await swap_task
+            self.assertTrue(stop_res.get("superseded"))
+            self.assertEqual(stop_res.get("turn_id"), old_turn)
+            self.assertTrue(stop_res.get("listening"))
+            self.assertFalse(stop_res.get("released"))
+            self.assertEqual(events, [], "Superseded stop MUST NOT broadcast idle tagged with newer turn")
+
+            # Rejected text request during active recording A MUST NOT make stop_listening(A) think a new turn started!
+            events.clear()
+            rec_turn = listener._next_turn_id()
+            listener._mark_turn_started(rec_turn)
+            listener._listening = True
+            listener._active_capture_turn_id = rec_turn
+            listener._active_capture_client_turn_id = "c-rec-a"
+            listener._capture_idle.clear()
+            listener._stop_event.clear()
+
+            rejected = await listener.handle_text_command("提高亮度", client_turn_id="c-rej-1")
+            self.assertFalse(rejected["ok"])
+            self.assertIn("正在聆听", rejected["error"])
+
+            async def _exit_rec_on_stop() -> None:
+                while not listener._stop_event.is_set():
+                    await asyncio.sleep(0.01)
+                listener._listening = False
+                listener._active_capture_turn_id = None
+                listener._active_capture_client_turn_id = None
+                listener._capture_idle.set()
+
+            exiter = asyncio.create_task(_exit_rec_on_stop())
+            with patch.object(ws_hub, "broadcast", side_effect=_capture_broadcast):
+                stop_a = await listener.stop_listening(target_turn_id=rec_turn, target_turn_epoch=listener._turn_epoch)
+            await exiter
+            self.assertTrue(stop_a["ok"])
+            self.assertFalse(stop_a.get("superseded", False))
+            self.assertTrue(stop_a["released"])
+            self.assertFalse(stop_a["listening"])
+
+            # Pre-cancellation: stop arrives BEFORE request with same client_turn_id -> request aborts immediately!
+            pre_stop = await listener.stop_listening(target_client_turn_id="c-early-cancel")
+            self.assertTrue(pre_stop["ok"])
+            early_res = await listener.handle_text_command("打开音乐", client_turn_id="c-early-cancel")
+            self.assertTrue(early_res.get("interrupted"))
+
+            # Race during final discard_prewarm await: if Turn B starts during discard_prewarm, stop MUST report released=False!
+            events.clear()
+            turn_x = listener._next_turn_id()
+            listener._mark_turn_started(turn_x)
+            listener._listening = False
+            listener._active_capture_turn_id = None
+            listener._capture_idle.set()
+
+            async def _start_b_during_discard() -> None:
+                turn_b = listener._next_turn_id()
+                listener._mark_turn_started(turn_b)
+                listener._listening = True
+                listener._active_capture_turn_id = turn_b
+                listener._capture_idle.clear()
+
+            with (
+                patch("app.services.voice_listener.asr_client.discard_prewarm", side_effect=_start_b_during_discard),
+                patch.object(ws_hub, "broadcast", side_effect=_capture_broadcast),
+            ):
+                stop_x = await listener.stop_listening(target_turn_id=turn_x)
+            self.assertTrue(stop_x.get("superseded"))
+            self.assertTrue(stop_x["listening"])
+            self.assertFalse(stop_x["released"])
+            self.assertEqual(events, [])
+            listener._listening = False
+            listener._active_capture_turn_id = None
+            listener._capture_idle.set()
+
+            # Stop arriving during _run_tracked_session's duck() preparation MUST abort before runner executes
+            # and cleanly restore mpv duck depth to 0!
+            mpv_player.is_playing = True
+            mpv_player._duck_depth = 0
+            duck_entered = asyncio.Event()
+            release_duck = asyncio.Event()
+            runner_called = False
+            orig_duck = mpv_player.duck
+
+            async def _slow_duck() -> None:
+                await orig_duck()
+                duck_entered.set()
+                await release_duck.wait()
+
+            async def _spy_handle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                nonlocal runner_called
+                runner_called = True
+                return {"reply": "should not run", "actions": []}
+
+            interrupt_called = 0
+            orig_interrupt = listener.interrupt_active_response
+
+            async def _spy_interrupt() -> bool:
+                nonlocal interrupt_called
+                interrupt_called += 1
+                return await orig_interrupt()
+
+            with (
+                patch.object(mpv_player, "duck", side_effect=_slow_duck),
+                patch.object(listener, "interrupt_active_response", side_effect=_spy_interrupt),
+                patch.object(voice_agent, "handle_text_command", side_effect=_spy_handle),
+            ):
+                cmd_task = asyncio.create_task(listener.handle_text_command("打开音乐", client_turn_id="c-prep-cancel"))
+                await asyncio.wait_for(duck_entered.wait(), timeout=1.0)
+                stop_prep = await listener.stop_listening(target_client_turn_id="c-prep-cancel")
+                self.assertTrue(stop_prep["ok"])
+                release_duck.set()
+                prep_res = await cmd_task
+            self.assertTrue(prep_res.get("interrupted"))
+            self.assertFalse(runner_called, "Runner MUST NOT execute after stop arrived during duck() preparation")
+            self.assertEqual(interrupt_called, 0, "Cancelled request in duck() MUST NOT call interrupt_active_response()")
+            self.assertEqual(mpv_player._duck_depth, 0)
+
+            # Cancel registered response task BEFORE its first coroutine step executes:
+            # outer _run_tracked_session finally MUST still unduck() and clear response owner!
+            runner_called = False
+            mpv_player._duck_depth = 0
+            stop_early_task: asyncio.Task[dict[str, Any]] | None = None
+            orig_create_task = asyncio.create_task
+
+            def _intercept_create_task(coro: Any, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
+                nonlocal stop_early_task
+                if stop_early_task is None:
+                    # Queue stop FIRST so it cancels the newly registered runner task BEFORE its very first step!
+                    stop_early_task = orig_create_task(
+                        listener.stop_listening(target_client_turn_id="c-before-step")
+                    )
+                return orig_create_task(coro, *args, **kwargs)
+
+            with (
+                patch.object(asyncio, "create_task", side_effect=_intercept_create_task),
+                patch.object(voice_agent, "handle_text_command", side_effect=_spy_handle),
+            ):
+                early_res = await listener.handle_text_command("打开音乐", client_turn_id="c-before-step")
+            if stop_early_task is not None:
+                await stop_early_task
+            self.assertTrue(early_res.get("interrupted"))
+            self.assertFalse(runner_called, "Pre-first-step cancelled runner MUST NOT run")
+            self.assertEqual(mpv_player._duck_depth, 0, "mpv duck depth MUST be restored even if child task never stepped")
+            self.assertIsNone(listener._active_response_turn_id)
+            self.assertIsNone(listener._active_response_client_turn_id)
+            self.assertIsNone(listener._response_task)
+
+            # KWS / always-on stream manual mic handoff: cancel _complete_response_task BEFORE its first step!
+            # MUST still unduck mpv, cancel ASR stream_task, resolve manual HTTP result_future, and clear owner!
+            mpv_player._duck_depth = 0
+            unduck_count = 0
+            orig_unduck_kws = mpv_player.unduck
+
+            async def _spy_unduck_kws() -> None:
+                nonlocal unduck_count
+                unduck_count += 1
+                await orig_unduck_kws()
+
+            asr_never_finishes = asyncio.Event()
+
+            async def _hang_asr() -> str:
+                await asr_never_finishes.wait()
+                return "never"
+
+            kws_stream_task = asyncio.create_task(_hang_asr())
+            manual_future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+            async def _fake_capture(_audio_q: Any, _on_partial: Any) -> tuple[bool, asyncio.Task[str]]:
+                return True, kws_stream_task
+
+            class _FakeSpotter:
+                def reset_stream(self, _s: Any) -> None:
+                    pass
+
+            stop_kws_early: asyncio.Task[dict[str, Any]] | None = None
+            orig_spawn = listener._spawn_response_task
+
+            def _intercept_spawn(*args: Any, **kwargs: Any) -> Any:
+                nonlocal stop_kws_early
+                stop_kws_early = asyncio.create_task(
+                    listener.stop_listening(target_client_turn_id="c-kws-early")
+                )
+                return orig_spawn(*args, **kwargs)
+
+            with (
+                patch.object(mpv_player, "unduck", side_effect=_spy_unduck_kws),
+                patch.object(listener, "_capture_utterance", side_effect=_fake_capture),
+                patch.object(listener, "_spawn_response_task", side_effect=_intercept_spawn),
+                patch.object(tts_service, "play_wake_ack", AsyncMock()),
+                patch.object(tts_service, "wait_for_echo_tail", AsyncMock()),
+                patch.object(ws_hub, "broadcast", AsyncMock()),
+                patch("app.services.voice_listener.asr_client.start_prewarm"),
+                patch("app.services.voice_listener.asr_client.discard_prewarm", AsyncMock()),
+            ):
+                await listener._handle_utterance_in_stream(
+                    audio_q=asyncio.Queue(),
+                    spotter=_FakeSpotter(),
+                    kws_streams=[object()],
+                    wake_label="",
+                    result_future=manual_future,
+                    client_turn_id="c-kws-early",
+                )
+                assert stop_kws_early is not None
+                stop_kws_res = await stop_kws_early
+            self.assertTrue(stop_kws_res["released"])
+            self.assertEqual(unduck_count, 1, "mpv_player.unduck() MUST run even if KWS response task never stepped")
+            self.assertEqual(mpv_player._duck_depth, 0)
+            self.assertTrue(manual_future.done(), "Manual HTTP future MUST be resolved on pre-step cancellation")
+            self.assertTrue(manual_future.result().get("interrupted"))
+            self.assertTrue(kws_stream_task.done(), "ASR stream_task MUST be cancelled on pre-step cancellation")
+            self.assertIsNone(listener._active_response_turn_id)
+            self.assertIsNone(listener._active_response_client_turn_id)
+            self.assertIsNone(listener._response_task)
+            mpv_player.is_playing = False
+
+            # Race during final ws_hub.broadcast("voice", idle) await: if Turn B starts during broadcast,
+            # stop MUST still report listening=True / released=False / superseded=True!
+            turn_y = listener._next_turn_id()
+            listener._mark_turn_started(turn_y)
+            listener._listening = False
+            listener._active_capture_turn_id = None
+            listener._capture_idle.set()
+
+            async def _start_b_during_idle_broadcast(_ev_type: str, _payload: dict[str, Any]) -> None:
+                turn_b = listener._next_turn_id()
+                listener._mark_turn_started(turn_b)
+                listener._listening = True
+                listener._active_capture_turn_id = turn_b
+                listener._capture_idle.clear()
+
+            with patch.object(ws_hub, "broadcast", side_effect=_start_b_during_idle_broadcast):
+                stop_y = await listener.stop_listening(target_turn_id=turn_y)
+            self.assertTrue(stop_y.get("superseded"))
+            self.assertTrue(stop_y["listening"])
+            self.assertFalse(stop_y["released"])
+            listener._listening = False
+            listener._active_capture_turn_id = None
+            listener._capture_idle.set()
+
+        asyncio.run(_scenario())
+
+    def test_25_cancelled_stop_does_not_cancel_response_cleanup(self) -> None:
+        from app.services.asr_client import asr_client
+        from app.ws_hub import ws_hub
+
+        async def _scenario() -> None:
+            listener = VoiceListener()
+            turn_id = listener._next_turn_id()
+            listener._mark_turn_started(turn_id)
+            restoring = asyncio.Event()
+            allow_restore = asyncio.Event()
+            restored = asyncio.Event()
+
+            async def restore_volume() -> None:
+                restoring.set()
+                await allow_restore.wait()
+                restored.set()
+
+            with (
+                patch.object(mpv_player, "unduck", AsyncMock(side_effect=restore_volume)) as unduck,
+                patch.object(tts_service, "stop_playback", return_value=False),
+                patch.object(asr_client, "discard_prewarm", AsyncMock()),
+                patch.object(ws_hub, "broadcast", AsyncMock()),
+            ):
+                asr = asyncio.create_task(asyncio.Event().wait())
+                stop = asyncio.create_task(listener.stop_listening(target_turn_id=turn_id))
+                response, _ = listener._spawn_response_task(True, asr, turn_id=turn_id)
+                await asyncio.wait_for(restoring.wait(), timeout=1)
+                stop.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await stop
+
+                retry = asyncio.create_task(listener.stop_listening(target_turn_id=turn_id))
+                await asyncio.sleep(0)
+                try:
+                    self.assertFalse(retry.done(), "A second stop must wait for the shared cleanup")
+                finally:
+                    allow_restore.set()
+                self.assertTrue((await asyncio.wait_for(retry, timeout=1))["released"])
+                self.assertTrue(restored.is_set())
+                unduck.assert_awaited_once()
+                self.assertTrue(asr.cancelled())
+                self.assertTrue(response.cancelled())
+                self.assertIsNone(listener._response_task)
+                self.assertIsNone(listener._active_response_turn_id)
+                self.assertEqual(listener._response_cleanups, {})
+
+        asyncio.run(_scenario())
+
+
+class VoiceCapabilityValidationTests(unittest.TestCase):
+    def test_argumentless_cloud_tool_accepts_omitted_or_blank_arguments(self) -> None:
+        from types import SimpleNamespace
+        from app.services.voice_agent import VoiceAgent
+
+        async def scenario() -> None:
+            agent = VoiceAgent()
+            for arguments in ({}, {"arguments": ""}, {"arguments": "  "}):
+                next_track = AsyncMock(return_value={"ok": True})
+                response = SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"choices": [{"message": {"tool_calls": [{
+                        "id": "next", "function": {"name": "music_next", **arguments},
+                    }]}}]},
+                )
+                with (
+                    patch.object(agent, "_resolve_llm_key", return_value="mock"),
+                    patch.object(agent, "_build_system_prompt", new=AsyncMock(return_value="test")),
+                    patch("app.services.voice_agent.get_http_client", return_value=SimpleNamespace(post=AsyncMock(return_value=response))),
+                    patch("app.services.voice_agent.mpv_player.next_track", new=next_track),
+                    patch("app.services.voice_agent.ws_hub.broadcast", new=AsyncMock()),
+                ):
+                    result = await agent.handle_text_command("这首听完了，麻烦换一首我还没听的歌")
+                    next_track.assert_awaited_once()
+                    self.assertTrue(result["actions"][0]["result"]["ok"])
+
+        asyncio.run(scenario())
+
+    def test_invalid_cloud_tool_arguments_never_change_device(self) -> None:
+        from app.services.voice_agent import VoiceAgent
+
+        async def scenario() -> None:
+            agent = VoiceAgent()
+            calls = ("", "{", "[]", "{}", '{"percent":true}', '{"percent":101}', '{"percent":40,"delta":5}')
+            for args in calls:
+                message = {"tool_calls": [{
+                    "id": "invalid-volume",
+                    "function": {"name": "audio_set_volume", "arguments": args},
+                }]}
+                from types import SimpleNamespace
+                response = SimpleNamespace(
+                    raise_for_status=lambda: None,
+                    json=lambda: {"choices": [{"message": message}]},
+                )
+                client = SimpleNamespace(post=AsyncMock(return_value=response))
+                with (
+                    patch.object(agent, "_resolve_llm_key", return_value="mock"),
+                    patch.object(agent, "_build_system_prompt", new=AsyncMock(return_value="test")),
+                    patch("app.services.voice_agent.get_http_client", return_value=client),
+                    patch("app.services.voice_agent.hardware_service.set_volume_async", new=AsyncMock()) as set_volume,
+                    patch("app.services.voice_agent.hardware_service.adjust_volume_async", new=AsyncMock()) as adjust_volume,
+                    patch("app.services.voice_agent.ws_hub.broadcast", new=AsyncMock()),
+                ):
+                    result = await agent.handle_text_command("请按你理解的舒适程度调一下声音")
+                    self.assertFalse(result["actions"][0]["result"]["ok"])
+                    set_volume.assert_not_awaited()
+                    adjust_volume.assert_not_awaited()
+                    client.post.assert_awaited_once()
+
+        asyncio.run(scenario())
+
+    def test_invalid_hot_reload_preserves_tool_schemas_and_fast_paths(self) -> None:
+        import tempfile
+        from app.services.capability_registry import CAPABILITIES_PATH, CapabilityRegistry
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "capabilities.yaml"
+            path.write_bytes(CAPABILITIES_PATH.read_bytes())
+            with patch("app.services.capability_registry.CAPABILITIES_PATH", path):
+                registry = CapabilityRegistry()
+                tools = registry.build_tool_schemas()
+                fast = registry.match_fast_path("降低音量")
+                self.assertIsNotNone(fast)
+                path.write_text("capabilities: [{id: audio_set_volume, parameters: 123}]")
+                self.assertEqual(registry.build_tool_schemas(), tools)
+                self.assertEqual(registry.match_fast_path("降低音量"), fast)
 
 
 if __name__ == "__main__":

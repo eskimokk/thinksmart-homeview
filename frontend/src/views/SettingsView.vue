@@ -159,6 +159,14 @@ function buildFieldLevelDiff(): { diff: DeepPartial<AppConfig>; hasChanges: bool
   return { diff: diff as DeepPartial<AppConfig>, hasChanges };
 }
 
+const scheduleInvalid = computed(() => {
+  const s = draft.value.screen;
+  if (!s.schedule_enabled) return false;
+  const on = (s.schedule_on_time || "").trim();
+  const off = (s.schedule_off_time || "").trim();
+  return !on || !off || on === off;
+});
+
 const hasDirtyChanges = computed(() => {
   if (clientPin.value.trim() !== savedClientPin.value) return true;
   return buildFieldLevelDiff().hasChanges;
@@ -172,6 +180,10 @@ function discardChanges() {
 }
 
 async function saveDirtySections() {
+  if (scheduleInvalid.value) {
+    showNotice("定时亮屏与息屏时间不能相同，请先修改");
+    return;
+  }
   saving.value = true;
   try {
     const nextPin = clientPin.value.trim();
@@ -240,7 +252,7 @@ onActivated(() => {
           </button>
           <button
             type="button"
-            :disabled="saving"
+            :disabled="saving || scheduleInvalid"
             @click="saveDirtySections"
             class="flex h-11 items-center gap-2 rounded-full bg-[var(--accent-fill)] px-5 text-sm font-semibold text-white shadow-md active:scale-95 disabled:opacity-60"
           >

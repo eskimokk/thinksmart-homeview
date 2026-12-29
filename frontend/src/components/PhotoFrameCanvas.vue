@@ -2,6 +2,7 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { Clock, CloudSun, ImagePlus, LoaderCircle, Pause, Play, SkipBack, SkipForward } from "lucide-vue-next";
 import VinylDisc from "./VinylDisc.vue";
+import HalftoneGlow from "./HalftoneGlow.vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
@@ -361,20 +362,24 @@ onUnmounted(deactivatePhotoFrame);
       </span>
     </div>
 
-    <!-- Top-Right Clear Glass Weather Pill (with 56% dark scrim for legibility over bright skies) -->
+    <!-- Top-Right Optical Liquid Glass Weather Pill -->
     <div
       v-if="store.config.ui.photo_show_weather"
-      class="surface-clear-media pointer-events-none absolute top-5 right-4 z-10 flex max-w-[calc(100vw-112px)] items-center gap-2 rounded-full px-3.5 py-2 text-white sm:right-6 sm:gap-2.5 sm:px-4"
+      class="liquid-capsule liquid-capsule-media pointer-events-none absolute top-5 right-4 z-10 flex max-w-[calc(100vw-112px)] items-center gap-2 overflow-hidden rounded-full px-3.5 py-2 text-white sm:right-6 sm:gap-2.5 sm:px-4"
     >
-      <CloudSun :size="18" class="shrink-0 text-[var(--accent-text)] sm:h-[20px] sm:w-[20px]" />
-      <span class="truncate text-xs font-medium sm:text-sm">{{ store.weather?.city || store.config.weather.city }}</span>
-      <span class="tabular-clock shrink-0 text-sm font-semibold sm:text-base">
+      <div class="liquid-capsule-chrome" aria-hidden="true">
+        <span class="liquid-capsule-specular" />
+        <span class="liquid-capsule-bottom-rim" />
+      </div>
+      <CloudSun :size="18" class="relative z-10 shrink-0 text-[var(--accent-text)] sm:h-[20px] sm:w-[20px]" />
+      <span class="relative z-10 truncate text-xs font-medium sm:text-sm">{{ store.weather?.city || store.config.weather.city }}</span>
+      <span class="tabular-clock relative z-10 shrink-0 text-sm font-semibold sm:text-base">
         {{ store.weather?.temp != null ? `${Math.round(store.weather.temp)}°` : "--°" }}
       </span>
-      <span v-if="store.weather?.condition" class="hidden truncate text-xs text-white/85 min-[390px]:inline">
+      <span v-if="store.weather?.condition" class="relative z-10 hidden truncate text-xs text-white/85 min-[390px]:inline">
         {{ store.weather.condition }}
       </span>
-      <span v-if="store.weather?.stale" class="shrink-0 text-xs text-white/70">缓存</span>
+      <span v-if="store.weather?.stale" class="relative z-10 shrink-0 text-xs text-white/70">缓存</span>
     </div>
 
     <!-- Bottom-Left Clock & Date + Bottom-Right Balanced Clear Glass Music Pill -->
@@ -398,22 +403,26 @@ onUnmounted(deactivatePhotoFrame);
         tabindex="0"
         data-no-swipe
         @click.stop="store.vinylPlayerOpen = true"
-        class="surface-clear-media pointer-events-auto flex w-full max-w-full cursor-pointer items-center gap-2.5 rounded-[24px] px-3 py-2 text-white transition-transform active:scale-[0.99] sm:max-w-[440px] sm:gap-3 sm:rounded-[26px] sm:px-3.5 sm:py-2.5"
+        class="liquid-capsule liquid-capsule-media pointer-events-auto relative flex w-full max-w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-[26px] px-3.5 py-2 text-white transition-transform active:scale-[0.99] sm:max-w-[440px] sm:gap-3 sm:rounded-full sm:px-4 sm:py-2.5"
       >
+        <div class="liquid-capsule-chrome" aria-hidden="true">
+          <span class="liquid-capsule-specular" />
+          <span class="liquid-capsule-bottom-rim" />
+        </div>
         <VinylDisc
           :cover="store.music.track.cover"
           :gradient="store.currentTrackCoverGradient"
           :playing="store.displayPlaying"
-          size-class="h-10 w-10 sm:h-12 sm:w-12"
+          size-class="relative z-10 h-10 w-10 sm:h-12 sm:w-12"
           padding-class="p-1.5 sm:p-2"
         />
-        <div class="min-w-0 flex-1">
+        <div class="relative z-10 min-w-0 flex-1">
           <p class="truncate text-xs font-semibold text-white sm:text-sm">{{ store.music.track.name }}</p>
           <p class="truncate text-[12px] text-white/80 sm:text-xs">
             {{ store.music.track.artists }}
           </p>
         </div>
-        <div class="flex shrink-0 items-center gap-0.5 sm:gap-1" @click.stop>
+        <div class="relative z-10 flex shrink-0 items-center gap-0.5 sm:gap-1" @click.stop>
           <button
             type="button"
             aria-label="上一首"
@@ -428,10 +437,11 @@ onUnmounted(deactivatePhotoFrame);
             type="button"
             :aria-label="store.displayPlaying ? '暂停' : '播放'"
             @click="toggleMusic"
-            class="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--accent-fill)] text-white shadow-sm active:scale-95 sm:h-11 sm:w-11"
+            class="liquid-play-btn relative flex h-10 w-10 items-center justify-center rounded-full active:scale-95 sm:h-11 sm:w-11"
           >
-            <Pause v-if="store.displayPlaying" :size="17" class="sm:h-[18px] sm:w-[18px]" />
-            <Play v-else :size="17" class="translate-x-0.5 fill-current sm:h-[18px] sm:w-[18px]" />
+            <HalftoneGlow v-if="store.displayPlaying" :size="74" tone="light" />
+            <Pause v-if="store.displayPlaying" :size="17" class="relative z-10 sm:h-[18px] sm:w-[18px]" />
+            <Play v-else :size="17" class="relative z-10 translate-x-0.5 fill-current sm:h-[18px] sm:w-[18px]" />
           </button>
           <button
             type="button"

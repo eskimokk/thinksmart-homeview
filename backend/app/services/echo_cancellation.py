@@ -12,6 +12,7 @@ import numpy as np
 logger = logging.getLogger("thinksmart.aec")
 RATE = 16000
 FRAME = 320
+FILTER_TAIL_MS = 240  # 12 Speex partitions at 20 ms
 HISTORY = RATE * 4
 PCM_POINTER = ctypes.POINTER(ctypes.c_int16)
 
@@ -35,7 +36,7 @@ class SpeexEchoCanceller:
         self.lib.speex_echo_state_reset.restype = None
         self.lib.speex_echo_state_destroy.argtypes = [ctypes.c_void_p]
         self.lib.speex_echo_state_destroy.restype = None
-        self.state = self.lib.speex_echo_state_init_mc(FRAME, RATE * 320 // 1000, channels, 2)
+        self.state = self.lib.speex_echo_state_init_mc(FRAME, RATE * FILTER_TAIL_MS // 1000, channels, 2)
         if not self.state:
             raise RuntimeError("SpeexDSP echo state allocation failed")
         rate = ctypes.c_int(RATE)

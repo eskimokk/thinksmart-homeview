@@ -2,6 +2,7 @@ import { createPinia } from "pinia";
 import { createApp } from "vue";
 import App from "./App.vue";
 import "./index.css";
+import { installTouchTapRecovery } from "./utils/touchTapRecovery";
 
 // Enable CSS :hover styles only when a real mouse pointer is active,
 // preventing sticky hover highlights on touchscreens (Wayland/WebKitGTK & mobile).
@@ -32,6 +33,8 @@ window.addEventListener(
   },
   { capture: true, passive: true },
 );
+
+installTouchTapRecovery(window);
 
 const app = createApp(App);
 app.use(createPinia());

@@ -18,10 +18,8 @@
   <a href="#系统架构与语音链路">系统架构</a> •
   <a href="#快速开始">快速开始</a> •
   <a href="#真机部署">真机部署</a> •
-  <a href="#文档导航">文档导航</a>
+  <a href="#文档导航与维护约定">文档导航</a>
 </p>
-
-<img src="./docs/assets/hero-thinksmart-desk.jpg" alt="ThinkSmart HomeView 真机桌面效果" width="100%" />
 
 </div>
 
@@ -45,17 +43,19 @@
   * 沉浸式**全屏旋转黑胶唱盘与同步滚动歌词**（支持点击歌词跳转进度）；真机基于 `mpv` 常驻 IPC 播放，支持语音唤醒自动压低音量（Audio Ducking）及一键/语音切换**本机扬声器 / 蓝牙 A2DP 音箱**。
 * **远场双麦语音助手 & 元数据唯一事实源（SSOT）**：
   * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认唤醒词 **「你好小刘」**，支持设置页自定义与音色重生成固定应答「我在哦」/「我看看！」）。
-  * 唤醒瞬间触发 **70mm 双麦 GCC-PHAT 声源定向 → Delay-and-Sum 波束成形 → 相干后滤波 → 软限幅 AGC → GTCRN 流式神经降噪 → Silero VAD + 800 ms 预卷**，误唤醒/沉默零云端连接并轻响「叮」静默退出。
-  * 对接阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` / `qwen3-asr-flash-realtime`）与 `qwen3-tts-flash` 无爆音 SSE 播报；全部 **24 项语音能力**与本地零延迟短路规则统一维护在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml) 并热加载。
+  * 唤醒瞬间触发 **70 mm 双麦 GCC-PHAT 声源定向 → Delay-and-Sum 波束成形 → 相干后滤波 → 软限幅 AGC → 可选 GTCRN 降噪 → Silero VAD 与最长 1 秒预卷**，误唤醒或沉默时轻响「叮」并退出。
+  * 对接阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` / `qwen3-asr-flash-realtime`）与 `qwen3-tts-flash` 无爆音 SSE 播报；全部 **25 项语音能力**与本地快捷规则统一维护在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml)，校验通过后热加载。当前页面通过轮次编号恢复断线期间的语音状态。
 * **待机时钟、电子相框与 VCNL4200 无感亮屏**：
   * 超大等宽数字时钟、免费免 Key 的 Open-Meteo 实时天气、可选右侧纤细 Home Assistant 快捷侧边条（未配置时完全隐藏保持极简）；支持一键或语音切入全屏**电子相框模式**（手机局域网批量上传，自动 EXIF 纠偏与压缩限额保护 eMMC）。
-  * 原生驱动 **VCNL4200** 红外接近与环境光传感器：息屏后走近自动亮屏、环境光平滑自动调光，息屏叠加 `SleepShield` 防误触遮罩。
+  * 原生驱动 **VCNL4200** 红外接近与环境光传感器：支持走近亮屏、随环境光调亮度、空闲息屏或定时开关屏。息屏叠加 `SleepShield` 防误触遮罩。
 * **真机深度硬化与国内零 GitHub 部署**：
   * 内置 1 GB `zram`、`192 MB tmpfs /tmp`、`50 MB journald` 限额、WirePlumber `<90` 优先级 `S16LE` 锁定、QCA9379 `CN` 5 GHz 监管域与 90s Wi-Fi 看门狗自愈、安全 `systemctl halt` 关机，以及完整的国内零 GitHub 离线部署手册。
 
 ---
 
 ## 界面预览
+
+以下六张截图采自当前构建在 1280×800 视口的实际界面，使用示例相册、音乐资料和天气数据。
 
 <table>
   <tr>
@@ -65,7 +65,7 @@
     </td>
     <td width="50%">
       <img src="./docs/assets/screen-photo-frame.png" alt="待机电子相框模式" />
-      <p align="center"><sub><b>待机电子相框</b> · 全屏铺满轮播、左下时间与右上天气胶囊，支持手机批量传图上屏</sub></p>
+      <p align="center"><sub><b>待机电子相框</b> · 全屏铺满轮播、导轨自动淡隐、首次轻触唤出控件，支持手机批量传图</sub></p>
     </td>
   </tr>
   <tr>
@@ -81,7 +81,7 @@
   <tr>
     <td width="50%">
       <img src="./docs/assets/screen-voice.png" alt="双麦语音助手交互浮层" />
-      <p align="center"><sub><b>双麦远场语音助手</b> · 本地唤醒「你好小刘」→ 流式 ASR → 工具调用与自然口语回复</sub></p>
+      <p align="center"><sub><b>双麦远场语音助手</b> · 顶部液态极光、转写和结果芯片，手动点麦与关键词唤醒共用同一胶囊</sub></p>
     </td>
     <td width="50%">
       <img src="./docs/assets/screen-settings.png" alt="9 分栏系统设置中心" />
@@ -94,14 +94,14 @@
 
 ## 真机资源与性能实测
 
-所有指标均在 **Lenovo ThinkSmart View（APQ8053 8×A53 / 2 GB RAM / 8 GB eMMC / Ubuntu 24.04 ARM64）** 实机测得：
+资源和切页数据来自早期 **Lenovo ThinkSmart View（APQ8053 8×A53 / 2 GB RAM / 8 GB eMMC / Ubuntu 24.04 ARM64）** 测试。前端体积来自当前开发机构建。
 
 | 维度 | 硬件上限 | 实测表现 | 核心优化手段 |
 | :--- | :--- | :--- | :--- |
 | **内存占用** | 2 GB RAM | **~1.1 GiB 已用**（保留 **750+ MiB** 余量） | `greetd + sway + WebKitGTK 6.0` + 1 GB `zram` + 单进程 asyncio 后台 |
 | **磁盘占用** | 8 GB eMMC（可用 ~7.2 GB） | **3.4–3.8 GB**（剩余 **>3.2 GB**） | 卸载 KDE/SDDM、仅留 int8 ONNX 模型、`50M journald`、`192M tmpfs /tmp` |
-| **界面流畅度** | Adreno 506 GPU | 三页切页 **P50 124 ms**（vs Cairo 199 ms），108 次压测 **0 GPU Fault** | GTK4 NGL + DMA-BUF 合成 + 4 核 CPU Skia 瓦片光栅化 + 自动软件回退 |
-| **前端产物体积** | 轻量 SPA | **~74 kB gzip** | Vue 3 + Tailwind CSS v4 懒加载与有界列表缓存 |
+| **界面流畅度** | Adreno 506 GPU | 三页切页 **P50 124 ms**（vs Cairo 199 ms），108 次压测 **0 GPU Fault** | GTK4 NGL、WebKitGTK 加速合成与软件回退 |
+| **前端产物体积** | 轻量 SPA | **约 110 kB JS + 15 kB CSS（gzip）** | 主屏按首次进入挂载并保留组件实例，列表缓存有上限 |
 
 ---
 
@@ -117,10 +117,10 @@ flowchart LR
     end
 
     subgraph Backend["Python FastAPI 单体后台 (:8765)"]
-        API["REST API + /ws 实时广播 + SPA 静态托管"]
+        API["REST API + /ws 独立出站队列与语音快照 + SPA 托管"]
         HW["硬件与网络层<br/>VCNL4200 · 背光 · nmcli · bluetoothctl · halt"]
         Audio["音乐与音频层<br/>pyncm · mpv IPC · PipeWire S16LE / A2DP"]
-        Voice["语音元数据引擎<br/>voice_capabilities.yaml 热加载 (24 项能力)"]
+        Voice["语音元数据引擎<br/>voice_capabilities.yaml 校验与热加载 (25 项能力)"]
         Ext["外部轻服务<br/>Open-Meteo 天气 · Home Assistant (可选)"]
     end
 
@@ -136,36 +136,40 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Mic["PipeWire 2ch 采音<br/>(70mm 双麦 · 1s 环形缓冲)"] --> KWS["sherpa-onnx int8<br/>本地唤醒「你好小刘」"]
-    KWS -->|"压低音乐 + 亮屏 + 播「我在哦」"| Frontend["GCC-PHAT 锁方向<br/>波束成形 + GTCRN 降噪 + Silero VAD"]
-    Frontend -->|"静默/误唤醒"| Dismiss["轻响「叮」静默退出<br/>零云端消耗"]
-    Frontend -->|"800ms 预卷命中人声"| ASR["阿里云百炼流式 ASR<br/>Fun-ASR / Qwen3-ASR"]
-    ASR --> Router{"本地 fast_path 短路?"}
-    Router -->|"命中"| ExecFast["零延迟直接执行"]
-    Router -->|"未命中"| LLM["并行播「我看看！」<br/>LLM Function Calling"]
-    LLM --> TTS["百炼 qwen3-tts-flash<br/>24 kHz SSE 无爆音播报"]
+    Mic["独占 PipeWire 双麦采集"] --> AEC["内置扬声器参考 → 可选软件 AEC"]
+    AEC --> KWS["本地 KWS / 手动本机录音"]
+    KWS -->|"关键词亮屏、播完唤醒应答"| DSP["GCC-PHAT 定向 → 波束成形、AGC、可选 ENC → VAD"]
+    KWS -.->|"原始 WebSocket 预建连"| ASR
+    DSP -->|"静默"| Dismiss["轻响提示并退出"]
+    DSP -->|"确认人声，发送预卷与实时 PCM"| ASR["百炼流式 ASR"]
+    Browser["浏览器麦克风 → 抗混叠 16 kHz WAV"] --> ASR
+    ASR --> Router{"本地快捷规则"}
+    Router -->|"命中"| ExecFast["校验参数并执行"]
+    Router -->|"未命中"| LLM["可并行播「我看看」<br/>LLM 工具参数校验与执行"]
+    ExecFast --> Reply["界面结果 + 可打断 TTS"]
+    LLM --> Reply
 ```
 
 ---
 
 ## 语音能力速览
 
-所有语音能力、参数与本地高频零延迟短路正则均以 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml) 为**唯一事实源（SSOT）**，开机热加载并自动同步至大模型 Function Calling 与设置页清单。
+语音工具参数、本地快捷规则和口语示例均以 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml) 为准。后端执行时按同一份定义校验参数，设置页展示当前可用的工具。
 
 | 场景 | 唤醒后直接说（示例） | 说明 |
 | :--- | :--- | :--- |
-| **点歌与播控** | “你好小刘，放一首陈奕迅的单车” / “下一首” / “单曲循环” / “收藏这首歌” | 支持网易云搜歌、切歌、模式切换与红心同步 |
-| **桌面与相框** | “打开电子相框” / “下一张照片” / “切回时钟待机” / “打开黑胶唱盘” | 本地零延迟短路，联动待机与相框控制 |
-| **屏幕与主题** | “亮度调到 50” / “亮一点” / “切换到日夜自动模式” / “息屏” | 同步更新硬件背光与全局主题 |
+| **点歌与播控** | “放一首《单车》” / “下一首” / “单曲循环” / “收藏这首歌” | 支持网易云搜歌、切歌、模式切换与红心同步 |
+| **桌面与相框** | “打开电子相框” / “下一张照片” / “切回时钟待机” / “打开黑胶唱盘” | 本地快捷处理，联动待机与相框控制 |
+| **屏幕与主题** | “亮度调到 50” / “亮一点” / “切换到日夜自动模式” / “每天晚上十一点息屏” | 同步硬件背光、全局主题与定时设置 |
 | **音量与蓝牙** | “大声一点” / “切换到蓝牙音箱播放” / “切回本机扬声器” | 自动切换 PipeWire Sink 与 `mpv` 输出流 |
 | **天气与家居** | “今天天气怎么样” / “把天气城市改成杭州” / “打开书桌台灯” | Open-Meteo 实时查询 + Home Assistant 联动 |
 | **语音与系统** | “开启背景降噪” / “把唤醒应答词改成在呢” / “查一下本机 IP” | 运行时热改声学参数、重生成固定应答音频 |
 
 <details>
-<summary>展开查看全部 24 项语音能力模块分布</summary>
+<summary>展开查看全部 25 项语音能力模块分布</summary>
 
 * **待机与天气（3 项）**：`weather_get`、`weather_set_city`、`system_get_time`
-* **界面与显示（7 项）**：`ui_navigate`、`ui_set_theme_mode`、`ui_set_standby_mode`、`photo_frame_control`、`display_set_brightness`、`display_sleep`、`display_wake`
+* **界面与显示（8 项）**：`ui_navigate`、`ui_set_theme_mode`、`ui_set_standby_mode`、`photo_frame_control`、`display_set_brightness`、`display_sleep`、`display_wake`、`display_set_schedule`
 * **音频与蓝牙（3 项）**：`audio_set_volume`、`audio_switch_output`、`audio_list_devices`
 * **网易云音乐（7 项）**：`music_play`、`music_toggle_pause`、`music_next`、`music_prev`、`music_stop`、`music_set_play_mode`、`music_set_favorite`
 * **智能家居（1 项）**：`ha_call_service`（配置 HA 后自动启用）
@@ -285,11 +289,11 @@ thinksmart-homeview/
 ├── REQUIREMENTS.md                        # 产品需求文档（PRD）
 ├── DESIGN.md                              # 系统架构与技术设计文档
 ├── .agents/rules/project-sync-rules.md    # 文档与语音元数据强制同步工程规范
-├── docs/assets/                           # README 首页展示截图与真机合成图
+├── docs/assets/                           # README 界面截图
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 基础依赖含 NumPy/Pillow，music / voice / hardware 可选组
 │   ├── config.example.yaml                # 默认配置模板（首次保存配置时生成 config.yaml）
-│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，24 项能力）
+│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，25 项能力）
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
@@ -308,7 +312,7 @@ thinksmart-homeview/
 │           ├── echo_cancellation.py       # 独立 parec 扬声器 monitor 订阅与 SpeexDSP 软件 AEC
 │           ├── capability_registry.py     # voice_capabilities.yaml 热加载与 Schema/短路编译
 │           ├── voice_agent.py             # 无状态元数据语音意图执行器（Function Calling + TTL 上下文缓存）
-│           ├── voice_listener.py          # 常驻 2ch 采音流、800ms 预卷按需连 ASR 与语音取消/打断生命周期管理
+│           ├── voice_listener.py          # 常驻双麦、1 秒预卷、ASR 会话和打断管理
 │           ├── asr_client.py              # 阿里云百炼业务空间双协议流式 ASR（Fun-ASR & Qwen3-ASR）
 │           ├── tts_service.py             # 阿里云百炼 qwen3-tts-flash SSE PCM 合成及可取消 WAV 播报
 │           ├── netease.py                 # 网易云音乐 pyncm 封装、SVG 二维码与会话持久化
@@ -327,9 +331,9 @@ thinksmart-homeview/
 │       ├── stores/                        # app.ts（系统底座/WS） / music.ts（播放与歌单） / photos.ts（相框相册）
 │       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
 │       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退) / coverThumbnail.ts (封面缩略图)
-│       ├── components/                    # AmbientCoverBackdrop / NavRail / PhotoFrameCanvas / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
-│       │   ├── music/                     # MusicSidebar / MusicTrackList / MusicDock 子组件
-│       │   └── settings/                  # 9 个职责单一的独立设置分栏子组件
+│       ├── components/                    # AmbientCoverBackdrop / AppleSwitch / NavRail / PhotoFrameCanvas / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
+│       │   ├── music/                     # MusicTrackList / MusicDock 子组件
+│       │   └── settings/                  # 9 个 Apple Grouped List 独立设置分栏子组件
 │       ├── views/                         # StandbyView / MusicView / SettingsView（增量脏分栏 PATCH 壳层）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
 └── deploy/                                # ThinkSmart View 真机部署模板（已真机验证）
@@ -374,7 +378,7 @@ thinksmart-homeview/
 | [REQUIREMENTS.md](./REQUIREMENTS.md) | 完整产品需求文档（PRD）、交互边界与模块规范 |
 | [DESIGN.md](./DESIGN.md) | 系统架构、内存/磁盘预算、硬件避坑清单与 REST/WS 接口契约 |
 | [DEPLOY.md](./DEPLOY.md) | ThinkSmart View 真机完整部署手册（国内零 GitHub 专版） |
-| [backend/voice_capabilities.yaml](./backend/voice_capabilities.yaml) | 语音交互能力唯一事实源（24 项能力 Schema 与本地短路规则） |
+| [backend/voice_capabilities.yaml](./backend/voice_capabilities.yaml) | 语音交互能力唯一事实源（25 项能力 Schema 与本地短路规则） |
 | [.agents/rules/project-sync-rules.md](./.agents/rules/project-sync-rules.md) | 文档与语音元数据强制同步工程规范 |
 
 > **敏感文件与离线产物不入库**：`backend/config.yaml`（含 API Key / HA Token）、`backend/.netease_session`（网易云登录态）、`backend/models/`、`backend/photos/`、`backend/.music_state.json` 与 `backend/vendor/` 均已纳入 `.gitignore`。

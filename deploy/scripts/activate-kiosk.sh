@@ -7,6 +7,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 
 test -x "$REPO_DIR/deploy/kiosk/launch-sway.sh"
+test -r "$REPO_DIR/deploy/kiosk/ensure-sway-inputs.sh"
 /bin/bash -n "$REPO_DIR/deploy/kiosk/launch-sway.sh"
 test -x "$REPO_DIR/backend/.venv/bin/uvicorn"
 test -r "$REPO_DIR/frontend/dist/index.html"
@@ -115,7 +116,9 @@ sudo systemctl start greetd.service
 display_ready=false
 for _ in $(seq 1 30); do
   for socket in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
-    if [ -S "$socket" ] && tree=$(timeout 2 swaymsg -s "$socket" -t get_tree) && grep -Eq '"app_id":[[:space:]]*"local.thinksmart.kiosk"' <<< "$tree"; then
+    if [ -S "$socket" ] && tree=$(timeout 2 swaymsg -s "$socket" -t get_tree) &&
+       grep -Eq '"app_id":[[:space:]]*"local.thinksmart.kiosk"' <<< "$tree" &&
+       SWAYSOCK="$socket" timeout 2 /bin/bash "$REPO_DIR/deploy/kiosk/ensure-sway-inputs.sh" --check; then
       display_ready=true
       break 2
     fi
@@ -124,7 +127,7 @@ for _ in $(seq 1 30); do
 done
 test "$display_ready" = true
 
-# Only change boot ownership after Sway has actually created the kiosk window.
+# Only change boot ownership after Sway has a kiosk window and the built-in inputs.
 for service in "${legacy[@]}"; do
   if systemctl --user cat "$service.service" >/dev/null 2>&1; then
     if [ "$(systemctl --user is-enabled "$service.service" 2>/dev/null || true)" = masked ]; then
@@ -165,4 +168,4 @@ sudo systemctl disable sddm.service 2>/dev/null || true
 sudo systemctl disable getty@tty1.service 2>/dev/null || true
 sudo systemctl enable --force greetd.service
 confirmed=true
-echo "Kiosk window and backend verified. The new display is ready for a controlled reboot."
+echo "Kiosk window, inputs, and backend verified. The new display is ready for a controlled reboot."

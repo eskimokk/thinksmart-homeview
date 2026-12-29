@@ -63,7 +63,10 @@ async def patch_config(partial: dict[str, Any] = Body(...)):
     try:
         saved = await config_store.patch(partial)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise HTTPException(
+            status_code=422,
+            detail=exc.errors(include_context=False, include_input=False),
+        ) from exc
     return saved.model_dump()
 
 
@@ -73,8 +76,8 @@ async def system_info():
 
 
 @router.post("/brightness", dependencies=[Depends(verify_lan_pin)])
-async def set_brightness(percent: int = Body(..., embed=True)):
-    return await hardware_service.set_brightness_async(percent)
+async def set_brightness(percent: int = Body(..., embed=True), preview: bool = Body(default=False)):
+    return await hardware_service.set_brightness_async(percent, preview=preview)
 
 
 class VolumeStepPayload(BaseModel):
@@ -160,9 +163,9 @@ async def set_audio_output(body: AudioOutputPayload):
 
 @router.post("/halt", dependencies=[Depends(verify_lan_pin)])
 async def safe_halt():
-    return hardware_service.safe_halt()
+    return await hardware_service.safe_halt()
 
 
 @router.post("/reboot", dependencies=[Depends(verify_lan_pin)])
 async def reboot():
-    return hardware_service.reboot()
+    return await hardware_service.reboot()

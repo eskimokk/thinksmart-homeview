@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 import json
 import logging
 import os
@@ -35,8 +36,13 @@ class MpvPlayer:
         self._writer: asyncio.StreamWriter | None = None
         self._listener_task: asyncio.Task[None] | None = None
         self._auto_advance_task: asyncio.Task[Any] | None = None
+        self._play_generation = 0
+        self._stopping = False
+        self._shutting_down = False
         self._persist_task: asyncio.Task[None] | None = None
         self._persist_lock = threading.Lock()
+        self._persist_revision = 0
+        self._written_revision = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._req_id: int = 0
         self._ipc_lock = asyncio.Lock()
@@ -82,12 +88,17 @@ class MpvPlayer:
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             logger.warning("Unable to restore music state: %s", exc)
 
-    def _state_snapshot(self) -> dict[str, Any]:
+    def _state_snapshot(self) -> tuple[int, dict[str, Any]]:
+        self._persist_revision += 1
         state = self.status()
-        return {k: state[k] for k in ("queue", "queue_index", "track", "position", "duration", "play_mode", "recent_tracks", "liked_tracks")}
+        keys = ("queue", "queue_index", "track", "position", "duration", "play_mode", "recent_tracks", "liked_tracks")
+        return self._persist_revision, deepcopy({key: state[key] for key in keys})
 
-    def _write_state_file(self, data: dict[str, Any]) -> None:
+    def _write_state_file(self, snapshot: tuple[int, dict[str, Any]]) -> None:
+        revision, data = snapshot
         with self._persist_lock:
+            if revision <= self._written_revision:
+                return
             tmp = None
             try:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE_PATH.parent, delete=False) as f:
@@ -96,6 +107,7 @@ class MpvPlayer:
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, STATE_PATH)
+                self._written_revision = revision
             except OSError as exc:
                 logger.warning("Unable to persist music state: %s", exc)
             finally:
@@ -239,6 +251,7 @@ class MpvPlayer:
                 elif event == "file-loaded" and self._loading and self._load_started:
                     self._file_loaded.set()
                 elif event == "end-file" and msg.get("reason") == "eof":
+                    was_loaded = self._loaded
                     self.is_playing = False
                     self._loaded = False
                     if self._loading:
@@ -246,10 +259,13 @@ class MpvPlayer:
                             self._file_load_error = "音源在播放前已经结束"
                             self._file_loaded.set()
                         continue
-                    await ws_hub.broadcast("music", self.status())
-                    if self._auto_advance_task and not self._auto_advance_task.done():
-                        self._auto_advance_task.cancel()
-                    self._auto_advance_task = asyncio.create_task(self.next_track(auto_advance=True))
+                    generation = self._play_generation
+                    if was_loaded and not self._stopping and not self._shutting_down:
+                        await ws_hub.broadcast("music", self.status())
+                        if generation == self._play_generation:
+                            self._auto_advance_task = asyncio.create_task(
+                                self.next_track(auto_advance=True, generation=generation)
+                            )
                 elif event == "end-file" and msg.get("reason") == "error":
                     self._loaded = False
                     self.is_playing = False
@@ -285,11 +301,21 @@ class MpvPlayer:
                 fut.set_result({"error": "ipc closed"})
         self._pending.clear()
 
-    async def shutdown(self) -> None:
-        if self._auto_advance_task:
-            self._auto_advance_task.cancel()
-            await asyncio.gather(self._auto_advance_task, return_exceptions=True)
+    def _invalidate_auto_advance(self) -> asyncio.Task[Any] | None:
+        self._play_generation += 1
+        task = self._auto_advance_task
+        if task is not None and task is not asyncio.current_task():
             self._auto_advance_task = None
+            if not task.done():
+                task.cancel()
+            return task
+        return None
+
+    async def shutdown(self) -> None:
+        self._shutting_down = True
+        task = self._invalidate_auto_advance()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         if self._persist_task:
             await asyncio.gather(self._persist_task, return_exceptions=True)
             self._persist_task = None
@@ -351,13 +377,7 @@ class MpvPlayer:
         add_to_queue: bool = True,
         queue: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        if (
-            self._auto_advance_task
-            and not self._auto_advance_task.done()
-            and self._auto_advance_task is not asyncio.current_task()
-        ):
-            self._auto_advance_task.cancel()
-            self._auto_advance_task = None
+        self._invalidate_auto_advance()
         self._file_loaded.clear()
         self._file_load_error = None
         self._load_started = False
@@ -535,8 +555,10 @@ class MpvPlayer:
             ordered.append(self.queue_index)
         return ordered
 
-    async def next_track(self, auto_advance: bool = False) -> dict[str, Any]:
+    async def next_track(self, auto_advance: bool = False, *, generation: int | None = None) -> dict[str, Any]:
         async with self._play_lock:
+            if generation is not None and generation != self._play_generation:
+                return self.status()
             n = len(self.queue)
             if n == 0:
                 return {**self.status(), "ok": False, "error": "播放队列为空"}
@@ -608,8 +630,13 @@ class MpvPlayer:
         await ws_hub.broadcast("music", result)
         return result
 
-    async def toggle_pause(self) -> dict[str, Any]:
+    async def toggle_pause(self, *, playing: bool | None = None) -> dict[str, Any]:
         async with self._play_lock:
+            target = not self.is_playing if playing is None else playing
+            if playing is not None and self.is_playing == target:
+                if not target:
+                    self._invalidate_auto_advance()
+                return {**self.status(), "playback_changed": False}
             if not self._loaded:
                 if not self.current_track:
                     return {**self.status(), "ok": False, "error": "当前没有可播放的歌曲"}
@@ -621,7 +648,7 @@ class MpvPlayer:
                 if result.get("ok") is not False and position > 0:
                     return await self._seek_unlocked(position)
                 return self.status() if result.get("ok") is not False else result
-            target = not self.is_playing
+            self._invalidate_auto_advance()
             if target and HAS_MPV and self._duck_depth:
                 async with self._duck_lock:
                     if self._duck_depth and self._saved_volume is None:
@@ -635,8 +662,14 @@ class MpvPlayer:
             return self.status()
 
     async def stop(self) -> dict[str, Any]:
+        self._invalidate_auto_advance()
         async with self._play_lock:
-            result = await self._send_cmd(["stop"])
+            self._invalidate_auto_advance()
+            self._stopping = True
+            try:
+                result = await self._send_cmd(["stop"])
+            finally:
+                self._stopping = False
             if HAS_MPV and result.get("error") != "success":
                 return {**self.status(), "ok": False, "error": result.get("error")}
             self._loaded = False
@@ -715,7 +748,8 @@ class MpvPlayer:
                     return {"ok": False, "error": result.get("error"), "audio_device": previous}
             if previous != device:
                 try:
-                    await config_store.patch({"music": {"audio_device": device}})
+                    # Voice config subscribers may cancel and wait for this route operation.
+                    await config_store.patch({"music": {"audio_device": device}}, wait_for_notifications=False)
                 except Exception as exc:
                     if config_store.config.music.audio_device != device:
                         if live:

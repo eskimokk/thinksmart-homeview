@@ -123,6 +123,9 @@ if command -v fc-list >/dev/null 2>&1 && [ -z "$(fc-list :lang=zh 2>/dev/null ||
   sudo fc-cache -fv >/dev/null 2>&1 || true
 fi
 chmod +x "$REPO_DIR/deploy/kiosk/launch-sway.sh" "$REPO_DIR/deploy/kiosk/launch-kiosk.py" "$REPO_DIR/deploy/kiosk/thinksmart-kiosk.py"
+if [ -f "$HOME/.config/gtk-4.0/settings.ini" ]; then
+  sed -i '/^gtk-modules=/d' "$HOME/.config/gtk-4.0/settings.ini"
+fi
 mkdir -p ~/.config/sway
 cp "$REPO_DIR/deploy/sway/config" ~/.config/sway/config
 test -x "$REPO_DIR/deploy/kiosk/launch-sway.sh"

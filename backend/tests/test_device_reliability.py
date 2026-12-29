@@ -1,6 +1,9 @@
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -10,16 +13,396 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 
 from app.config import AppConfig, ConfigStore, MusicConfig, config_store
-from app.services.asr_client import _run_stream
+from app.services.asr_client import _run_stream, asr_client
 from app.services.hardware import DMIC_GAIN, HardwareService
 from app.services.mpv_player import MpvPlayer
 from app.services.netease import NetEaseService
 from app.services.tts_service import TtsService, WAKE_ACK_WAV
 from app.services.vcnl4200 import Vcnl4200
 from app.services.voice_listener import VoiceListener, _open_input_stream
+from app.ws_hub import WebSocketHub, ws_hub
 
 
 class DeviceReliabilityTests(unittest.TestCase):
+    def test_cancelled_config_save_does_not_overwrite_newer_patch(self):
+        async def scenario(store):
+            entered, unblock = threading.Event(), threading.Event()
+            original_save = store.save
+
+            def save(config):
+                if config.voice.wake_word != "新唤醒词":
+                    entered.set()
+                    if not unblock.wait(2):
+                        raise TimeoutError("test write was not released")
+                return original_save(config)
+
+            with patch.object(store, "save", save):
+                first = asyncio.create_task(store.patch({"screen": {"brightness": 31}}))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                    first.cancel()
+                    await asyncio.gather(first, return_exceptions=True)
+                    second = asyncio.create_task(store.patch({"voice": {"wake_word": "新唤醒词"}}))
+                    await asyncio.sleep(0)
+                    self.assertFalse(second.done())
+                finally:
+                    unblock.set()
+                saved = await asyncio.wait_for(second, 2)
+                self.assertEqual(saved.screen.brightness, 31)
+                self.assertEqual(store.load().voice.wake_word, "新唤醒词")
+
+        with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
+            asyncio.run(scenario(ConfigStore()))
+
+    def test_audio_route_can_persist_while_config_subscribers_wait(self):
+        async def scenario(store):
+            player = MpvPlayer()
+            subscriber_entered, finish_route = asyncio.Event(), asyncio.Event()
+
+            async def subscriber(prev, saved):
+                if prev.voice.kws_enabled != saved.voice.kws_enabled:
+                    subscriber_entered.set()
+                    await finish_route.wait()
+
+            store.subscribe(subscriber)
+            with patch("app.services.mpv_player.config_store", store):
+                patch_voice = asyncio.create_task(store.patch({"voice": {"kws_enabled": not store.config.voice.kws_enabled}}))
+                try:
+                    await asyncio.wait_for(subscriber_entered.wait(), 1)
+                    result = await asyncio.wait_for(player.set_audio_device("pipewire/test"), 2)
+                    self.assertTrue(result["ok"])
+                finally:
+                    finish_route.set()
+                await patch_voice
+                await store._notifications
+                self.assertEqual(store.load().music.audio_device, "pipewire/test")
+
+        with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
+            asyncio.run(scenario(ConfigStore()))
+
+    def test_partial_asr_is_never_returned_as_an_executable_transcript(self):
+        class Socket:
+            def __init__(self, events):
+                self.events = events
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def send(self, _data):
+                pass
+
+            async def recv(self):
+                return json.dumps({"header": {"event": "task-started"}})
+
+            async def __aiter__(self):
+                for event in self.events:
+                    yield json.dumps(event)
+
+        async def scenario():
+            for fn, partial, final, finish in (
+                (
+                    asr_client._stream_fun_asr,
+                    {"header": {"event": "result-generated"}, "payload": {"output": {"sentence": {"text": "关闭屏幕", "sentence_end": False}}}},
+                    {"header": {"event": "result-generated"}, "payload": {"output": {"sentence": {"text": "关闭屏幕后打开", "sentence_end": True}}}},
+                    {"header": {"event": "task-finished"}},
+                ),
+                (
+                    asr_client._stream_qwen_realtime,
+                    {"type": "conversation.item.input_audio_transcription.text", "text": "关闭屏幕"},
+                    {"type": "conversation.item.input_audio_transcription.completed", "transcript": "关闭屏幕后打开"},
+                    {"type": "session.finished"},
+                ),
+            ):
+                for events in ([partial], [partial, finish]):
+                    with patch("websockets.connect", return_value=Socket(events)):
+                        with self.assertRaises(RuntimeError):
+                            await fn("test.invalid", "test-key", "test-model", asyncio.Queue(), None)
+                queue = asyncio.Queue()
+                queue.put_nowait(None)
+                with patch("websockets.connect", return_value=Socket([partial, final, finish])):
+                    self.assertEqual(await fn("test.invalid", "test-key", "test-model", queue, None), "关闭屏幕后打开")
+
+        asyncio.run(scenario())
+
+    def test_stop_invalidates_eof_auto_advance_waiting_on_broadcast(self):
+        async def scenario():
+            player = MpvPlayer()
+            player._reader = asyncio.StreamReader()
+            player._loaded = player.is_playing = True
+            eof_entered, unblock = asyncio.Event(), asyncio.Event()
+
+            async def broadcast(*_args):
+                if asyncio.current_task() is listener_task:
+                    eof_entered.set()
+                    await unblock.wait()
+
+            with (
+                patch.object(ws_hub, "broadcast", broadcast),
+                patch.object(player, "_send_cmd", AsyncMock(return_value={"error": "success"})),
+                patch.object(player, "_persist_state_async", AsyncMock()),
+                patch.object(player, "next_track", AsyncMock()) as next_track,
+            ):
+                listener_task = asyncio.create_task(player._ipc_read_loop())
+                player._reader.feed_data(b'{"event":"end-file","reason":"eof"}\n')
+                try:
+                    await asyncio.wait_for(eof_entered.wait(), 1)
+                    self.assertFalse((await player.stop())["is_playing"])
+                finally:
+                    unblock.set()
+                    player._reader.feed_eof()
+                    await listener_task
+                next_track.assert_not_called()
+
+        asyncio.run(scenario())
+
+    def test_websocket_accepts_only_available_slots(self):
+        async def scenario():
+            hub = WebSocketHub()
+            unblock = asyncio.Event()
+            class Peer:
+                def __init__(self):
+                    self.accept = AsyncMock(side_effect=unblock.wait)
+                    self.close = AsyncMock()
+                    self.send_json = AsyncMock()
+
+            hub.MAX_CLIENTS = 2
+            peers = [Peer() for _ in range(3)]
+            tasks = [asyncio.create_task(hub.connect(peer)) for peer in peers]
+            await asyncio.sleep(0)
+            unblock.set()
+            self.assertEqual(await asyncio.gather(*tasks), [True, True, False])
+            await asyncio.gather(*(hub.disconnect(peer) for peer in peers))
+
+        asyncio.run(scenario())
+
+    def test_slow_websocket_does_not_delay_voice_and_reconnect_gets_snapshot(self):
+        async def scenario():
+            hub = WebSocketHub()
+            hub.SEND_TIMEOUT = 0.1
+            slow_started, slow_closed = asyncio.Event(), asyncio.Event()
+            quick_messages = asyncio.Queue()
+
+            async def blocked_send(_message):
+                slow_started.set()
+                await asyncio.Event().wait()
+
+            async def close_slow(**_kwargs):
+                slow_closed.set()
+
+            class Peer:
+                accept = AsyncMock()
+                close = AsyncMock()
+                async def send_json(self, message):
+                    quick_messages.put_nowait(message)
+
+            slow, fast = Peer(), Peer()
+            slow.send_json = blocked_send
+            slow.close = close_slow
+            await hub.connect(slow)
+            await hub.connect(fast, voice_epoch="current")
+            await asyncio.wait_for(slow_started.wait(), 1)
+            identity = {"turn_epoch": "current", "turn_id": 12}
+            for i in range(40):
+                await hub.broadcast("voice", {"state": "listening", "text": str(i), **identity})
+            await hub.broadcast("voice", {"state": "done", "reply": "完成", **identity})
+            await hub.broadcast("voice", {"state": "thinking", "turn_epoch": "current", "turn_id": 11})
+
+            async def read():
+                return await asyncio.wait_for(quick_messages.get(), 1)
+
+            self.assertEqual(await read(), {"type": "voice_sync", "payload": {"state": "idle", "turn_epoch": "current"}})
+            self.assertEqual((await read())["payload"]["text"], "39")
+            self.assertEqual((await read())["payload"]["reply"], "完成")
+            await read()
+            await asyncio.wait_for(slow_closed.wait(), 1)
+            await hub.disconnect(fast)
+            await hub.connect(fast)
+            self.assertEqual((await read())["payload"], {"state": "done", "reply": "完成", **identity})
+            hub.VOICE_RESULT_TTL = 0
+            self.assertEqual(hub.voice_snapshot(), {"state": "idle", "result_expired": True, **identity})
+            await hub.disconnect(fast)
+
+        asyncio.run(scenario())
+
+    def test_mpv_new_snapshot_survives_late_older_checkpoint(self):
+        with tempfile.TemporaryDirectory() as root, patch("app.services.mpv_player.STATE_PATH", Path(root) / "state.json"):
+            player = MpvPlayer()
+            player.position = 20
+            player.queue = [{"id": 1}]
+            old = player._state_snapshot()
+            player.queue[0]["id"] = 2
+            player.position = 50
+            self.assertEqual(old[1]["queue"], [{"id": 1}])
+            player._persist_state()
+            player._write_state_file(old)
+            restored = MpvPlayer()
+            self.assertEqual(restored.queue, [{"id": 2}])
+            self.assertEqual(restored.position, 50)
+
+    def test_wifi_watchdog_never_disconnects_new_connection(self):
+        watchdog = Path(__file__).resolve().parents[2] / "deploy/scripts/wifi-watchdog.sh"
+        with tempfile.TemporaryDirectory() as root:
+            tools = Path(root)
+            scripts = {
+                "ping": "touch probed\nexit 1",
+                "arping": "exit 1",
+                "sleep": "exit 0",
+                "ip": 'case "$*" in *"route show"*) echo "default via 192.0.2.1";; esac',
+                "nmcli": '''
+case "$*" in
+  *"dev status"*) [ ! -f down ] && echo "wlan0:connected" || echo "wlan0:disconnected" ;;
+  *"show --active"*)
+    if [ ! -f down ]; then
+      [ -f probed ] && [ "$TEST_SWITCH" = yes ] && echo "new:wlan0" || echo "old:wlan0"
+    fi ;;
+  "con down uuid old") echo "$*" >> calls; touch down ;;
+  *) echo "$*" >> calls ;;
+esac''',
+            }
+            for name, contents in scripts.items():
+                script = tools / name
+                script.write_text("#!/bin/bash\n" + contents + "\n")
+                script.chmod(0o755)
+            for switch in ("yes", "no"):
+                subprocess.run(
+                    ["bash", str(watchdog)], cwd=root, check=True, capture_output=True, timeout=5,
+                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_SWITCH": switch},
+                )
+                (tools / "probed").unlink()
+                if switch == "yes":
+                    self.assertFalse((tools / "calls").exists())
+            self.assertEqual((tools / "calls").read_text().splitlines(), [
+                "con down uuid old", "--wait 20 con up uuid old ifname wlan0",
+            ])
+
+    def test_failed_config_brightness_keeps_actual_value_and_retries(self):
+        async def scenario():
+            previous = AppConfig()
+            updated = previous.model_copy(deep=True)
+            updated.screen.brightness = 48
+            hw = HardwareService()
+            hw._brightness = 70
+            with tempfile.TemporaryDirectory() as root, patch.object(config_store, "config", updated):
+                path = Path(root)
+                (path / "brightness").mkdir()
+                (path / "max_brightness").write_text("1000")
+                with patch.object(hw, "_find_backlight_path", return_value=path):
+                    await hw.on_config_updated(previous, updated)
+                    self.assertEqual(hw._brightness, 70)
+                    self.assertEqual(hw._pending_brightness, 48)
+                    (path / "brightness").rmdir()
+                    await hw._retry_configured_brightness(hw._next_brightness_attempt)
+                    self.assertEqual((path / "brightness").read_text(), "480")
+                    self.assertEqual(hw._brightness, 48)
+                    self.assertIsNone(hw._pending_brightness)
+
+        asyncio.run(scenario())
+
+    def test_local_listen_reuses_kws_during_cold_device_selection(self):
+        async def scenario():
+            listener = VoiceListener()
+            selecting, release = threading.Event(), threading.Event()
+            opened = []
+
+            def select():
+                selecting.set()
+                if not release.wait(2):
+                    raise TimeoutError("test input selection never released")
+                return None, 2, False
+
+            @asynccontextmanager
+            async def open_stream(**kwargs):
+                opened.append(kwargs)
+                yield
+
+            async def handle(*_args, result_future=None, turn_id=None, **_kwargs):
+                result_future.set_result({"ok": True, "turn_id": turn_id})
+
+            with (
+                patch.object(listener, "_build_spotter", return_value=MagicMock()),
+                patch.object(listener, "_handle_utterance_in_stream", side_effect=handle),
+                patch("app.services.voice_listener._select_input_device_and_channels", side_effect=select),
+                patch("app.services.voice_listener._open_input_stream", side_effect=open_stream),
+                patch("app.services.voice_listener.hardware_service.ensure_builtin_microphone", new=AsyncMock()),
+            ):
+                listener._kws_task = asyncio.create_task(listener._kws_loop())
+                try:
+                    self.assertTrue(await asyncio.to_thread(selecting.wait, 1))
+                    manual = asyncio.create_task(listener.start_local_listen())
+                    await asyncio.sleep(0)
+                    self.assertTrue(listener._manual_trigger_event.is_set())
+                    self.assertEqual(opened, [])
+                    release.set()
+                    self.assertTrue((await asyncio.wait_for(manual, 1))["ok"])
+                    self.assertEqual(len(opened), 1)
+                finally:
+                    release.set()
+                    listener._kws_task.cancel()
+                    await asyncio.gather(listener._kws_task, return_exceptions=True)
+
+        asyncio.run(scenario())
+
+    def test_local_listen_reserves_one_shot_before_native_input_is_released(self):
+        async def scenario():
+            listener = VoiceListener()
+            turn_before = listener._last_started_turn_id
+            with (
+                patch("app.services.voice_listener.mpv_player.duck", new=AsyncMock()) as duck,
+                patch("app.services.voice_listener._open_input_stream") as open_stream,
+                patch("app.services.voice_listener.asr_client.discard_prewarm", new=AsyncMock()),
+                patch.object(listener, "interrupt_active_response", new=AsyncMock()),
+            ):
+                async with listener._input_lock:
+                    first = asyncio.create_task(listener.start_local_listen(client_turn_id="first"))
+                    await asyncio.sleep(0)
+                    self.assertTrue(listener._listening)
+                    self.assertIsNone(listener._active_capture_turn_id)
+                    old_stop = await listener.stop_listening(target_turn_id=1, target_client_turn_id="old")
+                    self.assertTrue(old_stop["superseded"])
+                    self.assertFalse(listener._stop_event.is_set())
+                    second = await asyncio.wait_for(listener.start_local_listen(client_turn_id="second"), 1)
+                    self.assertEqual(second["error"], "已经在聆听中")
+                    self.assertEqual(listener._last_started_turn_id, turn_before)
+                    stop = asyncio.create_task(listener.stop_listening(target_client_turn_id="first"))
+                    await listener._stop_event.wait()
+                    self.assertFalse(stop.done())
+                first_result = await asyncio.wait_for(first, 1)
+                stop_result = await asyncio.wait_for(stop, 1)
+                self.assertTrue(first_result["interrupted"])
+                self.assertTrue(stop_result["released"])
+                self.assertFalse(stop_result.get("superseded", False))
+                self.assertEqual(listener._last_started_turn_id, turn_before)
+                duck.assert_not_awaited()
+                open_stream.assert_not_called()
+                self.assertFalse(listener._input_lock.locked())
+
+        asyncio.run(scenario())
+
+    def test_auto_brightness_clears_failed_manual_brightness(self):
+        async def scenario():
+            previous = AppConfig()
+            previous.screen.brightness = 80
+            previous.screen.auto_brightness = False
+            automatic = previous.model_copy(deep=True)
+            automatic.screen.auto_brightness = True
+            hw = HardwareService()
+            hw._brightness = 25
+            hw._pending_brightness = 80
+            with patch.object(config_store, "config", automatic), patch.object(hw, "_apply_brightness") as apply:
+                await hw.on_config_updated(previous, automatic)
+                self.assertIsNone(hw._pending_brightness)
+                # State may have been saved before its notification is processed.
+                hw._pending_brightness = 80
+                await hw._retry_configured_brightness(float("inf"))
+                self.assertIsNone(hw._pending_brightness)
+                apply.assert_not_called()
+                self.assertEqual(hw._brightness, 25)
+
+        asyncio.run(scenario())
+
     def test_aec_uses_only_native_speaker_monitor(self):
         from app.services.voice_listener import _aec_reference_sink
 
@@ -330,9 +713,40 @@ class DeviceReliabilityTests(unittest.TestCase):
         updated = previous.model_copy(deep=True)
         updated.screen.auto_brightness = False
         hw._brightness = 38
-        with patch.object(hw, "_find_backlight_path", return_value=None), patch("app.services.hardware.IS_LINUX", False):
+        with patch.object(hw, "_find_backlight_path", return_value=None), patch("app.services.hardware.IS_LINUX", False), patch.object(config_store, "config", updated):
             asyncio.run(hw.on_config_updated(previous, updated))
         self.assertEqual(hw._brightness, 70)
+
+    def test_brightness_previews_skip_disk_and_commit_latest_value(self):
+        async def scenario(store):
+            with patch("app.services.hardware.config_store", store), patch("app.services.hardware.IS_LINUX", False):
+                hw = HardwareService()
+                store.subscribe(hw.on_config_updated)
+                for percent in (20, 30, 40):
+                    result = await hw.set_brightness_async(percent, preview=True)
+                    self.assertEqual(result["brightness"], percent)
+                self.assertFalse(path.exists())
+                result = await hw.set_brightness_async(40)
+                self.assertEqual(result["brightness"], 40)
+                self.assertEqual(store.load().screen.brightness, 40)
+                await store._notifications
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.yaml"
+            with patch("app.config.CONFIG_PATH", path):
+                asyncio.run(scenario(ConfigStore()))
+
+    def test_power_request_reports_systemctl_failure(self):
+        async def scenario():
+            hw = HardwareService()
+            with (
+                patch("app.services.hardware.IS_LINUX", True),
+                patch("app.services.hardware.subprocess.run", return_value=SimpleNamespace(returncode=1, stderr="access denied")),
+            ):
+                self.assertEqual(await hw.safe_halt(), {"ok": False, "action": "halt", "error": "access denied"})
+                self.assertEqual(await hw.reboot(), {"ok": False, "action": "reboot", "error": "access denied"})
+
+        asyncio.run(scenario())
 
     def test_legacy_aec_route_migrates_and_failed_config_save_is_atomic(self):
         self.assertEqual(MusicConfig(audio_device="pipewire/thinksmart_aec_sink").audio_device, "pipewire")
@@ -390,6 +804,37 @@ class DeviceReliabilityTests(unittest.TestCase):
                 finally:
                     release.set()
                 await asyncio.wait_for(task, timeout=0.5)
+                stream.__exit__.assert_called_once()
+
+        asyncio.run(scenario())
+
+    def test_native_audio_cancel_waits_for_late_open_and_close(self):
+        started, release = threading.Event(), threading.Event()
+        stream = MagicMock()
+
+        def open_native(**_kwargs):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test native open never released")
+            return stream
+
+        async def scenario():
+            async def capture():
+                async with _open_input_stream():
+                    self.fail("cancelled native capture must not yield the device")
+
+            with patch("app.services.voice_listener.sd.InputStream", side_effect=open_native):
+                task = asyncio.create_task(capture())
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    task.cancel()
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
                 stream.__exit__.assert_called_once()
 
         asyncio.run(scenario())
@@ -943,3 +1388,160 @@ class DeviceReliabilityTests(unittest.TestCase):
         self.assertIn("screen-wake", activate_sh)
         backend_unit = (repo_root / "deploy" / "systemd" / "thinksmart-backend.service").read_text(encoding="utf-8")
         self.assertIn("StartLimitIntervalSec=0", backend_unit)
+
+    def test_scheduled_screen_on_off_and_idle_sleep_suppression(self):
+        from datetime import datetime
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError
+        from app.config import ScreenConfig
+        from app.main import app
+        from app.services.hardware import is_in_schedule_on_window
+        from app.services.voice_agent import voice_agent
+
+        # 1. Config validation normalizes single-digit hour, rejects invalid HH:MM & equal on/off when enabled
+        cfg = ScreenConfig(schedule_enabled=True, schedule_on_time="7:30", schedule_off_time="23:05")
+        self.assertEqual(cfg.schedule_on_time, "07:30")
+        self.assertEqual(cfg.schedule_off_time, "23:05")
+        with self.assertRaises(ValidationError):
+            ScreenConfig(schedule_on_time="25:00")
+        with self.assertRaises(ValidationError):
+            ScreenConfig(schedule_off_time="not-a-time")
+        with self.assertRaises(ValidationError):
+            ScreenConfig(schedule_enabled=True, schedule_on_time="08:00", schedule_off_time="08:00")
+
+        # API PATCH rejects both equal on/off and invalid HH:MM with clean JSON 422 (no ValueError ctx/input)
+        client = TestClient(app)
+        for bad_screen in (
+            {"schedule_enabled": True, "schedule_on_time": "09:00", "schedule_off_time": "09:00"},
+            {"schedule_enabled": True, "schedule_on_time": "25:00", "schedule_off_time": "23:00"},
+        ):
+            resp = client.patch("/api/system/config", json={"screen": bad_screen})
+            self.assertEqual(resp.status_code, 422)
+            detail = resp.json()["detail"]
+            self.assertIsInstance(detail, list)
+            self.assertNotIn("ctx", detail[0])
+            self.assertNotIn("input", detail[0])
+
+        # Legacy invalid config on disk degrades schedule_enabled=False instead of blocking idle sleep
+        with tempfile.TemporaryDirectory() as legacy_root:
+            legacy_path = Path(legacy_root) / "config.yaml"
+            legacy_path.write_text(
+                "screen:\n  auto_sleep_seconds: 120\n  schedule_enabled: true\n  schedule_on_time: '08:00'\n  schedule_off_time: '08:00'\n",
+                encoding="utf-8",
+            )
+            with patch("app.config.CONFIG_PATH", legacy_path):
+                legacy_store = ConfigStore()
+                self.assertFalse(legacy_store.config.screen.schedule_enabled)
+                self.assertEqual(legacy_store.config.screen.auto_sleep_seconds, 120)
+
+        # 2. Overnight window helper (e.g. ON 22:00, OFF 06:00)
+        self.assertTrue(is_in_schedule_on_window(23 * 60, 22 * 60, 6 * 60))
+        self.assertTrue(is_in_schedule_on_window(5 * 60 + 59, 22 * 60, 6 * 60))
+        self.assertFalse(is_in_schedule_on_window(6 * 60, 22 * 60, 6 * 60))
+        self.assertFalse(is_in_schedule_on_window(12 * 60, 22 * 60, 6 * 60))
+        self.assertIsNone(is_in_schedule_on_window(12 * 60, 8 * 60, 8 * 60))
+
+        async def scenario(store):
+            hw = HardwareService()
+            hw._screen_on = True
+            fail_next_sleep = [True]
+
+            async def mock_sleep(*, _from_schedule=False):
+                if not _from_schedule:
+                    hw._clear_pending_schedule_action()
+                if fail_next_sleep[0]:
+                    fail_next_sleep[0] = False
+                    return {"screen_on": True, "brightness": 70, "error": "Backlight write busy"}
+                hw._screen_on = False
+                return {"screen_on": False, "brightness": 0, "error": None}
+
+            async def mock_wake(*, _from_schedule=False):
+                if not _from_schedule:
+                    hw._clear_pending_schedule_action()
+                hw._screen_on = True
+                return {"screen_on": True, "brightness": 70, "error": None}
+
+            hw.sleep_screen = AsyncMock(side_effect=mock_sleep)
+            hw.wake_screen = AsyncMock(side_effect=mock_wake)
+
+            with patch("app.services.hardware.config_store", store), patch("app.services.voice_agent.config_store", store):
+                await store.patch({
+                    "screen": {
+                        "auto_sleep_seconds": 10,
+                        "schedule_enabled": True,
+                        "schedule_on_time": "07:30",
+                        "schedule_off_time": "23:00",
+                    }
+                })
+
+                # Cold start inside OFF window (02:00): pure edge semantics keeps screen ON until next edge
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 2, 0), mono_now=10.0)
+                hw.sleep_screen.assert_not_called()
+                self.assertTrue(hw._screen_on)
+
+                # Re-baseline inside ON window (22:59): does not trigger immediately
+                hw._last_schedule_in_on_window = None
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 22, 59), mono_now=100.0)
+                hw.sleep_screen.assert_not_called()
+
+                # Crossing OFF boundary (23:00): first backlight write fails -> pending retry scheduled
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 23, 0), mono_now=101.0)
+                self.assertEqual(hw.sleep_screen.await_count, 1)
+                self.assertTrue(hw._screen_on)
+                self.assertEqual(hw._pending_schedule_action, "sleep")
+
+                # Before retry interval (103.0 < 106.0): does not spam
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 23, 0), mono_now=103.0)
+                self.assertEqual(hw.sleep_screen.await_count, 1)
+
+                # After retry interval (106.5 >= 106.0): retries and succeeds
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 23, 0), mono_now=106.5)
+                self.assertEqual(hw.sleep_screen.await_count, 2)
+                self.assertFalse(hw._screen_on)
+                self.assertIsNone(hw._pending_schedule_action)
+
+                # Manual wake during OFF window (23:15): schedule must NOT fight user
+                await hw.wake_screen()
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 28, 23, 15), mono_now=200.0)
+                self.assertEqual(hw.sleep_screen.await_count, 2)
+
+                # Crossing ON boundary (07:30) while sleeping: wakes once
+                hw._screen_on = False
+                await hw._evaluate_screen_schedule(datetime(2026, 12, 29, 7, 30), mono_now=300.0)
+                self.assertEqual(hw.wake_screen.await_count, 2)
+                self.assertTrue(hw._screen_on)
+
+                # Idle auto-sleep is suppressed while effective schedule is enabled
+                hw._last_activity = 0.0
+                with patch("app.services.hardware.IS_LINUX", False), patch("app.services.hardware.asyncio.sleep", side_effect=asyncio.CancelledError):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await hw._proximity_loop()
+                self.assertEqual(hw.sleep_screen.await_count, 2)
+
+                # Disabling schedule resets last_activity so screen doesn't immediately sleep
+                prev = store.config.model_copy(deep=True)
+                saved = await store.patch({"screen": {"schedule_enabled": False}})
+                await hw.on_config_updated(prev, saved)
+                self.assertGreater(hw._last_activity, 0.0)
+                self.assertIsNone(hw._last_schedule_in_on_window)
+
+                # Voice tool rejects equal on/off times explicitly
+                bad_res = await voice_agent.execute_tool(
+                    "display_set_schedule",
+                    {"enabled": True, "on_time": "08:00", "off_time": "8:00"},
+                )
+                self.assertFalse(bad_res["ok"])
+                self.assertIn("不能相同", bad_res["spoken"])
+
+                # Voice tool updates valid schedule config cleanly
+                res = await voice_agent.execute_tool(
+                    "display_set_schedule",
+                    {"enabled": True, "on_time": "8:00", "off_time": "22:30"},
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["schedule_enabled"])
+                self.assertEqual(res["schedule_on_time"], "08:00")
+                self.assertEqual(res["schedule_off_time"], "22:30")
+
+        with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
+            asyncio.run(scenario(ConfigStore()))

@@ -12,6 +12,7 @@ import {
   type HaEntity,
   type PhotoGalleryState,
   type SystemInfo,
+  type VoiceCommandResult,
   type VoiceState,
   type WeatherState,
 } from "../api/client";
@@ -51,6 +52,9 @@ const DEFAULT_CONFIG: AppConfig = {
     proximity_wake: true,
     proximity_threshold: 35,
     auto_brightness: false,
+    schedule_enabled: false,
+    schedule_on_time: "07:30",
+    schedule_off_time: "23:00",
   },
   home_assistant: { enabled: false, url: "", token: "", entities: [] },
   music: { mpv_socket: "/tmp/thinksmart-mpv.sock", duck_volume: 20, audio_device: "pipewire" },
@@ -102,6 +106,7 @@ export const useAppStore = defineStore("app", () => {
   const wsConnected = ref<boolean>(false);
   const photoChromeVisible = ref<boolean>(true);
   const voicePinned = ref<boolean>(false);
+  const voiceManualListenSeq = ref<number>(0);
   const voice = ref<VoiceState>({ visible: false, state: "idle", text: "", reply: "", actions: [] });
   const volumeHud = ref<{ visible: boolean; volume: number; muted: boolean }>({
     visible: false,
@@ -122,6 +127,81 @@ export const useAppStore = defineStore("app", () => {
   let lifecycleRunning = false;
   let lastHydrationStarted = 0;
   let voiceHideTimer: number | null = null;
+  let voiceTextGen = 0;
+  let voiceClientTurnSeq = 0;
+  const clientInstanceId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  let voiceDismissedSession = false;
+  let activeVoiceEpoch: string | null = null;
+  const retiredVoiceEpochs = new Set<string>();
+  let activeVoiceTurnId: number | null = null;
+  let activeVoicePhase = 0;
+  let dismissedVoiceTurnId: number | null = null;
+  let activeClientTurnId: string | null = null;
+  let pendingManualClientTurnId: string | null = null;
+  const dismissedClientTurnIds = new Set<string>();
+  let pendingTextCommand: string | null = null;
+  let pendingTextTurnId: number | null = null;
+  let pendingTextClientTurnId: string | null = null;
+
+  const VOICE_PHASE_RANK: Record<VoiceState["state"], number> = {
+    idle: 0,
+    listening: 1,
+    thinking: 2,
+    done: 3,
+  };
+
+  function nextClientTurnId(): string {
+    voiceClientTurnSeq += 1;
+    return `c-${clientInstanceId}-${voiceClientTurnSeq}`;
+  }
+
+  function consumePendingManualClientTurnId(): string {
+    const cid = pendingManualClientTurnId;
+    pendingManualClientTurnId = null;
+    return cid || nextClientTurnId();
+  }
+
+  function rememberRetiredEpoch(epoch: string) {
+    retiredVoiceEpochs.add(epoch);
+    if (retiredVoiceEpochs.size > 32) {
+      const oldest = retiredVoiceEpochs.values().next().value;
+      if (oldest) retiredVoiceEpochs.delete(oldest);
+    }
+  }
+
+  function rememberDismissedClientTurn(cid: string | null | undefined) {
+    if (!cid) return;
+    dismissedClientTurnIds.add(cid);
+    if (dismissedClientTurnIds.size > 32) {
+      const oldest = dismissedClientTurnIds.values().next().value;
+      if (oldest) dismissedClientTurnIds.delete(oldest);
+    }
+  }
+
+  function acceptOrSwitchEpoch(epoch: string | null | undefined): "ok" | "switched" | "retired" {
+    if (!epoch) return "ok";
+    if (retiredVoiceEpochs.has(epoch)) {
+      return "retired";
+    }
+    if (activeVoiceEpoch !== null && activeVoiceEpoch !== epoch) {
+      // Backend process restarted (new epoch) -> retire the old epoch permanently so late old-process responses
+      // can NEVER reactivate it, and reset monotonic turn watermarks cleanly.
+      rememberRetiredEpoch(activeVoiceEpoch);
+      activeVoiceEpoch = epoch;
+      activeVoiceTurnId = null;
+      activeVoicePhase = 0;
+      dismissedVoiceTurnId = null;
+      voiceDismissedSession = false;
+      return "switched";
+    }
+    if (activeVoiceEpoch === null) {
+      activeVoiceEpoch = epoch;
+    }
+    return "ok";
+  }
 
   const isDaytime = computed(() => {
     const h = now.value.getHours();
@@ -346,7 +426,157 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  function setVoiceState(next: Partial<VoiceState> & { state: VoiceState["state"] }) {
+  function setVoiceState(
+    next: Partial<VoiceState> & { state: VoiceState["state"] },
+    options?: { source?: "ws" | "local" },
+  ) {
+    const source = options?.source ?? "local";
+    const incomingEpoch = typeof next.turn_epoch === "string" && next.turn_epoch ? next.turn_epoch : null;
+    const incomingTurnId = typeof next.turn_id === "number" ? next.turn_id : null;
+    const incomingClientTurnId =
+      typeof next.client_turn_id === "string" && next.client_turn_id ? next.client_turn_id : null;
+
+    if (source === "local" && next.state === "done" && incomingClientTurnId !== null &&
+        incomingClientTurnId !== activeClientTurnId) return;
+
+    // 0) Reject events tagged with a client_turn_id the user already dismissed (even before its 1st server frame!)
+    if (incomingClientTurnId && dismissedClientTurnIds.has(incomingClientTurnId)) {
+      if (incomingEpoch && activeVoiceEpoch === incomingEpoch && incomingTurnId !== null) {
+        dismissedVoiceTurnId = Math.max(dismissedVoiceTurnId ?? 0, incomingTurnId);
+      }
+      return;
+    }
+
+    // 1) Epoch check: retired epochs are permanently rejected; brand-new epoch resets watermarks.
+    if (incomingEpoch) {
+      const epochStatus = acceptOrSwitchEpoch(incomingEpoch);
+      if (epochStatus === "retired") {
+        return;
+      }
+    }
+
+    // 2) Turn-ID monotonicity & dismissed-turn suppression
+    if (incomingTurnId !== null) {
+      if (dismissedVoiceTurnId !== null && incomingTurnId <= dismissedVoiceTurnId) {
+        return;
+      }
+      if (activeVoiceTurnId !== null && incomingTurnId < activeVoiceTurnId) {
+        return;
+      }
+    }
+
+    // A local optimistic turn carries a brand-new client_turn_id (no server turn_id yet) when starting
+    // listening or thinking — NEVER a late done/error from a superseded local request!
+    const isNewOptimisticLocalTurn =
+      source === "local" &&
+      (next.state === "listening" || next.state === "thinking") &&
+      incomingTurnId === null &&
+      incomingClientTurnId !== null &&
+      incomingClientTurnId !== voice.value.client_turn_id;
+
+    const isStrictlyNewerTurn =
+      (incomingTurnId !== null && (activeVoiceTurnId === null || incomingTurnId > activeVoiceTurnId)) ||
+      isNewOptimisticLocalTurn;
+    const isSameServerTurn = incomingTurnId !== null && incomingTurnId === activeVoiceTurnId;
+    const awaitingOwnTurn = voice.value.visible && voice.value.turn_id === undefined && activeClientTurnId !== null;
+    const unrelatedToOwnTurn = awaitingOwnTurn && incomingClientTurnId !== activeClientTurnId;
+    if (source === "ws" && next.state !== "idle" && unrelatedToOwnTurn && !isStrictlyNewerTurn) {
+      return;
+    }
+
+    // 3) Idle from an older or unrelated turn must NEVER cancel a newer or unbound optimistic local turn!
+    if (next.state === "idle") {
+      if (source === "ws") {
+        // An optimistic local turn is displayed without a server turn_id yet:
+        // ignore idle frames that do not carry its exact client_turn_id (e.g. previous turn A's late idle).
+        if (unrelatedToOwnTurn) return;
+        if (incomingClientTurnId !== null && activeClientTurnId !== null && incomingClientTurnId !== activeClientTurnId) {
+          return;
+        }
+        if (incomingTurnId !== null) {
+          if (typeof voice.value.turn_id === "number" && incomingTurnId < voice.value.turn_id) {
+            return;
+          }
+          if (activeVoiceTurnId !== null && incomingTurnId < activeVoiceTurnId) {
+            return;
+          }
+        }
+      }
+      clearVoiceHideTimer();
+      voicePinned.value = false;
+      activeVoicePhase = 0;
+      activeClientTurnId = null;
+      voice.value = { visible: false, state: "idle", text: "", reply: "", actions: [] };
+      return;
+    }
+
+    // 4) Same-turn phase regression guard (e.g., delayed WS thinking arriving after HTTP done for the same turn!)
+    const incomingRank = VOICE_PHASE_RANK[next.state];
+    const sameActiveTurn =
+      isSameServerTurn ||
+      (incomingTurnId === null &&
+        incomingClientTurnId !== null &&
+        incomingClientTurnId === activeClientTurnId) ||
+      (incomingTurnId === null &&
+        incomingClientTurnId === null &&
+        source === "ws" &&
+        voice.value.visible &&
+        activeVoiceTurnId !== null &&
+        next.state !== "listening");
+    if (!isStrictlyNewerTurn && sameActiveTurn && incomingRank < activeVoicePhase) {
+      return;
+    }
+
+    let matchesPendingText = false;
+    if (next.state === "listening" || next.state === "thinking") {
+      matchesPendingText =
+        source === "ws" &&
+        next.state === "thinking" &&
+        pendingTextCommand !== null &&
+        ((incomingClientTurnId !== null && incomingClientTurnId === pendingTextClientTurnId) ||
+          (incomingClientTurnId === null &&
+            (next.text ?? "").trim() === pendingTextCommand &&
+            (pendingTextTurnId === null || pendingTextTurnId === incomingTurnId)));
+
+      if (matchesPendingText) {
+        if (incomingTurnId !== null) pendingTextTurnId = incomingTurnId;
+      } else if (
+        source === "ws" &&
+        (next.state === "listening" ||
+          isStrictlyNewerTurn ||
+          (pendingTextCommand !== null && (next.text ?? "").trim() !== pendingTextCommand))
+      ) {
+        voiceTextGen += 1;
+        pendingTextCommand = null;
+        pendingTextTurnId = null;
+        pendingTextClientTurnId = null;
+      }
+
+      voiceDismissedSession = false;
+    } else if (next.state === "done" && voiceDismissedSession && !(source === "ws" && isStrictlyNewerTurn)) {
+      // Bare done without a newer listening/thinking turn cannot reopen a dismissed session.
+      return;
+    }
+
+    if (source === "ws" && next.state === "done" && isStrictlyNewerTurn) {
+      voiceDismissedSession = false;
+    }
+    if (incomingTurnId !== null) {
+      if (activeVoiceTurnId === null || incomingTurnId > activeVoiceTurnId) {
+        activeVoiceTurnId = incomingTurnId;
+        activeVoicePhase = incomingRank;
+      } else if (incomingTurnId === activeVoiceTurnId) {
+        activeVoicePhase = Math.max(activeVoicePhase, incomingRank);
+      }
+    } else {
+      activeVoicePhase = incomingRank;
+    }
+    if (incomingClientTurnId) {
+      activeClientTurnId = incomingClientTurnId;
+    } else if (isStrictlyNewerTurn && !matchesPendingText) {
+      activeClientTurnId = null;
+    }
+
     const nextText = next.text ?? "";
     const nextReply = next.reply ?? "";
     const sameDoneResult =
@@ -357,71 +587,172 @@ export const useAppStore = defineStore("app", () => {
       nextReply === voice.value.reply;
     if (sameDoneResult) {
       if (next.actions?.length && !voice.value.actions.length) {
-        voice.value = { ...voice.value, actions: next.actions };
+        voice.value = {
+          ...voice.value,
+          actions: next.actions,
+          turn_id: incomingTurnId ?? voice.value.turn_id,
+          turn_epoch: incomingEpoch ?? voice.value.turn_epoch,
+          client_turn_id: incomingClientTurnId ?? voice.value.client_turn_id,
+        };
       }
       return;
     }
 
     clearVoiceHideTimer();
-    voicePinned.value = false;
-    if (next.state === "idle") {
-      voice.value = { visible: false, state: "idle", text: "", reply: "", actions: [] };
-      return;
+    // Preserve voicePinned only when enriching an already-visible done of the exact same turn (e.g. TTS failure notice)
+    const isSameTurnDoneEnrichment =
+      next.state === "done" &&
+      voice.value.visible &&
+      voice.value.state === "done" &&
+      (isSameServerTurn || (incomingTurnId === null && nextText === voice.value.text));
+    if (!isSameTurnDoneEnrichment) {
+      voicePinned.value = false;
     }
+
     voice.value = {
       visible: next.visible ?? true,
       state: next.state,
       text: nextText,
       reply: nextReply,
       actions: next.actions ?? [],
+      turn_id: incomingTurnId ?? (isStrictlyNewerTurn ? undefined : voice.value.turn_id),
+      turn_epoch: incomingEpoch ?? (isStrictlyNewerTurn ? undefined : voice.value.turn_epoch),
+      client_turn_id: incomingClientTurnId ?? (isStrictlyNewerTurn ? undefined : voice.value.client_turn_id),
     };
-    if (next.state === "done") {
+    if (next.state === "done" && !voicePinned.value) {
       voiceHideTimer = window.setTimeout(() => (voice.value.visible = false), 7000);
     }
   }
 
   function openVoiceOverlay() {
-    setVoiceState({ state: "listening", text: "", reply: "", actions: [] });
+    voiceDismissedSession = false;
+    voiceTextGen += 1;
+    pendingTextCommand = null;
+    pendingTextTurnId = null;
+    pendingTextClientTurnId = null;
+    activeVoicePhase = 0;
+    const cid = nextClientTurnId();
+    pendingManualClientTurnId = cid;
+    activeClientTurnId = cid;
+    setVoiceState({ state: "listening", text: "请说话…", reply: "", actions: [], client_turn_id: cid });
+    voiceManualListenSeq.value += 1;
   }
 
   function closeVoiceOverlay() {
+    voiceDismissedSession = true;
+    // Only mark the CURRENT displayed turn's server turn_id as dismissed (not an old turn_id when closing an optimistic turn!)
+    if (typeof voice.value.turn_id === "number") {
+      dismissedVoiceTurnId = Math.max(dismissedVoiceTurnId ?? 0, voice.value.turn_id);
+    } else if (activeClientTurnId === null && activeVoiceTurnId !== null) {
+      dismissedVoiceTurnId = Math.max(dismissedVoiceTurnId ?? 0, activeVoiceTurnId);
+    }
+    rememberDismissedClientTurn(activeClientTurnId);
+    rememberDismissedClientTurn(pendingManualClientTurnId);
+    rememberDismissedClientTurn(pendingTextClientTurnId);
+    voiceTextGen += 1;
+    pendingManualClientTurnId = null;
+    pendingTextCommand = null;
+    pendingTextTurnId = null;
+    pendingTextClientTurnId = null;
+    activeClientTurnId = null;
+    activeVoicePhase = 0;
     setVoiceState({ state: "idle" });
+  }
+
+  function dismissVoiceTurnIfActive(meta: {
+    turn_id?: number;
+    turn_epoch?: string;
+    client_turn_id?: string;
+  }) {
+    if (meta.turn_epoch && (retiredVoiceEpochs.has(meta.turn_epoch) || (activeVoiceEpoch && meta.turn_epoch !== activeVoiceEpoch))) {
+      return;
+    }
+    if (typeof meta.turn_id === "number" && activeVoiceTurnId !== null && meta.turn_id < activeVoiceTurnId) {
+      // Stale HTTP response from an older turn -> NEVER close or dismiss the newer active turn!
+      return;
+    }
+    if (meta.client_turn_id && meta.client_turn_id !== activeClientTurnId) {
+      return;
+    }
+    if (typeof meta.turn_id === "number") {
+      dismissedVoiceTurnId = Math.max(dismissedVoiceTurnId ?? 0, meta.turn_id);
+    }
+    rememberDismissedClientTurn(meta.client_turn_id);
+    voiceDismissedSession = true;
+    activeClientTurnId = null;
+    activeVoicePhase = 0;
+    setVoiceState({ state: "idle" });
+  }
+
+  function applyVoiceResult(
+    result: VoiceCommandResult, clientTurnId: string,
+    { fallbackText = "", keepOpenOnDismiss = false } = {},
+  ): boolean {
+    if (clientTurnId !== activeClientTurnId) return false;
+    const identity = {
+      turn_id: result.turn_id,
+      turn_epoch: result.turn_epoch,
+      client_turn_id: clientTurnId,
+    };
+    if (result.interrupted || result.silent_dismiss) {
+      if (!keepOpenOnDismiss) dismissVoiceTurnIfActive(identity);
+      return false;
+    }
+    const reply = result.reply || result.error ||
+      (result.ok === false ? "语音请求失败，请重试。" : "");
+    if (!reply && !result.text && !result.actions?.length && !result.tts_error) {
+      if (!keepOpenOnDismiss) dismissVoiceTurnIfActive(identity);
+      return false;
+    }
+    const displayReply = reply || result.text || (result.actions?.length ? "已完成。" : "");
+    setVoiceState({
+      state: "done",
+      text: result.text || fallbackText,
+      reply: result.tts_error && displayReply ? `${displayReply}（${result.tts_error}）` : (result.tts_error || displayReply),
+      actions: result.actions || [],
+      ...identity,
+    });
+    return result.ok !== false;
   }
 
   async function sendVoiceText(text: string) {
     const trimmed = text.trim();
     if (!trimmed) return;
-    setVoiceState({ state: "thinking", text: trimmed });
+    voiceDismissedSession = false;
+    const reqGen = ++voiceTextGen;
+    const cid = nextClientTurnId();
+    pendingTextCommand = trimmed;
+    pendingTextTurnId = null;
+    pendingTextClientTurnId = cid;
+    activeClientTurnId = cid;
+    activeVoicePhase = 0;
+    setVoiceState({ state: "thinking", text: trimmed, client_turn_id: cid });
     try {
-      const res = await apiPost<{
-        ok?: boolean;
-        error?: string;
-        tts_error?: string;
-        interrupted?: boolean;
-        silent_dismiss?: boolean;
-        reply: string;
-        actions: Array<{ tool: string; args: Record<string, unknown>; result: Record<string, unknown> }>;
-      }>("/api/voice/command", { text: trimmed });
-      if (res.interrupted) return;
-      if (res.silent_dismiss) {
-        closeVoiceOverlay();
-        return;
+      const res = await apiPost<VoiceCommandResult>("/api/voice/command", { text: trimmed, client_turn_id: cid });
+      if (reqGen !== voiceTextGen || dismissedClientTurnIds.has(cid) || activeClientTurnId !== cid) return;
+      if (res.turn_epoch && acceptOrSwitchEpoch(res.turn_epoch) === "retired") return;
+      if (typeof res.turn_id === "number") {
+        if (dismissedVoiceTurnId !== null && res.turn_id <= dismissedVoiceTurnId) return;
+        if (activeVoiceTurnId !== null && res.turn_id < activeVoiceTurnId) return;
       }
-      const reply = res.reply || res.error || "";
-      setVoiceState({
-        state: "done",
-        text: trimmed,
-        reply: res.tts_error ? `${reply}（${res.tts_error}）` : reply,
-        actions: res.actions || [],
-      });
-      await refreshSystemInfo();
+      pendingTextCommand = null;
+      pendingTextTurnId = null;
+      pendingTextClientTurnId = null;
+      if (applyVoiceResult(res, cid, { fallbackText: trimmed })) await refreshSystemInfo();
     } catch (err) {
-      setVoiceState({
-        state: "done",
-        text: trimmed,
-        reply: err instanceof Error ? err.message : "请求失败",
-      });
+      if (reqGen !== voiceTextGen || dismissedClientTurnIds.has(cid)) return;
+      pendingTextCommand = null;
+      pendingTextTurnId = null;
+      pendingTextClientTurnId = null;
+      applyVoiceRequestError(cid, err, "请求失败", trimmed);
     }
+  }
+
+  function applyVoiceRequestError(clientTurnId: string, error: unknown, fallback: string, text = "") {
+    if (activeClientTurnId !== clientTurnId || voice.value.state === "done") return;
+    setVoiceState({
+      state: "done", text, reply: error instanceof Error ? error.message : fallback, client_turn_id: clientTurnId,
+    });
   }
 
   function hydrateDeviceState() {
@@ -439,19 +770,50 @@ export const useAppStore = defineStore("app", () => {
     ]);
   }
 
+  function syncVoiceSnapshot(snapshot: Partial<VoiceState> & { result_expired?: boolean }) {
+    if (!snapshot.state) return;
+    const turnId = snapshot.turn_id;
+    const awaitingOwnTurn = voice.value.visible && voice.value.turn_id === undefined && activeClientTurnId !== null;
+    if (awaitingOwnTurn && snapshot.client_turn_id !== activeClientTurnId &&
+        (snapshot.state === "idle" || snapshot.state === "done")) {
+      acceptOrSwitchEpoch(snapshot.turn_epoch);
+      return;
+    }
+    if (snapshot.state !== "idle") {
+      setVoiceState({ ...snapshot, state: snapshot.state }, { source: "ws" });
+      return;
+    }
+    const epoch = acceptOrSwitchEpoch(snapshot.turn_epoch);
+    if (epoch === "retired") return;
+    if (snapshot.result_expired && voicePinned.value && voice.value.state === "done" &&
+        turnId === voice.value.turn_id && snapshot.turn_epoch === voice.value.turn_epoch) return;
+    if (typeof turnId === "number") {
+      if (activeVoiceTurnId !== null && turnId < activeVoiceTurnId) return;
+      activeVoiceTurnId = turnId;
+      dismissedVoiceTurnId = Math.max(dismissedVoiceTurnId ?? 0, turnId);
+    } else if (epoch !== "switched" && activeVoiceTurnId !== null) {
+      return;
+    }
+    setVoiceState({ state: "idle" });
+  }
+
   function connectWebSocket() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     try {
-      ws = new WebSocket(getWsUrl());
-      ws.onopen = () => {
+      const socket = new WebSocket(getWsUrl());
+      ws = socket;
+      socket.onopen = () => {
+        if (ws !== socket) return;
         wsConnected.value = true;
         hydrateDeviceState();
       };
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (ws !== socket) return;
         wsConnected.value = false;
         if (lifecycleRunning) reconnectTimer = window.setTimeout(connectWebSocket, 3000);
       };
-      ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (ws !== socket) return;
         try {
           const msg = JSON.parse(event.data) as { type: string; payload: Record<string, unknown> };
           if (msg.type === "screen") {
@@ -464,7 +826,9 @@ export const useAppStore = defineStore("app", () => {
             musicStore.applyMusicEvent(msg.payload);
           } else if (msg.type === "voice") {
             const p = msg.payload as Partial<VoiceState>;
-            setVoiceState({ ...p, state: p.state || "done" });
+            setVoiceState({ ...p, state: p.state || "done" }, { source: "ws" });
+          } else if (msg.type === "voice_sync") {
+            syncVoiceSnapshot(msg.payload as Partial<VoiceState>);
           } else if (msg.type === "config") {
             const next = msg.payload as unknown as AppConfig;
             const weatherChanged = JSON.stringify(config.value.weather) !== JSON.stringify(next.weather);
@@ -568,6 +932,7 @@ export const useAppStore = defineStore("app", () => {
     photoChromeVisible,
     revealPhotoChrome,
     voicePinned,
+    voiceManualListenSeq,
     pauseVoiceAutoHide,
     voice,
     volumeHud,
@@ -611,6 +976,11 @@ export const useAppStore = defineStore("app", () => {
     setVoiceState,
     openVoiceOverlay,
     closeVoiceOverlay,
+    dismissVoiceTurnIfActive,
+    nextClientTurnId,
+    consumePendingManualClientTurnId,
     sendVoiceText,
+    applyVoiceResult,
+    applyVoiceRequestError,
   };
 });

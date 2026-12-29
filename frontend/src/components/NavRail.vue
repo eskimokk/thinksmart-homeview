@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { Clock, Disc3, Image, Mic, Moon, Settings, Sparkles, Sun, SunMoon } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
+import HalftoneGlow from "./HalftoneGlow.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -77,26 +78,36 @@ const themeMeta = computed(() => {
 const dimmed = computed(
   () => props.floatingOverMedia && store.photos.length > 0 && !store.photoChromeVisible,
 );
+
+const halftoneTone = computed<"light" | "day">(() =>
+  props.floatingOverMedia || store.resolvedTheme !== "day" ? "light" : "day",
+);
 </script>
 
 <template>
-  <!-- Desktop / Kiosk: Floating Liquid-Glass-style Vertical Pill Rail
-       Mobile (<768px): Compact Bottom Tab Bar (floats over full-bleed photo frame and fades cleanly) -->
+  <!-- Desktop / Kiosk: Floating Smoked Optical Liquid Glass Vertical Pill Rail
+       Mobile (<768px): Floating Optical Liquid Glass Bottom Pill Bar -->
   <aside
     aria-label="主导航"
     :inert="dimmed || undefined"
     :aria-hidden="dimmed ? 'true' : undefined"
     @pointerdown.passive="floatingOverMedia && store.revealPhotoChrome()"
-    class="z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-[46%] md:right-auto md:bottom-auto md:left-3.5 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-y-auto md:rounded-[34px] md:px-2 md:py-3.5"
+    class="liquid-capsule z-30 flex shrink-0 items-center justify-between gap-1 px-1.5 py-1.5 transition-opacity duration-300 md:fixed md:top-[46%] md:right-auto md:bottom-auto md:left-3.5 md:mx-0 md:mb-0 md:max-h-[calc(100vh-20px)] md:w-[82px] md:-translate-y-1/2 md:flex-col md:gap-2.5 md:overflow-y-auto md:rounded-[38px] md:px-2 md:py-3.5"
     :class="[
       floatingOverMedia
-        ? 'surface-clear-media fixed inset-x-2 bottom-2 rounded-[26px] text-white'
-        : 'surface-chrome text-[var(--text-primary)]',
+        ? 'liquid-capsule-media fixed inset-x-2 bottom-2 rounded-[28px]'
+        : 'relative mx-2 mb-2 rounded-[28px]',
       dimmed ? 'pointer-events-none opacity-0' : 'opacity-100',
     ]"
   >
+    <div class="liquid-capsule-chrome" aria-hidden="true">
+      <span class="liquid-capsule-specular" />
+      <span class="liquid-capsule-bottom-rim" />
+      <span class="liquid-capsule-left-rim hidden md:block" />
+    </div>
+
     <!-- Primary Navigation Tabs: Clock / Photo Frame / Music / Settings -->
-    <nav class="flex min-w-0 flex-1 items-center gap-0.5 min-[390px]:gap-1 md:flex-none md:flex-col md:gap-1.5">
+    <nav class="relative z-10 flex min-w-0 flex-1 items-center gap-0.5 min-[390px]:gap-1 md:flex-none md:flex-col md:gap-1.5">
       <button
         v-for="item in navItems"
         :key="item.key"
@@ -104,30 +115,29 @@ const dimmed = computed(
         :title="item.title"
         :aria-current="isNavActive(item.key) ? 'page' : undefined"
         @click="handleNavClick(item.key)"
-        class="flex h-12 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-[18px] px-1 transition-colors md:h-[58px] md:w-[66px] md:flex-none md:gap-1 md:rounded-[20px]"
+        class="relative flex h-12 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-[20px] px-1 transition-colors md:h-[58px] md:w-[66px] md:flex-none md:gap-1 md:rounded-[22px]"
         :class="
           isNavActive(item.key)
-            ? floatingOverMedia
-              ? 'bg-white/22 text-white shadow-sm'
-              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+            ? 'liquid-nav-active'
             : floatingOverMedia
               ? 'text-white/75 hover:bg-white/10'
-              : 'text-[var(--text-secondary)] hover:bg-white/5'
+              : 'text-[var(--text-secondary)] hover:bg-white/6'
         "
       >
-        <component :is="item.icon" :size="20" class="shrink-0 md:h-[22px] md:w-[22px]" />
-        <span class="truncate text-[11px] font-medium leading-none min-[390px]:text-[12px] md:text-[13px]">{{ item.label }}</span>
+        <HalftoneGlow v-if="isNavActive(item.key)" :size="82" :tone="halftoneTone" />
+        <component :is="item.icon" :size="20" class="relative z-10 shrink-0 md:h-[22px] md:w-[22px]" />
+        <span class="relative z-10 truncate text-[11px] font-medium leading-none min-[390px]:text-[12px] md:text-[13px]">{{ item.label }}</span>
       </button>
     </nav>
 
     <div
-      class="hidden h-px w-9 md:block"
-      :class="floatingOverMedia ? 'bg-white/20' : 'bg-[var(--separator)]'"
+      class="relative z-10 hidden h-px w-9 md:block"
+      :class="floatingOverMedia ? 'bg-white/22' : 'bg-[var(--separator)]'"
     />
 
     <!-- Quick Hardware / Voice / Theme Controls -->
-    <div class="flex shrink-0 items-center gap-1 min-[390px]:gap-1.5 md:flex-col md:gap-2">
-      <!-- Signature Miniature Siri Liquid Glass Orb Entry -->
+    <div class="relative z-10 flex shrink-0 items-center gap-1 min-[390px]:gap-1.5 md:flex-col md:gap-2">
+      <!-- Signature Miniature Optical Liquid Glass Voice Entry -->
       <button
         type="button"
         title="语音指令"
@@ -147,7 +157,7 @@ const dimmed = computed(
         :class="
           floatingOverMedia
             ? 'text-white/80 hover:bg-white/10'
-            : 'text-[var(--text-secondary)] hover:bg-white/5'
+            : 'text-[var(--text-secondary)] hover:bg-white/6'
         "
       >
         <component :is="themeMeta.icon" :size="19" />
@@ -163,7 +173,7 @@ const dimmed = computed(
         :class="
           floatingOverMedia
             ? 'text-white/80 hover:bg-white/10'
-            : 'text-[var(--text-secondary)] hover:bg-white/5'
+            : 'text-[var(--text-secondary)] hover:bg-white/6'
         "
       >
         <Moon :size="19" />
