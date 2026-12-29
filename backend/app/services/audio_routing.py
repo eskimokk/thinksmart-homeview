@@ -16,6 +16,7 @@ from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.audio_routing")
 
+_UNNAMED_BT_RE = re.compile(r"^([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}$")
 DMIC_GAIN = 105
 
 
@@ -35,17 +36,27 @@ class AudioRoutingService:
     ) -> None:
         self._is_linux = is_linux or (lambda: platform.system() == "Linux")
         self._run_cmd = run_cmd or default_run_cmd
-        self._which = which or shutil.which
+        self._custom_which = which
+        self._which_cache: dict[str, str | None] = {}
         self._get_mpv_player = get_mpv_player or (lambda: default_mpv_player)
         self._on_activity = on_activity or (lambda: None)
 
         self.volume: int = 60
         self.muted: bool = False
+        self.default_sink: str = ""
         self._mock_bt_connected: set[str] = set()
         self._mock_active_sink: str = "builtin"
         self._bt_cache: list[dict[str, Any]] = []
         self._bt_cache_ts: float = 0.0
+        self._bt_refresh_task: asyncio.Task[Any] | None = None
         self._audio_route_lock = asyncio.Lock()
+
+    def _which(self, cmd: str) -> str | None:
+        if self._custom_which is not None:
+            return self._custom_which(cmd)
+        if cmd not in self._which_cache:
+            self._which_cache[cmd] = shutil.which(cmd)
+        return self._which_cache[cmd]
 
     # --- PipeWire Master Volume ---
 
@@ -107,10 +118,46 @@ class AudioRoutingService:
         await ws_hub.broadcast("volume", {"volume": pct, "muted": muted})
         return {"volume": pct, "muted": muted, "error": error}
 
+    async def set_mute_async(self, muted: bool) -> dict[str, Any]:
+        self._on_activity()
+        error: str | None = None
+        if self._is_linux():
+            rc, _, stderr = await self._run_cmd("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0")
+            if rc != 0:
+                error = stderr.strip() or f"wpctl exited with {rc}"
+                logger.warning("Mute set failed: %s", error)
+            pct, actual_muted = await self.read_wpctl_volume()
+        else:
+            self.muted = bool(muted)
+            pct, actual_muted = self.volume, self.muted
+        await ws_hub.broadcast("volume", {"volume": pct, "muted": actual_muted})
+        return {"volume": pct, "muted": actual_muted, "error": error}
+
     # --- Bluetooth Speakers ---
 
     def _invalidate_bt_cache(self) -> None:
         self._bt_cache_ts = 0.0
+
+    def get_cached_bluetooth_devices(self) -> list[dict[str, Any]]:
+        """Non-blocking snapshot for latency-sensitive voice prompts; triggers background refresh if stale."""
+        if not self._is_linux() or not self._which("bluetoothctl"):
+            return [
+                {
+                    "mac": "AA:BB:CC:11:22:33",
+                    "name": "Marshall Stanmore III (Mock)",
+                    "paired": True,
+                    "connected": "AA:BB:CC:11:22:33" in self._mock_bt_connected,
+                    "trusted": True,
+                },
+            ]
+        now = time.monotonic()
+        if (now - self._bt_cache_ts) >= self.BT_CACHE_TTL_SEC:
+            if self._bt_refresh_task is None or self._bt_refresh_task.done():
+                try:
+                    self._bt_refresh_task = asyncio.create_task(self.list_bluetooth_devices_async(use_cache=False))
+                except RuntimeError:
+                    pass
+        return list(self._bt_cache)
 
     async def list_bluetooth_devices_async(self, use_cache: bool = False) -> list[dict[str, Any]]:
         if not self._is_linux() or not self._which("bluetoothctl"):
@@ -140,7 +187,11 @@ class AudioRoutingService:
         for line in stdout.splitlines():
             m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.+)", line.strip())
             if m:
-                pairs.append((m.group(1), m.group(2).strip()))
+                mac, name = m.group(1), m.group(2).strip()
+                # Skip unnamed raw-MAC BLE beacons to avoid spawning dozens of `bluetoothctl info` forks.
+                if _UNNAMED_BT_RE.match(name):
+                    continue
+                pairs.append((mac, name))
 
         sem = asyncio.Semaphore(4)
 
@@ -179,8 +230,11 @@ class AudioRoutingService:
                 return {"ok": True, "mac": mac, **routed, "note": "mock connected"}
 
             await self._run_cmd("bluetoothctl", "power", "on")
-            await self._run_cmd("bluetoothctl", "pair", mac, timeout=15.0)
-            await self._run_cmd("bluetoothctl", "trust", mac)
+            _, info_out, _ = await self._run_cmd("bluetoothctl", "info", mac, timeout=5.0)
+            if "Paired: yes" not in info_out:
+                await self._run_cmd("bluetoothctl", "pair", mac, timeout=15.0)
+            if "Trusted: yes" not in info_out:
+                await self._run_cmd("bluetoothctl", "trust", mac)
             rc, stdout, stderr = await self._run_cmd("bluetoothctl", "connect", mac, timeout=15.0)
             ok = rc == 0 or "Connection successful" in stdout
             self._invalidate_bt_cache()
@@ -262,6 +316,8 @@ class AudioRoutingService:
         if self._which("pactl"):
             _, default_out, _ = await self._run_cmd("pactl", "get-default-sink")
             default_name = default_out.strip()
+            if default_name:
+                self.default_sink = default_name
             rc, stdout, _ = await self._run_cmd("pactl", "-f", "json", "list", "sinks")
             if rc == 0 and stdout.strip():
                 try:
@@ -394,6 +450,8 @@ class AudioRoutingService:
             return {"ok": False, "error": error, "mpv_device": config_store.config.music.audio_device}
         if not self._is_linux():
             self._mock_active_sink = target
+        else:
+            self.default_sink = target
         return {"ok": True, "active_sink": target, "mpv_device": device}
 
     async def switch_audio_output(self, target: str) -> dict[str, Any]:

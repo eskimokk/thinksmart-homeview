@@ -58,9 +58,12 @@ function openAudioSettings() {
 
     <div
       @click.stop
-      class="absolute inset-x-10 bottom-[5px] z-10 h-[3px] cursor-pointer rounded-full bg-black/12 sm:inset-x-14 dark:bg-white/14"
+      class="absolute inset-x-10 bottom-[5px] z-10 h-[3px] cursor-pointer overflow-hidden rounded-full bg-[var(--separator)] sm:inset-x-14"
     >
-      <div class="liquid-progress-fill h-full rounded-full" :style="{ width: `${progressPct}%` }" />
+      <div
+        class="liquid-progress-fill h-full w-full origin-left rounded-full"
+        :style="{ transform: `scaleX(${Math.max(0, Math.min(1, progressPct / 100))})` }"
+      />
       <input
         type="range" min="0" :max="musicStore.music.duration || 1" step="0.1"
         :value="positionForDisplay" :disabled="!musicStore.music.duration"
@@ -197,6 +200,7 @@ function openAudioSettings() {
   <!-- Click-outside backdrop + Compact Floating Queue Drawer -->
   <div
     v-if="showQueueDrawer"
+    data-ghost-click-guard
     class="fixed inset-0 z-25"
     @click="showQueueDrawer = false"
   />

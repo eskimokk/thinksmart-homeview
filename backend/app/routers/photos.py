@@ -1,15 +1,26 @@
 import asyncio
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from app.routers.system import verify_lan_pin
-from app.services.photo_service import MAX_UPLOAD_BATCH, MAX_UPLOAD_BYTES, photo_service
+from app.auth import verify_lan_pin
+from app.services.photo_service import (
+    MAX_UPLOAD_BATCH,
+    MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_REQUEST_BYTES,
+    photo_service,
+)
 from app.ws_hub import ws_hub
 
 router = APIRouter()
+
+
+def _check_upload_content_length(request: Request) -> None:
+    raw_len = request.headers.get("content-length")
+    if raw_len and raw_len.isdigit() and int(raw_len) > MAX_UPLOAD_REQUEST_BYTES:
+        raise HTTPException(status_code=413, detail="单次上传请求体积不能超过 32 MB，请分批上传")
 
 
 class PhotoControlPayload(BaseModel):
@@ -22,7 +33,7 @@ async def list_photos():
     return await asyncio.to_thread(photo_service.list_photos)
 
 
-@router.post("/upload", dependencies=[Depends(verify_lan_pin)])
+@router.post("/upload", dependencies=[Depends(verify_lan_pin), Depends(_check_upload_content_length)])
 async def upload_photos(files: list[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="请至少选择一张图片")

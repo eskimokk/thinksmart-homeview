@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from app.config import config_store
 from app.services.hardware import hardware_service
+from app.utils.fs import atomic_write_bytes as _atomic_write_bytes
 from app.ws_hub import ws_hub
 
 try:
@@ -39,21 +40,7 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB per raw photo
 MAX_DIMENSION = 1600  # Crisp on 1280x800 while keeping ~150-250 KB/photo
 MAX_DECODE_PIXELS = 40_000_000
 MAX_THUMB_CACHE_ENTRIES = 128
-
-
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".photo-", delete=False) as f:
-            tmp = Path(f.name)
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+MAX_UPLOAD_REQUEST_BYTES = 32 * 1024 * 1024  # Cap multipart body against 192 MiB /tmp tmpfs
 
 
 def _process_image_bytes(raw: bytes) -> tuple[bytes, str]:
@@ -100,6 +87,7 @@ class PhotoService:
     def __init__(self, photo_dir: Path | None = None) -> None:
         self._photo_dir = photo_dir
         self._lock = threading.RLock()
+        self._thumb_sem = threading.Semaphore(2)
         self._thumb_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 
     @property
@@ -151,13 +139,16 @@ class PhotoService:
         }
 
     def save_uploaded_photo(self, raw: bytes, original_name: str = "") -> dict[str, Any]:
-        with self._lock:
-            return self._save_uploaded_photo(raw, original_name)
-
-    def _save_uploaded_photo(self, raw: bytes, original_name: str) -> dict[str, Any]:
-        current = self._list_photos()
+        # Decode & resize outside self._lock so uploads don't block gallery reads/thumbnails.
         processed, ext = _process_image_bytes(raw)
         digest = hashlib.sha256(processed).hexdigest()[:12]
+        with self._lock:
+            return self._save_processed_photo(processed, ext, digest, original_name)
+
+    def _save_processed_photo(
+        self, processed: bytes, ext: str, digest: str, original_name: str,
+    ) -> dict[str, Any]:
+        current = self._list_photos()
         # Avoid storing exact duplicates
         for existing in current["photos"]:
             if existing["filename"].endswith(f"_{digest}{ext}"):
@@ -201,13 +192,14 @@ class PhotoService:
                 self._thumb_cache.move_to_end(key)
                 return cached
         try:
-            with Image.open(path) as img:
-                img.thumbnail((width, width), Image.Resampling.LANCZOS)
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                out = io.BytesIO()
-                img.save(out, format="JPEG", quality=78, optimize=True)
-                payload = out.getvalue()
+            with self._thumb_sem:
+                with Image.open(path) as img:
+                    img.thumbnail((width, width), Image.Resampling.LANCZOS)
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    out = io.BytesIO()
+                    img.save(out, format="JPEG", quality=78, optimize=True)
+                    payload = out.getvalue()
         except Exception as exc:
             logger.warning("Failed to build thumbnail for %s: %s", path.name, exc)
             return None

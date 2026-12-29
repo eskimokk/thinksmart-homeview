@@ -1,7 +1,7 @@
 export type PlayMode = "list" | "single" | "shuffle";
 
 export interface AppConfig {
-  server: { host: string; port: number; lan_pin: string };
+  server: { host: string; port: number; lan_pin: string; debug_log_to_disk?: boolean };
   ui: {
     orientation: "landscape" | "portrait";
     theme_mode: "ambient" | "auto_day_night";
@@ -171,6 +171,14 @@ export interface AudioSink {
   mpv_device: string;
 }
 
+export interface DebugLogStatus {
+  enabled: boolean;
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  max_bytes: number;
+}
+
 export interface SystemInfo {
   ip: string;
   port: number;
@@ -281,7 +289,18 @@ async function responseError(resp: Response, method: string, path: string): Prom
   const fallback = `${method} ${path} failed (${resp.status})`;
   try {
     const data = await resp.json();
-    return new Error(typeof data.detail === "string" ? data.detail : fallback);
+    if (typeof data.detail === "string" && data.detail.trim()) {
+      return new Error(data.detail);
+    }
+    if (Array.isArray(data.detail) && data.detail.length > 0) {
+      const msgs = data.detail
+        .map((item: unknown) =>
+          item && typeof item === "object" && "msg" in item ? String((item as { msg: unknown }).msg) : "",
+        )
+        .filter(Boolean);
+      if (msgs.length) return new Error(msgs.join("；"));
+    }
+    return new Error(fallback);
   } catch {
     return new Error(fallback);
   }
@@ -289,7 +308,6 @@ async function responseError(resp: Response, method: string, path: string): Prom
 
 export const apiGet = <T>(path: string) => request<T>("GET", path);
 export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body, POST_TIMEOUTS[path]);
-export const apiPut = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
 export const apiDelete = <T>(path: string) => request<T>("DELETE", path);
 

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from pathlib import Path
 import asyncio
 import logging
 import platform
 import re
-import socket
 import uuid
 from typing import Any, Awaitable, Callable
 
+from app.utils.process import get_local_ip as _default_local_ip
+
 logger = logging.getLogger("thinksmart.wifi")
+WIFI_CONNECT_LOCK_FILE = Path("/tmp/thinksmart-wifi-connect.lock")
 
 RunCmdFn = Callable[..., Awaitable[tuple[int, str, str]]]
 
@@ -17,7 +20,10 @@ async def default_run_cmd(*args: str, timeout: float = 10.0) -> tuple[int, str, 
     """Run an external command without blocking the asyncio event loop."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
         return -1, "", str(exc)
@@ -56,15 +62,6 @@ def split_nmcli_terse(line: str) -> list[str]:
         buf.append("\\")
     fields.append("".join(buf))
     return fields
-
-
-def _default_local_ip() -> str:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
 
 
 class WifiService:
@@ -213,6 +210,20 @@ class WifiService:
                 raise
 
     async def _connect_wifi(self, ssid: str, password: str, hidden: bool) -> dict[str, Any]:
+        # Signal wifi-watchdog.sh (via tmpfs lock file) not to interfere during a UI switch.
+        try:
+            WIFI_CONNECT_LOCK_FILE.write_text(f"{ssid}\n", encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            return await self._connect_wifi_impl(ssid, password, hidden)
+        finally:
+            try:
+                WIFI_CONNECT_LOCK_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    async def _connect_wifi_impl(self, ssid: str, password: str, hidden: bool) -> dict[str, Any]:
         profiles = await self._saved_wifi_profiles()
         previous_uuid = await self._active_wifi_uuid()
         existing = [profile_id for name, profile_id, _ in profiles if name == ssid]

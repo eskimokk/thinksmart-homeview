@@ -254,7 +254,7 @@ class AsrClient:
         vc = config_store.config.voice
         api_key = vc.dashscope_api_key.strip()
         if not api_key:
-            raise ValueError("请先在「设置 → 语音与大模型」填写阿里云百炼 API Key。")
+            raise ValueError("请先在「设置 → 语音助手」填写阿里云百炼 API Key。")
 
         host = resolve_dashscope_host(vc)
         model = vc.dashscope_model.strip() or "fun-asr-realtime"
@@ -355,7 +355,7 @@ class AsrClient:
                     if not finished:
                         raise RuntimeError("Fun-ASR 连接提前断开")
                     if latest_partial:
-                        raise RuntimeError("Fun-ASR 未确认完整识别结果")
+                        raise RuntimeError("Fun-ASR 未返回最终转写")
 
                 await _run_stream(_sender(), _receiver())
                 return True
@@ -469,8 +469,8 @@ class AsrClient:
                         finished = True
                         return True
                     elif ev_type == "session.finished":
-                        if partial_buf:
-                            raise RuntimeError("Qwen3-ASR 未确认完整识别结果")
+                        if not final_transcript and partial_buf:
+                            raise RuntimeError("Qwen3-ASR 未返回最终转写")
                         finished = True
                         return True
                     elif ev_type == "error":

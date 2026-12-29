@@ -73,7 +73,7 @@ void main() {
            + ribbonWave(x, 2.55, t * 1.12 + 0.4, waveAmp, 0.0);
   float dA = abs(y - yA);
   float coreA = exp(-sq(dA / (0.026 * diff)));
-  float haloA = 1.0 / (1.0 + pow(max(dA / (0.125 * diff), 0.0001), 1.75));
+  float haloA = 1.0 / (1.0 + sq(dA / (0.125 * diff)));
   float mistA = exp(-sq((y - yA + 0.07) / (0.25 * mix(1.0, 1.2, inPill))));
 
   vec3 colA_left  = vec3(0.46, 0.28, 1.00);  // Royal violet
@@ -89,7 +89,7 @@ void main() {
            + ribbonWave(x, 2.30, -t * 0.96 + 1.9, waveAmp * 0.92, 0.0);
   float dB = abs(y - yB);
   float coreB = exp(-sq(dB / (0.024 * diff)));
-  float haloB = 1.0 / (1.0 + pow(max(dB / (0.135 * diff), 0.0001), 1.70));
+  float haloB = 1.0 / (1.0 + sq(dB / (0.135 * diff)));
   float mistB = exp(-sq((y - yB - 0.08) / (0.26 * mix(1.0, 1.2, inPill))));
 
   vec3 colB_left  = vec3(0.36, 0.36, 1.00);  // Luminous periwinkle
@@ -102,7 +102,7 @@ void main() {
   float yC = -0.08 * sin(x * 2.1 + 0.3) + ribbonWave(x, 2.95, t * 1.32 + 3.8, waveAmp * 0.60, 0.0);
   float dC = abs(y - yC);
   float coreC = exp(-sq(dC / (0.021 * diff)));
-  float haloC = 1.0 / (1.0 + pow(max(dC / (0.095 * diff), 0.0001), 1.80));
+  float haloC = 1.0 / (1.0 + sq(dC / (0.095 * diff)));
   vec3 colC = mix(vec3(0.34, 0.64, 1.0), vec3(0.20, 0.94, 0.84), smoothstep(-0.55, 0.55, x));
 
   // Energy-scaled intensity (thinking brighter & brisker; done calm & subtle)
@@ -171,6 +171,11 @@ function stopLoop() {
 function startLoopIfActive() {
   if (!mounted) return;
   renderFrame(performance.now(), true);
+  // Freeze GPU animation in `done` phase (zero idle/pinned GPU burn on Adreno 506).
+  if (props.phase === "done") {
+    stopLoop();
+    return;
+  }
   if (!reducedMotion && rafId === null) {
     lastTs = 0;
     rafId = window.requestAnimationFrame(loop);
@@ -182,7 +187,7 @@ function targetParams() {
     return { energy: 1.18, speed: 1.9, phaseMix: 1.0 };
   }
   if (props.phase === "done") {
-    return { energy: 0.45, speed: 0.42, phaseMix: 2.0 };
+    return { energy: 0.45, speed: 0.0, phaseMix: 2.0 };
   }
   const boost = Math.min(0.45, (props.audioLevel || 0) * 0.55);
   return { energy: 0.95 + boost, speed: 1.05 + boost * 0.8, phaseMix: 0.0 };
@@ -405,8 +410,8 @@ function renderFrame(ts: number, force = false) {
   currentPhaseMix += (target.phaseMix - currentPhaseMix) * lerp;
   simTime += dt * currentSpeed;
 
-  // ~40 fps cap keeps Adreno 506 smooth & cool while leaving headroom for touch/UI
-  if (!force && ts - lastDrawTs < 24) return;
+  // ~30 fps cap keeps Adreno 506 smooth & cool while leaving headroom for touch/UI & audio DSP
+  if (!force && ts - lastDrawTs < 32) return;
   lastDrawTs = ts;
 
   if (renderMode.value === "webgl" && gl && program && !gl.isContextLost()) {
@@ -481,9 +486,17 @@ onMounted(() => {
 
 watch(
   () => props.phase,
-  () => {
-    if (rafId === null) {
+  (phase) => {
+    if (phase === "done") {
+      // Snap cleanly to calm resting glow and stop RAF so Adreno 506 rests at 0% GPU.
+      const target = targetParams();
+      currentEnergy = target.energy;
+      currentSpeed = target.speed;
+      currentPhaseMix = target.phaseMix;
+      stopLoop();
       renderFrame(performance.now(), true);
+    } else {
+      startLoopIfActive();
     }
   },
 );

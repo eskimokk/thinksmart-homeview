@@ -18,7 +18,7 @@ from app.services.echo_cancellation import CapturedAudio, SpeakerEchoCancellatio
 from app.services.ha_client import ha_client
 from app.services.hardware import hardware_service
 from app.services.mpv_player import mpv_player
-from app.services.tts_service import tts_service
+from app.services.tts_service import TtsService, tts_service
 from app.services.voice_agent import current_voice_meta, current_voice_turn_id, voice_agent
 from app.ws_hub import ws_hub
 
@@ -70,6 +70,9 @@ def _native_aec_output() -> bool:
 def _aec_reference_sink() -> str | None:
     if not config_store.config.voice.aec_enabled or platform.system() != "Linux" or not _native_aec_output():
         return None
+    cached = getattr(hardware_service.audio, "default_sink", "")
+    if cached:
+        return cached if cached.startswith(NATIVE_SINK_PREFIX) else None
     try:
         sink = subprocess.run(
             ["pactl", "get-default-sink"], capture_output=True, text=True, timeout=2, check=True,
@@ -352,7 +355,6 @@ class VoiceListener:
             sink = await asyncio.to_thread(_aec_reference_sink)
             if self._echo is not None and (
                 self._echo.sink != sink or self._echo.task.done()
-                or now - self._echo.last_reference_at > 2.0
             ):
                 await self._close_aec()
             if sink and self._echo is None:
@@ -541,8 +543,9 @@ class VoiceListener:
         stream_task: asyncio.Task[str] | None = None
 
         speech_started = False
-        silence_blocks = 0
-        total_blocks = 0
+        silence_blocks = 0.0
+        pre_speech_blocks = 0.0
+        speech_blocks = 0.0
         started_at = time.monotonic()
         drops_at_start = self._capture_queue_drops
         diagnostics = {
@@ -560,10 +563,16 @@ class VoiceListener:
                 try:
                     frame = await asyncio.wait_for(audio_q.get(), timeout=0.25)
                 except asyncio.TimeoutError:
-                    total_blocks += 2.5
                     if speech_started:
+                        speech_blocks += 2.5
                         silence_blocks += 2.5
-                    if _should_end_utterance(speech_started, int(silence_blocks), int(total_blocks)):
+                    else:
+                        pre_speech_blocks += 2.5
+                    if _should_end_utterance(
+                        speech_started,
+                        int(silence_blocks),
+                        int(speech_blocks if speech_started else pre_speech_blocks),
+                    ):
                         break
                     continue
 
@@ -589,7 +598,6 @@ class VoiceListener:
                 if self._stop_event.is_set():
                     break
                 pcm_bytes = _float_to_pcm16(enhanced)
-                total_blocks += 1
 
                 if is_speech:
                     if not speech_started:
@@ -601,17 +609,25 @@ class VoiceListener:
                         stream_task = asyncio.create_task(
                             asr_client.stream_pcm_dashscope(pcm_queue, on_partial=on_partial)
                         )
+                    speech_blocks += 1
                     silence_blocks = 0
                     if pcm_bytes:
                         await pcm_queue.put(pcm_bytes)
                 elif speech_started:
+                    speech_blocks += 1
                     silence_blocks += 1
                     if pcm_bytes:
                         await pcm_queue.put(pcm_bytes)
-                elif pcm_bytes:
-                    pre_roll.append(pcm_bytes)
+                else:
+                    pre_speech_blocks += 1
+                    if pcm_bytes:
+                        pre_roll.append(pcm_bytes)
 
-                if _should_end_utterance(speech_started, int(silence_blocks), int(total_blocks)):
+                if _should_end_utterance(
+                    speech_started,
+                    int(silence_blocks),
+                    int(speech_blocks if speech_started else pre_speech_blocks),
+                ):
                     break
 
             if self._stop_event.is_set():
@@ -825,9 +841,25 @@ class VoiceListener:
                 await ws_hub.broadcast(
                     "voice", {"state": "listening", "text": ack_text, "reply": "", "actions": [], **t_fields}
                 )
-                await tts_service.play_wake_ack()
-                # Discard frames recorded during the prompt, then immediately accept the user's reply.
-                # The post-playback guard controls keyword detection, not command capture.
+                # Keep feeding AEC frames while wake_ack plays so the adaptive filter never resets right before user speech.
+                ack_done = asyncio.Event()
+
+                async def _pump_aec_during_ack() -> None:
+                    while not ack_done.is_set() and not self._stop_event.is_set():
+                        try:
+                            f = await asyncio.wait_for(audio_q.get(), timeout=0.1)
+                        except asyncio.TimeoutError:
+                            continue
+                        if self._echo is not None:
+                            await self._clean_capture_frame(f)
+
+                pump_task = asyncio.create_task(_pump_aec_during_ack()) if self._echo is not None else None
+                try:
+                    await tts_service.play_wake_ack()
+                finally:
+                    ack_done.set()
+                    if pump_task is not None:
+                        await asyncio.gather(pump_task, return_exceptions=True)
                 self._drain_queue(audio_q)
                 if self._stop_event.is_set():
                     return
@@ -1258,9 +1290,23 @@ class VoiceListener:
         meta_token = current_voice_meta.set(t_fields)
         try:
             result = await voice_agent.handle_text_command(cleaned)
-            if asr_ack_task is not None:
-                await asr_ack_task
-            spoken = await tts_service.speak_text(str(result.get("reply", "")))
+            reply_text = str(result.get("reply", ""))
+            # Overlap TTS HTTP request start with asr_ack_task completion (wait for asr_ack only before audio output).
+            using_real_tts = (
+                type(tts_service).speak_text is TtsService.speak_text
+                and "speak_text" not in tts_service.__dict__
+            )
+            if asr_ack_task is not None and not asr_ack_task.done() and using_real_tts:
+                async def _wait_asr_ack() -> None:
+                    await asr_ack_task
+
+                spoken = await tts_service.speak_text(reply_text, before_play=_wait_asr_ack)
+                if not asr_ack_task.done():
+                    await asr_ack_task
+            else:
+                if asr_ack_task is not None:
+                    await asr_ack_task
+                spoken = await tts_service.speak_text(reply_text)
             if spoken is False:
                 result["tts_error"] = "语音播报失败"
                 await ws_hub.broadcast(

@@ -158,9 +158,16 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="thinksmart-kiosk-", dir=runtime) as directory:
         heartbeat = Path(directory) / "frame"
         if mode == "gpu":
-            result = run_kiosk("gpu", heartbeat, sys.argv[1:])
-            if result == 0 or _stop_requested:
-                return 0
+            for attempt in range(2):
+                result = run_kiosk("gpu", heartbeat, sys.argv[1:])
+                if result == 0 or _stop_requested:
+                    return 0
+                if attempt == 0:
+                    print(
+                        f"ThinkSmart kiosk: gpu renderer exited ({result}), retrying gpu once in 2s",
+                        flush=True,
+                    )
+                    time.sleep(2)
         while not _stop_requested:
             result = run_kiosk("software", heartbeat, sys.argv[1:])
             if result == 0 or _stop_requested:

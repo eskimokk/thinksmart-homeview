@@ -9,6 +9,14 @@ set -euo pipefail
 export LC_ALL=C
 
 IFACE="wlan0"
+CONNECT_LOCK="/tmp/thinksmart-wifi-connect.lock"
+if [ -f "$CONNECT_LOCK" ]; then
+  LOCK_AGE=$(( $(date +%s) - $(stat -c %Y "$CONNECT_LOCK" 2>/dev/null || echo 0) ))
+  if [ "$LOCK_AGE" -lt 45 ]; then
+    exit 0
+  fi
+fi
+
 device_state() {
   nmcli -t -f DEVICE,STATE dev status 2>/dev/null | awk -F: -v d="$IFACE" '$1==d{print $2; exit}' || true
 }
@@ -23,6 +31,9 @@ gateway() {
 
 # Only guard when wlan0 is connected (or disconnected while an autoconnect Wi-Fi profile exists)
 STATE="$(device_state)"
+case "$STATE" in
+  connecting*) exit 0 ;;
+esac
 if [ "$STATE" = "connected" ]; then
   ACTIVE_UUID="$(active_uuid)"
   GW="$(gateway)"

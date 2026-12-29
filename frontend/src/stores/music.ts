@@ -165,32 +165,51 @@ export const useMusicStore = defineStore("music", () => {
     });
   }
 
+  let libraryRefreshInFlight: Promise<void> | null = null;
+  let lastLibraryRefreshKey = "";
+  let lastLibraryRefreshAt = 0;
+
   async function refreshNetEaseLibrary() {
     const accountId = music.value.logged_in ? music.value.user?.user_id : undefined;
+    const key = String(accountId ?? "anon");
+    const now = Date.now();
+    if (libraryRefreshInFlight && key === lastLibraryRefreshKey) {
+      return libraryRefreshInFlight;
+    }
+    if (key === lastLibraryRefreshKey && now - lastLibraryRefreshAt < 2500 && recommendPlaylists.value.length > 0) {
+      return;
+    }
+    lastLibraryRefreshKey = key;
     if (accountId === undefined) {
       dailySongs.value = [];
       userPlaylists.value = [];
     }
-    try {
-      const rec = await apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/recommend");
-      recommendPlaylists.value = rec.playlists || [];
-    } catch {
-      // ignore
-    }
-    if (accountId !== undefined && music.value.logged_in && music.value.user?.user_id === accountId) {
+    libraryRefreshInFlight = (async () => {
       try {
-        const [daily, pls] = await Promise.all([
-          apiGet<{ songs: Track[] }>("/api/music/daily"),
-          apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/playlists"),
-        ]);
-        if (music.value.logged_in && music.value.user?.user_id === accountId) {
-          dailySongs.value = daily.songs || [];
-          userPlaylists.value = pls.playlists || [];
-        }
+        const rec = await apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/recommend");
+        recommendPlaylists.value = rec.playlists || [];
       } catch {
         // ignore
       }
-    }
+      if (accountId !== undefined && music.value.logged_in && music.value.user?.user_id === accountId) {
+        try {
+          const [daily, pls] = await Promise.all([
+            apiGet<{ songs: Track[] }>("/api/music/daily"),
+            apiGet<{ playlists: NetEasePlaylist[] }>("/api/music/playlists"),
+          ]);
+          if (music.value.logged_in && music.value.user?.user_id === accountId) {
+            dailySongs.value = daily.songs || [];
+            userPlaylists.value = pls.playlists || [];
+          }
+        } catch {
+          // ignore
+        }
+      }
+      lastLibraryRefreshAt = Date.now();
+    })().finally(() => {
+      libraryRefreshInFlight = null;
+    });
+    return libraryRefreshInFlight;
   }
 
   async function refreshMusic() {

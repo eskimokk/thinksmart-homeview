@@ -47,7 +47,7 @@ if command -v nmcli >/dev/null 2>&1; then
     PSK_FLAGS="$(nmcli -g 802-11-wireless-security.psk-flags con show uuid "$ACTIVE_WIFI_CONN" 2>/dev/null || echo "")"
     PSK_FLAGS="${PSK_FLAGS%% *}"
     if [ -n "$PSK_FLAGS" ] && [ "$PSK_FLAGS" != "0" ] && [ "$PSK_FLAGS" != "--" ]; then
-      WIFI_PSK="$(nmcli -s -e no -g 802-11-wireless-security.psk con show uuid "$ACTIVE_WIFI_CONN" 2>/dev/null || echo "")"
+      WIFI_PSK="$(sudo nmcli -s -e no -g 802-11-wireless-security.psk con show uuid "$ACTIVE_WIFI_CONN" 2>/dev/null || echo "")"
       if [ -n "$WIFI_PSK" ]; then
         sudo nmcli con mod uuid "$ACTIVE_WIFI_CONN" 802-11-wireless-security.psk-flags 0 802-11-wireless-security.psk "$WIFI_PSK" connection.permissions "" connection.autoconnect yes || true
       else
@@ -65,7 +65,7 @@ if command -v iw >/dev/null 2>&1; then
   sudo iw reg set CN || true
 fi
 
-echo "==> [3/7] Configuring 1 GB zram, 50 MB journald limit & disabling crash-dump storms..."
+echo "==> [3/7] Configuring 1 GB zram, volatile RAM-only journald (zero eMMC log wear) & disabling crash-dump storms..."
 sudo tee /etc/default/zramswap >/dev/null <<'EOF'
 ALGO=lz4
 SIZE=1024
@@ -80,8 +80,9 @@ if systemctl list-unit-files zramswap.service >/dev/null 2>&1; then
   fi
 fi
 sudo mkdir -p /etc/systemd/journald.conf.d /etc/systemd/coredump.conf.d
-printf '[Journal]\nSystemMaxUse=50M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf >/dev/null
+printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\nMaxLevelStore=info\n' | sudo tee /etc/systemd/journald.conf.d/size.conf >/dev/null
 sudo systemctl restart systemd-journald
+sudo rm -rf /var/log/journal 2>/dev/null || true
 sudo cp "$REPO_DIR/deploy/systemd/99-no-coredump.conf" /etc/systemd/coredump.conf.d/99-no-coredump.conf
 sudo cp "$REPO_DIR/deploy/systemd/tmp.mount" /etc/systemd/system/tmp.mount
 sudo systemctl daemon-reload
@@ -135,7 +136,9 @@ sudo cp "$REPO_DIR/deploy/greetd/config.toml" /etc/greetd/config.toml
 echo "==> [6/7] Enabling FastAPI user backend & silent TAS5782M warm-up services (linger enabled)..."
 # Software AEC reads the native speaker monitor and requires SpeexDSP.
 if ! command -v parec >/dev/null || ! ldconfig -p | grep 'libspeexdsp.so.1' >/dev/null; then
+  sudo apt-get update
   sudo apt-get install -y pulseaudio-utils libspeexdsp1
+  sudo apt-get clean || true
 fi
 sudo loginctl enable-linger ubuntu
 mkdir -p ~/.config/systemd/user

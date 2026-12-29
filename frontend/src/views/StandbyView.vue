@@ -104,9 +104,7 @@ watch(
 </script>
 
 <template>
-  <KeepAlive>
-    <PhotoFrameCanvas v-if="store.config.ui.standby_mode === 'photo_frame'" />
-  </KeepAlive>
+  <PhotoFrameCanvas v-if="store.config.ui.standby_mode === 'photo_frame'" />
   <section
     v-if="store.config.ui.standby_mode === 'clock'"
     class="flex h-full w-full flex-col overflow-hidden md:flex-row"
@@ -133,6 +131,7 @@ watch(
         <div class="relative z-20 flex max-w-full flex-col items-center">
           <div
             v-if="showForecast"
+            data-ghost-click-guard
             class="fixed inset-0 z-10"
             @click="showForecast = false"
           />

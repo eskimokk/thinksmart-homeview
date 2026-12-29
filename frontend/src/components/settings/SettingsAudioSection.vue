@@ -48,12 +48,12 @@ function commitVolume() {
 
 async function refreshBluetoothAndAudio() {
   try {
-    const [btRes, sinkRes] = await Promise.all([
+    const [btRes, sinks] = await Promise.all([
       apiGet<{ devices: BluetoothDevice[] }>("/api/system/bluetooth/devices"),
-      apiGet<{ sinks: AudioSink[] }>("/api/system/audio/sinks"),
+      store.refreshAudioSinks(),
     ]);
     btDevices.value = btRes.devices || [];
-    audioSinks.value = sinkRes.sinks || [];
+    audioSinks.value = sinks;
   } catch {
     btDevices.value = [];
     audioSinks.value = [];

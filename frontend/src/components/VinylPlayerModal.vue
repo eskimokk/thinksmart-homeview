@@ -27,7 +27,6 @@ const { progressPct, playModeLabel, positionForDisplay, previewSeek, commitSeek,
 
 const rightPanel = ref<"lyrics" | "queue" | "similar">("lyrics");
 const lyricContainer = ref<HTMLElement | null>(null);
-const visited = ref(store.vinylPlayerOpen);
 const playerVisible = computed(() => store.vinylPlayerOpen && store.screenOn);
 
 const queuePositionLabel = computed(() => {
@@ -35,12 +34,6 @@ const queuePositionLabel = computed(() => {
   if (!total) return "";
   const idx = store.music.queue_index >= 0 ? store.music.queue_index + 1 : 1;
   return `第 ${idx} / ${total} 首`;
-});
-
-watch(() => store.vinylPlayerOpen, (open) => {
-  if (open) {
-    visited.value = true;
-  }
 });
 
 const activeLyricIndex = computed(() => {
@@ -94,8 +87,7 @@ const currentTags = computed(() => {
 <template>
   <Transition name="vinyl-slide">
     <div
-      v-if="visited"
-      v-show="playerVisible"
+      v-if="playerVisible"
       class="vinyl-ambient-backdrop fixed inset-0 z-30 flex flex-col justify-between overflow-hidden px-4 py-3 text-white sm:px-6 sm:py-5 md:px-8 md:py-6"
     >
       <!-- Top Header: Dismiss + Queue Context + 1-Tap Audio Output Switcher -->
@@ -321,16 +313,18 @@ const currentTags = computed(() => {
           <div
             class="group relative flex h-4 flex-1 cursor-pointer items-center"
           >
-              <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
+            <div class="h-1 w-full overflow-hidden rounded-full bg-white/15">
               <div
-                class="h-full rounded-full bg-[var(--accent-fill)]"
-                :style="{ width: `${progressPct}%` }"
+                class="h-full w-full origin-left rounded-full bg-[var(--accent-fill)]"
+                :style="{ transform: `scaleX(${Math.max(0, Math.min(1, progressPct / 100))})` }"
               />
             </div>
             <div
-              class="pointer-events-none absolute h-3 w-3 -translate-x-1/2 rounded-full bg-white shadow"
-              :style="{ left: `${progressPct}%` }"
-            />
+              class="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2"
+              :style="{ transform: `translate3d(${progressPct}%, -50%, 0)` }"
+            >
+              <div class="h-3 w-3 -translate-x-1/2 rounded-full bg-white shadow" />
+            </div>
             <input
               type="range" min="0" :max="store.music.duration || 1" step="0.1"
               :value="positionForDisplay" :disabled="!store.music.duration"

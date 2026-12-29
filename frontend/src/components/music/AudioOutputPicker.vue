@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { Bluetooth, Check, LoaderCircle, RefreshCw, Speaker } from "lucide-vue-next";
-import { apiGet, apiPost, requireOperationSuccess, type AudioSink, type OperationResult } from "../../api/client";
+import { apiPost, requireOperationSuccess, type AudioSink, type OperationResult } from "../../api/client";
 import { useAppStore } from "../../stores/app";
 
 const props = withDefaults(
@@ -24,7 +24,12 @@ const emit = defineEmits<{
 const store = useAppStore();
 
 const open = ref(false);
-const sinks = ref<AudioSink[]>([]);
+const sinks = computed<AudioSink[]>({
+  get: () => store.audioSinks,
+  set: (next) => {
+    store.audioSinks = next;
+  },
+});
 const loading = ref(false);
 const switchingSinkId = ref("");
 const errorMsg = ref("");
@@ -50,9 +55,8 @@ async function refreshSinks(errorPrefix = ""): Promise<"ok" | "superseded" | "er
   loading.value = true;
   if (!errorPrefix) errorMsg.value = "";
   try {
-    const res = await apiGet<{ sinks: AudioSink[] }>("/api/system/audio/sinks");
+    await store.refreshAudioSinks();
     if (unmounted || gen !== refreshGen) return "superseded";
-    sinks.value = res.sinks || [];
     errorMsg.value = "";
     return "ok";
   } catch (err) {
@@ -196,7 +200,7 @@ onUnmounted(() => {
       <span v-if="!compact" class="max-w-[116px] truncate sm:max-w-[150px]">{{ activeSinkLabel }}</span>
     </button>
 
-    <div v-if="open" class="fixed inset-0 z-30" @click="open = false" />
+    <div v-if="open" data-ghost-click-guard class="fixed inset-0 z-30" @click="open = false" />
 
     <div
       v-if="open"

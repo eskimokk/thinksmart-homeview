@@ -6,9 +6,12 @@ from app.config import config_store
 from app.http_client import get_http_client
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_WEATHER_FRESH_TTL_SEC = 600.0  # Serve fresh cache for 10 min without external HTTPS roundtrip
 _WEATHER_CACHE_TTL_SEC = 3600.0
 _WEATHER_CACHE_MAX_ENTRIES = 32
+_GEOCODE_CACHE_TTL_SEC = 86400.0
 _weather_cache: dict[tuple[str, float, float], tuple[float, dict[str, Any]]] = {}
+_geocode_cache: dict[str, tuple[float, tuple[str, float, float]]] = {}
 
 CITY_ZH_ALIASES = {
     "shanghai": "上海",
@@ -71,6 +74,10 @@ WMO_LABELS = {
 async def geocode_city(city: str) -> tuple[str, float, float] | None:
     """Resolve any city name to (display_name, lat, lon) using Open-Meteo's free geocoding API."""
     query = city.strip()
+    cache_key = query.lower()
+    cached = _geocode_cache.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) <= _GEOCODE_CACHE_TTL_SEC:
+        return cached[1]
     resp = await get_http_client().get(
         "https://geocoding-api.open-meteo.com/v1/search",
         params={"name": query, "count": 1, "language": "zh", "format": "json"},
@@ -87,10 +94,15 @@ async def geocode_city(city: str) -> tuple[str, float, float] | None:
         display_name = query
     else:
         display_name = normalize_zh_city_name(api_name)
-    return display_name, float(top["latitude"]), float(top["longitude"])
+    resolved = (display_name, float(top["latitude"]), float(top["longitude"]))
+    _geocode_cache[cache_key] = (time.monotonic(), resolved)
+    if len(_geocode_cache) > _WEATHER_CACHE_MAX_ENTRIES:
+        oldest = min(_geocode_cache, key=lambda k: _geocode_cache[k][0])
+        _geocode_cache.pop(oldest, None)
+    return resolved
 
 
-async def fetch_weather(city: str | None = None) -> dict[str, Any]:
+async def fetch_weather(city: str | None = None, *, force: bool = False) -> dict[str, Any]:
     """Fetch current weather + today/tomorrow forecast from Open-Meteo (free, no API key)."""
     wc = config_store.config.weather
     display_city, lat, lon = normalize_zh_city_name(wc.city), wc.latitude, wc.longitude
@@ -105,6 +117,11 @@ async def fetch_weather(city: str | None = None) -> dict[str, Any]:
             if not geo:
                 return {"city": req_norm, "error": f"未找到城市「{req_norm}」的位置信息"}
             display_city, lat, lon = geo
+
+    cache_key = (display_city, round(lat, 3), round(lon, 3))
+    cached_fresh = _weather_cache.get(cache_key)
+    if not force and cached_fresh and (time.monotonic() - cached_fresh[0]) <= _WEATHER_FRESH_TTL_SEC:
+        return cached_fresh[1].copy()
 
     try:
         resp = await get_http_client().get(

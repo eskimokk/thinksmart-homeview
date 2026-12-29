@@ -3,6 +3,7 @@ import { onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "
 import { LogOut } from "lucide-vue-next";
 import { apiGet, apiPost, requireOperationSuccess, type OperationResult } from "../api/client";
 import { useAppStore } from "../stores/app";
+import { coverThumbnail } from "../utils/coverThumbnail";
 
 const props = withDefaults(
   defineProps<{
@@ -156,8 +157,9 @@ onUnmounted(deactivatePanel);
     <div v-if="store.music.logged_in && store.music.user" class="glass-card max-w-md rounded-3xl p-8">
       <img
         v-if="store.music.user.avatar_url"
-        :src="store.music.user.avatar_url"
+        :src="coverThumbnail(store.music.user.avatar_url, 160)"
         alt=""
+        decoding="async"
         class="mx-auto h-20 w-20 rounded-full object-cover shadow-lg"
       />
       <h3 class="mt-4 text-xl font-semibold text-[var(--text-primary)]">

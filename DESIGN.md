@@ -52,7 +52,7 @@
 | 精简后的 Ubuntu 24.04（卸载 KDE Plasma/SDDM） | ~2.2–2.6 GB | `apt purge plasma-* kde-* sddm*` + `autoremove --purge` |
 | `greetd` + `sway` + `WebKitGTK 6.0` + `mpv` + `bluez` 依赖 | ~0.8 GB | 安装带 `--no-install-recommends`（含 `fonts-noto-cjk` 与 `pipewire-alsa`） |
 | Python `.venv` + `sherpa-onnx` 模型 + `frontend/dist/` | ~0.45 GB | 清理 pip 缓存，仅留 int8 ONNX 模型文件 |
-| `journald` 日志与运行临时文件 | ≤ 0.1 GB | `SystemMaxUse=50M`，禁用 `apport`/`systemd-coredump` 防止崩溃转储塞满 eMMC 与拖死 2 GB RAM；通过 `deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启生效），`launch-kiosk.py` 自动截断超过 2 MB 的 `/tmp/kiosk.log`，WebKit 缓存目录与 TTS 临时音频均优先写入 `XDG_RUNTIME_DIR`（`/run/user/1000`，`tmpfs`）双保险免写 eMMC |
+| `journald` 日志与运行临时文件 | ~0 GB（默认纯内存） | `journald` 设为 `Storage=volatile` + `RuntimeMaxUse=16M`（驻留 `/run/log/journal` tmpfs，不写 eMMC）；禁用 `apport`/`systemd-coredump` 防止崩溃转储塞满 eMMC 与拖死 2 GB RAM；`deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启生效）；WebKit HTTP 缓存、`/tmp/kiosk.log`、相册缩略图与 TTS 流式音频均落在内存或 `tmpfs`。仅在用户主动打开设置页「调试日志写入本地存储」时，向 `backend/logs/debug.log` 写入上限 4 MB 的轮转日志 |
 | **合计 / 剩余可用** | **~3.4–3.8 GB / 剩余 >3.2 GB** | 防止 eMMC 满载触发只读或加速损耗 |
 
 ### 2.3 ThinkSmart View（CD-18781Y）真机硬件避坑清单
@@ -103,24 +103,24 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
         └──▶ GET /api/voice/capabilities                  ──▶ 设置页实时展示全部语音能力
 ```
 
-* **强制同步规范**（已固化于 `.agents/rules/project-sync-rules.md`）：凡变更需求、UI 或后端控制接口，必须同步更新 `REQUIREMENTS.md` / `DESIGN.md` / `README.md`、`backend/voice_capabilities.yaml` 及 `voice_agent.py` 中同 `id` 的执行分支，并及时清理过时内容。
+* **强制同步规范**（已固化于 `.agents/rules/project-sync-rules.md`）：凡变更需求、UI、部署或后端控制接口，必须同步更新 `REQUIREMENTS.md` / `DESIGN.md` / `DEPLOY.md` / `README.md`、`backend/voice_capabilities.yaml` 及 `voice_agent.py` 中同 `id` 的执行分支，并及时清理过时内容。
 * **端到端语音闭环**：
   1. **常驻唤醒与远场声学前端（`voice_listener.py` + `audio_frontend.py`）**：见下方 **3.4 远场双麦声学前端与语音会话**，Linux 真机优先通过 PipeWire ALSA 桥采集内置双麦，KWS 与 ASR 分流处理；
-  2. **固定应答与屏幕唤醒**：唤醒命中 → `mpv.duck()` → 后端恢复背光并刷新空闲计时 → 浮层弹出 → **先播完本地固定文件 `backend/assets/wake_ack.wav`（「我在哦」）再立即收音**；
-  3. **远场神经 VAD 断句、1 秒预卷按需连云、沉默轻提示与识别后固定应答**：使用 `sherpa-onnx` 内置 **Silero VAD**（模型缺失时自动回退自适应能量 VAD）捕捉远场弱语音。唤醒时预建 TLS/WebSocket，检测到人声才初始化识别任务并发送预卷帧。未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`。需要请求云端大模型时，并行播放本地 `backend/assets/asr_ack.wav`，完成后再播报最终结果。
+  2. **固定应答与屏幕唤醒**：唤醒命中 → `mpv.duck()` → 后端恢复背光并刷新空闲计时 → 浮层弹出 → **先播完本地固定文件 `backend/assets/wake_ack.wav`（「我在哦」，期间持续喂入 AEC 维持滤波器收敛）再立即收音**；
+  3. **远场神经 VAD 断句、1 秒预卷按需连云、沉默轻提示与识别后固定应答**：使用 `sherpa-onnx` 内置 **Silero VAD**（模型缺失时自动回退自适应能量 VAD）捕捉远场弱语音。唤醒时预建 TLS/WebSocket，检测到人声才初始化识别任务并发送预卷帧，起始静音超时与开口后最大时长独立计时。未检测到人声或 ASR 返回为空时，静默收起浮层并轻响 `backend/assets/dismiss_chime.wav`。需要请求云端大模型时，并行播放本地 `backend/assets/asr_ack.wav`，并提前发起 TTS 流式请求，在写出首帧音频前同步等待 `asr_ack` 播完。
   4. **阿里云百炼业务空间双协议流式 ASR（`asr_client.py`）**：
      * 统一解析业务空间专属域名（`{WorkspaceId}.{region}.maas.aliyuncs.com`，留空自动从 `llm_base_url` 提取）；
-     * 原生维护两套独立 WebSocket 协议：**`fun-asr-realtime`**（`/api-ws/v1/inference`，抗噪强）与 **`qwen3-asr-flash-realtime`**（`/api-ws/v1/realtime`，实时拼接 `text + stash`，中英混说纠错强）；
-  5. **无状态意图引擎 + 可打断高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
-     * `VoiceListener` 独占音频生命周期（`mpv.duck/unduck`、打断任务句柄与 TTS 播报），`VoiceAgent` 专注无状态意图路由与工具执行，并通过蓝牙/HA 并发 TTL 缓存确保为提示词提供上下文，HA 请求有独立超时；
-     * 本地快捷规则和大模型工具共用能力参数校验。无效 JSON、错误类型或越界参数在调用实际设备前返回错误。YAML 失效时沿用上一版有效定义。单工具提供确定性口语回复时直接使用，查询或多工具结果按需要交给大模型总结。
-     * 通过阿里云百炼业务空间专属端点调用 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable` 单次内联返回 24 kHz PCM，自动剥离内层 44 字节流式 `RIFF` 头消除开头爆音）播报，支持通过 `stop_playback()` 取消播报与设置页一键重生成 `wake_ack.wav` / `asr_ack.wav`。
+     * 原生维护两套独立 WebSocket 协议：**`fun-asr-realtime`**（`/api-ws/v1/inference`，抗噪强）与 **`qwen3-asr-flash-realtime`**（`/api-ws/v1/realtime`，实时拼接 `text + stash`，中英混说纠错强）；严格要求最终确认转写，拒绝未定稿的 `partial` 误执行指令；
+  5. **无状态意图引擎 + 可打断流式高保真 TTS（`voice_agent.py` + `tts_service.py`）**：
+     * `VoiceListener` 独占音频生命周期（`mpv.duck/unduck`、打断任务句柄与 TTS 播报），`VoiceAgent` 专注无状态意图路由与工具执行，系统提示词直接读取非阻塞蓝牙/HA 缓存实现零阻塞构建，并对 Qwen3 模型默认关闭 thinking 模式以降低工具调用首字延迟；
+     * 本地快捷规则和大模型工具共用能力参数校验。无效 JSON、错误类型或越界参数在调用实际设备前返回错误。YAML 失效时沿用上一版有效定义。全部常用控制工具（含 HA 控制、系统查询与音频列表）均返回确定性 `spoken` 口语回复，避免无谓的第二次大模型往返。
+     * 通过阿里云百炼业务空间专属端点调用 **`qwen3-tts-flash`**（开启 `X-DashScope-SSE: enable`，Linux 真机收到首包 PCM 并剥离 44 字节流式 `RIFF` 头后直接管道输出到 `pw-cat -p` 零落地流式播放，大幅降低首音延迟且零临时文件 I/O），支持通过 `stop_playback()` 即时取消播报与设置页一键重生成 `wake_ack.wav` / `asr_ack.wav`。
 
 ### 3.4 远场双麦声学前端与语音会话
 
-真机使用 Rickx 的 UCM2 HiFi 路由和 WirePlumber 0.4，内置扬声器和 DMIC 锁定 S16LE / 48 kHz / 2ch。PipeWire ALSA 桥以 16 kHz 提供采集数据。Rickx 的 UCM 为 TX1/TX2 设置数字增益，设备采音初始化后实测可能回落至 84（0 dB），导致唤醒成功但 VAD 漏检。后端在采音流打开及周期音频刷新时使用 `amixer` 将两个控制恢复至 105（+21 dB）。PipeWire echo-cancel 模块的虚拟 sink 和 monitor-mode 实验均曾触发 q6asm-dai 故障。后端通过独立 `parec` 读取原生扬声器 monitor 的 16 kHz 双声道参考，用 SpeexDSP 20 ms 帧、240 ms 自适应滤波消除回声。采音时间戳和播放样本计数维持参考同步，相关性用于校正残余延迟。连续数字静音 500 ms 后旁路滤波器。双麦信号送入 KWS 和 ASR，参考断开、关闭 AEC 或切换蓝牙时回落原生双麦。
+真机使用 Rickx 的 UCM2 HiFi 路由和 WirePlumber 0.4，内置扬声器和 DMIC 锁定 S16LE / 48 kHz / 2ch。PipeWire ALSA 桥以 16 kHz 提供采集数据。Rickx 的 UCM 为 TX1/TX2 设置数字增益，设备采音初始化后实测可能回落至 84（0 dB），导致唤醒成功但 VAD 漏检。后端通过事件驱动 `pactl subscribe`（替代 5s 轮询）监听音频拓扑变化，在采音流打开及声卡/源变化时使用 `amixer cget/cset` 将两个控制恢复至 105（+21 dB）。PipeWire echo-cancel 模块的虚拟 sink 和 monitor-mode 实验均曾触发 q6asm-dai 故障。针对单扬声器硬件，后端通过独立 `parec --channels=1` 读取原生扬声器 monitor 的 16 kHz 单声道参考，用 SpeexDSP 20 ms 帧、240 ms 单参考自适应滤波（`nb_speakers=1`，算力减半且消除立体声非唯一性）消除回声；残余延迟校准采用 FFT 互相关，PipeWire 空闲挂起时自动视作数字静音而不断开重建 `parec`。双麦信号送入 KWS 和 ASR，参考断开、关闭 AEC 或切换蓝牙时回落原生双麦。
 
-- 待机默认使用左麦单路 KWS（`mono`），可切换双麦独立并行（`dual_channel`）或双麦混合单路（`broadside`）。KWS 预处理和解码在同一次工作线程调用中完成。双声道 1 秒环形缓冲用于唤醒时的 GCC-PHAT 定向。双麦间距为 70 mm，对应 16 kHz 下最大约 3.27 个采样点。定向接受门槛为峰值比 1.4、对齐后双麦相关性 0.30。随后使用周期平方根汉宁窗 STFT 波束成形、相干后滤波、软限幅 AGC、可选 GTCRN 和 Silero VAD。
+- 待机默认使用左麦单路 KWS（`mono`），可切换双麦独立并行（`dual_channel`）或双麦混合单路（`broadside`）。KWS 预处理和解码在同一次工作线程调用中完成。双声道 1 秒环形缓冲用于唤醒时的 512 点分帧 STFT GCC-PHAT 定向（避免 131k 点 IFFT 尖峰）。双麦间距为 70 mm，对应 16 kHz 下最大约 3.27 个采样点。定向接受门槛为峰值比 1.4、对齐后双麦相关性 0.30。随后使用周期平方根汉宁窗 STFT 波束成形（VAD 门控追踪）、相干后滤波、软限幅 AGC（抬升 5 米弱人声至工作电平）、可选懒加载 GTCRN 降噪和 Silero VAD。
 - 唤醒后在播放固定应答期间异步建立百炼 TLS/WebSocket。Silero 确认有人声后才建任务并发送最长 1 秒预卷与实时 PCM，静默或取消会回收预连。预连首包失败时，在没有消耗 PCM 的前提下冷连一次。Fun-ASR 等待 `task-started`，Qwen 的预连等待 `session.updated`。识别全过程上限 35 秒，最后一帧后最多等待 8 秒，实时文本只用于显示，最终结果才进入指令处理。
 - 原生采音用同一设备锁覆盖设备选择、PortAudio 打开和关闭及 AEC 清理。常驻唤醒已经开始打开设备时，本机手动请求进入常驻流；模型仍在加载或流关闭时，可用一次性采音。工作线程的原生调用即使收到取消，也等释放完成再交出设备。浏览器麦使用 AudioWorklet，采集后经带限重采样生成 16 kHz、单声道、16 位 PCM WAV。浏览器采音不经过双麦 AEC 和阵列处理。
 - 唤醒应答结束后丢弃应答期间的原生采音帧。Silero 人声确认窗口为 64 ms，参考尾停是 5 个 100 ms 帧加约 150 ms hangover。内置扬声器播报期间仅有效 AEC 允许关键词打断，原始麦克风回退和蓝牙输出下仍可手动停止。捕获释放后才允许文字指令接管。静默、错误和明确停止各有独立结果。
@@ -143,20 +143,20 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
 
 ### 3.5 运行状态与恢复
 
-- ConfigStore、mpv 音乐状态与网易云登录会话采用 `flush + fsync + os.replace` 原子替换。配置写入按提交顺序完成，提交后在写锁外按序通知订阅者。音频路由等待配置落盘后返回，以便唤醒重启期间完成切换。TTS 临时音频优先写入 `XDG_RUNTIME_DIR`。亮度拖动预览只更新背光，确认后持久化。应用配置失败时保留最后确认的实际亮度，亮屏时有界重试，息屏时等下次唤醒应用。
-- mpv 队列、播放模式、收藏、最近播放、当前曲目和进度持久化至 backend/.music_state.json，旧进度快照即使在线程中晚完成也不能覆盖已经写入的较新状态。重启恢复为暂停，继续播放时重新获取音源。在列表（歌单/每日推荐/收藏/最近/搜索）点歌或「播放全部」时以当前列表替换播放队列并定位至所选曲目；单曲点播插入当前曲目之后；`next_track` / `prev_track` 在列表/随机模式下自动跳过无音源或加载失败曲目，随机模式使用洗牌袋防短时重复并记录历史支持「上一首」回退。
-- 网易云会话由 pyncm 恢复，账号状态异步查询；扫码会话独立于当前登录会话。发现页使用每日推荐、私人 FM、雷达歌单、收藏和相似歌曲的真实数据。
-- WebSocket 最多连接 32 个客户端，分别使用单写入任务与最多 32 条待发送消息。合并同轮收音/思考的增量和播放进度。终态或控制事件已无法入队、单次发送超时则断开该客户端，发布者无需等待网络。重连用 HTTP 补设备状态，用首个 `voice_sync` 消息同步同一进程的语音状态。当前轮次结束结果最多保留 7 秒供重连。
-- 前端主页面在构建时静态导入，首次进入才挂载。返回页面时复用组件实例、表单与滚动状态；音乐发现页、全屏唱盘及一个复用歌曲列表保留，歌单与搜索结果使用最多 12 组、5 分钟 TTL 的内存缓存。账号状态变化时清空音乐列表缓存。相框隐藏或息屏时暂停轮播，二维码退出时停止轮询，相册设置页离开时释放缩略图节点。
-- WebKit 使用 `DOCUMENT_BROWSER` 中等资源缓存（缓存目录优先写入 `XDG_RUNTIME_DIR/thinksmart-kiosk-cache` tmpfs）；SPA 入口及 API 数据绕过 HTTP 缓存，未哈希根目录静态文件设 `Cache-Control: no-cache` 强制校验（浏览器麦克风采集通过 `VoiceOverlay.vue` 内联 Blob `AudioWorklet` 实现），Vite 构建文件按内容哈希命名，照片 URL 携带修改时间版本，复用封面和照片资源时仍可正确显示最新内容。
-- 氛围模式背景由多点径向渐变与 `AmbientCoverBackdrop` 低分辨率 2D Canvas 多级双线性预柔焦层（`128×80`）叠加实现，导航、相框和播放栏共用光学胶囊的材质变量。语音极光使用 WebGL 1.0，初始化或上下文恢复失败后切到独立的 2D 画布，卸载停止绘制。全站避开 CSS blur、backdrop-filter 和 drop-shadow，适配 Adreno 506。
+- **eMMC 写保护与纯内存缓存策略**：`journald` 默认 `Storage=volatile` + `RuntimeMaxUse=16M`（驻留 `/run/log/journal` tmpfs），`uvicorn` 开启 `--no-access-log`，WebKit HTTP 缓存强制落在 `XDG_RUNTIME_DIR` / `/tmp` tmpfs（启动超 48 MB 自动清理），照片缩略图纯内存 LRU 缓存（`Semaphore(2)` 限流），TTS 经 `pw-cat` 管道零落盘播报，`.music_state.json` 改 10 秒防抖合并写入（关机立即落盘）。仅当用户在「设置 → 系统与电源」临时打开 `server.debug_log_to_disk` 时，才向 `backend/logs/debug.log` 写入上限 4 MB 的轮转调试日志。
+- **WebKitGTK 6.0 触控单路径激活（`touchTapRecovery.ts` + `gtk-dnd-drag-threshold=24`）**：针对 `ft5x06` 触屏和 GTK4/WebKitGTK 2.52.6 在 `touchend.preventDefault()` 后仍可能于重绘卡顿后补发延迟兼容 `click` 的问题，Kiosk 启动器抬高拖拽阈值至 `24px`，前端在 loopback Linux WebKitGTK 环境下启用单路径 `touchend` 即时触发 + `2500ms`（兼容指针链路到达时自动续延 `+1000ms`）去重抑制 + `40ms` 电容防抖 + 弹出遮罩 `data-ghost-click-guard` 保护。
+- ConfigStore、mpv 音乐状态与网易云登录会话共用 `app/utils/fs.py` 的 `flush + fsync + os.replace` 原子替换。配置写入按提交顺序完成，提交后在写锁外带 15s 超时隔离按序通知订阅者。亮度拖动预览只更新背光，确认后持久化；生产环境默认关闭通配 CORS（仅 `THINKSMART_DEV_CORS=1` 开放本地 Vite 跨域），`/assets` 静态资源附带 `Cache-Control: immutable`。
+- mpv 限制 `--demuxer-max-bytes=16MiB --demuxer-max-back-bytes=4MiB` 保护 2 GB 内存；闲置 `stop()` 不额外拉起进程；IPC 断开重建按 writer 身份加锁隔离；连续跳过无音源曲目封顶 12 首防止锁饥饿。
+- 网易云会话由 pyncm 恢复并在断电重启路由器晚就绪时按需懒重试；天气服务命中 10 分钟新鲜内存缓存与 24 小时地理编码缓存；Home Assistant 故障时不覆写既有实体缓存。
+- WebSocket 最多连接 32 个客户端，分别使用单写入任务与最多 32 条待发送消息，关机时主动排空关闭。合并同轮收音/思考的增量和播放进度。重连用 HTTP 补设备状态，用首个 `voice_sync` 消息同步同一进程的语音状态。WS `ui` 导航仅作用于本机 Kiosk 且切页自动收起全屏黑胶弹层。
+- 前端优化适配 Adreno 506 与 2 GB 内存：`HalftoneGlow` 预编码为 SVG Data URI 精灵（1 个节点替代 113 个 `<circle>`）、`VinylDisc` 阴影移至静止外环、进度条统一 `transform: scaleX()`、`SiriAuroraRibbon` 在 `done` 态停帧且着色器去 `pow()`、仅在设置页/网络异常时轮询 `/api/system/info`、息屏暂停时钟重算、移除冗余 `<KeepAlive>` 释放相框解码位图与隐藏设置页 DOM。全站零 CSS `blur()`、`backdrop-filter` 和 `drop-shadow()`。
 
 ---
 
 ## 4. 前后端接口契约（同源 `http://<host>:8765`）
 
 * **REST 路由**：
-  * **系统与硬件**：`GET /api/health`、`GET/PUT/PATCH /api/system/config`（`PATCH` 支持原子局部合并并自动同步所有端与运行时订阅者）、`GET /api/system/info`、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/volume/step`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`POST /api/system/screen/activity`（本机触控活动）、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
+  * **系统与硬件**：`GET /api/health`、`GET/PUT/PATCH /api/system/config`（`PATCH` 支持原子局部合并并自动同步所有端与运行时订阅者）、`GET /api/system/info`、`GET/DELETE /api/system/debug-log`（可选 eMMC 调试日志状态与清理）、`POST /api/system/brightness`、`POST /api/system/volume`、`POST /api/system/volume/step`、`POST /api/system/screen/sleep`、`POST /api/system/screen/wake`、`POST /api/system/screen/activity`（本机触控活动）、`GET /api/system/wifi`、`POST /api/system/wifi/connect`、`GET /api/system/bluetooth/devices`、`POST /api/system/bluetooth/scan`、`POST /api/system/bluetooth/connect`、`POST /api/system/bluetooth/disconnect`、`GET /api/system/audio/sinks`、`POST /api/system/audio/output`、`POST /api/system/halt`、`POST /api/system/reboot`
   * **天气**：`GET /api/weather/current`（支持可选 `?city=` 任意城市免费地理编码查询，网络异常时最多保留一小时的上次成功数据并标记 `stale`，前端自动重试）
   * **电子相框相册**：`GET /api/photos`、`POST /api/photos/upload`（前端分批传输，单批最多 40 张、单张原图最多 20 MB；Pillow EXIF 纠偏并缩放至长边 `≤1600px` JPEG 85%；串行校验、原子落盘、去重及 200 张 / 150 MB 总量限制）、`DELETE /api/photos/{photo_id}`、`DELETE /api/photos`、`POST /api/photos/control`（`next` / `prev` / `select`，校验相册状态并恢复屏幕）、`GET /api/photos/file/{filename}?v={mtime_ns}&w={64..800}`（带 `immutable` 缓存头，版本随文件修改时间更新，可选 `?w=` 返回内存 LRU 缓存的轻量化 JPEG 缩略图供设置页相册网格使用）
   * **Home Assistant**：`GET /api/ha/status`、`POST /api/ha/call`
@@ -183,4 +183,4 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
 | **M1 — 底座与 Apple 风横屏 UI** | ✅ 已完成 | Vue 3 + FastAPI 同源托管、Apple 风格双主题、9 分栏独立设置页、Open-Meteo 天气与常用城市即时切换、WebSocket 同步。 |
 | **M2 — 网易云与智能家居闭环** | ✅ 已完成 | 网易云主界面 + 全屏黑胶唱盘与同步歌词、矢量二维码登录与会话持久化、蓝牙音箱/音频输出 API 与 UI、HA 桥接。 |
 | **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 无爆音 TTS、`voice_capabilities.yaml` 驱动语音工具与本地快捷规则。 |
-| **M4 — ThinkSmart View 真机上机与调优** | 🔄 进行中 | 干净刷回 `rickx/ubuntu-thinksmart` → 卸载 KDE 释放 eMMC + 开 1 GB zram → 部署 `deploy/` 模板 → 跑 `m0-smoke-test.sh` 验证 `greetd+sway+WebKitGTK 6.0`、VCNL4200 用户态控制或 IIO、S16LE 双麦音频、蓝牙音箱与 24 小时稳定性。 |
+| **M4 — ThinkSmart View 真机上机、性能硬化与 24×7 稳定运行** | ✅ 已完成 | 真机已完成 `rickx/ubuntu-thinksmart` 精简部署、1 GB zram + 纯内存 `journald`/tmpfs 零日志写盘、`greetd+sway+WebKitGTK 6.0` GPU 渲染与触控单路径防双击、VCNL4200 接近亮屏/自动调光、WirePlumber 0.4 S16LE + 事件驱动 `pactl subscribe` + 单声道 SpeexDSP AEC 与流式 TTS 真机联调验证。 |

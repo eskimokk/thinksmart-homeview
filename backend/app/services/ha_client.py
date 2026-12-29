@@ -19,6 +19,30 @@ class HomeAssistantClient:
         self._cached_entities: list[dict[str, Any]] = []
         self._cache_ts: float = 0.0
         self._cache_sig: tuple[str, tuple[str, ...]] = ("", ())
+        self._refresh_task: asyncio.Task[Any] | None = None
+
+    def has_cached_entities(self) -> bool:
+        if not self.is_configured():
+            return False
+        ha = config_store.config.home_assistant
+        sig = (ha.url.rstrip("/"), tuple(ha.entities))
+        return sig == self._cache_sig and self._cache_ts > 0.0
+
+    def get_cached_entities_nonblocking(self) -> list[dict[str, Any]]:
+        """Non-blocking snapshot for latency-sensitive voice prompts; triggers background refresh if stale."""
+        if not self.is_configured():
+            self._cached_entities = []
+            return []
+        ha = config_store.config.home_assistant
+        sig = (ha.url.rstrip("/"), tuple(ha.entities))
+        now = time.monotonic()
+        if sig != self._cache_sig or (now - self._cache_ts) >= self.CACHE_TTL_SEC:
+            if self._refresh_task is None or self._refresh_task.done():
+                try:
+                    self._refresh_task = asyncio.create_task(self.get_entities(use_cache=False, timeout=2.5))
+                except RuntimeError:
+                    pass
+        return list(self._cached_entities) if sig == self._cache_sig else []
 
     def is_configured(self) -> bool:
         ha = config_store.config.home_assistant
@@ -58,16 +82,21 @@ class HomeAssistantClient:
                         "state": data["state"],
                         "name": data.get("attributes", {}).get("friendly_name", entity_id),
                     }
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
                 pass
             return None
 
         fetched = await asyncio.gather(*(_fetch_one(eid) for eid in ha.entities))
         results = [item for item in fetched if item is not None]
-        self._cached_entities = results
-        self._cache_sig = sig
-        self._cache_ts = time.monotonic()
-        return results
+        if results or not ha.entities:
+            self._cached_entities = results
+            self._cache_sig = sig
+            self._cache_ts = time.monotonic()
+            return results
+        # Preserve previous known entities on transient outage instead of caching [].
+        if sig == self._cache_sig and self._cached_entities:
+            return list(self._cached_entities)
+        return []
 
     async def call_service(self, domain: str, service: str, entity_id: str) -> dict[str, Any]:
         if not self.is_configured():

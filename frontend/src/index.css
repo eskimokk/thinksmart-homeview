@@ -189,7 +189,7 @@ button:not(:disabled):active, [role="button"]:active {
 }
 
 button, [role="button"] {
-  transition-duration: 90ms !important;
+  transition-duration: 90ms;
 }
 
 /* Apple Music–inspired warm, organic multi-point mesh ambient glow (zero navy/cyan bias) */
@@ -254,7 +254,7 @@ button, [role="button"] {
     linear-gradient(155deg, #18161a 0%, #0e0d10 100%);
 }
 
-/* Realistic glossy vinyl grooves without heavy images */
+/* Realistic glossy vinyl grooves without heavy images (drop shadow lives on stationary outer ring) */
 .vinyl-disc {
   background:
     radial-gradient(circle at 30% 24%, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0) 42%),
@@ -266,9 +266,11 @@ button, [role="button"] {
       #090a0d 3px,
       #090a0d 5px
     );
-  box-shadow:
-    0 24px 55px rgba(0, 0, 0, 0.55),
-    inset 0 0 0 2px rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.vinyl-large.vinyl-spinning {
+  will-change: transform;
 }
 
 @keyframes vinyl-spin {
@@ -716,30 +718,15 @@ textarea.surface-field:focus {
   pointer-events: none;
 }
 
-/* Legacy glass aliases kept refined for secondary overlays */
+/* Legacy glass alias kept refined for secondary overlays */
 .glass-card {
   background: var(--surface-group);
   border: 1px solid var(--border-subtle);
 }
 
-.glass-card-strong {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 50%),
-    var(--surface-strong);
-  border: 1px solid var(--border-chrome);
-  box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
-}
-
 [data-theme="day"] .glass-card {
   background: var(--surface-group);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
-}
-
-[data-theme="day"] .glass-card-strong {
-  background: var(--surface-strong);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.07);
 }
 
 @media (prefers-reduced-motion: reduce) {

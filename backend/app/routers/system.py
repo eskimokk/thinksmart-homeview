@@ -3,9 +3,10 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
+from app.auth import is_loopback_request as _is_loopback, verify_lan_pin
 from app.config import AppConfig, config_store, mask_config_secrets
 from app.services.hardware import hardware_service
-from app.ws_hub import is_loopback_host
+from app.utils.debug_log import clear_debug_log, get_debug_log_status
 
 router = APIRouter()
 _BT_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
@@ -16,19 +17,6 @@ def _validate_bt_mac(mac: str) -> str:
     if not _BT_MAC_RE.match(cleaned):
         raise HTTPException(status_code=422, detail="无效的蓝牙 MAC 地址格式")
     return cleaned
-
-
-def _is_loopback(request: Request) -> bool:
-    return is_loopback_host(request.client.host if request.client else "")
-
-
-def verify_lan_pin(request: Request) -> None:
-    """Optional PIN protection for mutating requests coming from non-loopback LAN clients."""
-    pin = config_store.config.server.lan_pin.strip()
-    if not pin or _is_loopback(request):
-        return
-    if request.headers.get("X-ThinkSmart-Pin", "") != pin:
-        raise HTTPException(status_code=403, detail="Invalid or missing X-ThinkSmart-Pin")
 
 
 class WifiConnectPayload(BaseModel):
@@ -159,6 +147,16 @@ async def list_audio_sinks():
 @router.post("/audio/output", dependencies=[Depends(verify_lan_pin)])
 async def set_audio_output(body: AudioOutputPayload):
     return await hardware_service.set_default_sink_async(body.sink_id, body.sink_name, body.mpv_device)
+
+
+@router.get("/debug-log")
+async def debug_log_status():
+    return get_debug_log_status()
+
+
+@router.delete("/debug-log", dependencies=[Depends(verify_lan_pin)])
+async def debug_log_clear():
+    return clear_debug_log()
 
 
 @router.post("/halt", dependencies=[Depends(verify_lan_pin)])

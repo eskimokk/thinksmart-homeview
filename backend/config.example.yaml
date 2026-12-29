@@ -2,6 +2,7 @@ server:
   host: "0.0.0.0"
   port: 8765
   lan_pin: ""
+  debug_log_to_disk: false # 默认关闭（日志仅留存内存/tmpfs，不写 eMMC）；排查故障时可在设置中临时开启
 
 ui:
   orientation: "landscape"

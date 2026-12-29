@@ -423,8 +423,8 @@ esac''',
         except OSError:
             self.skipTest("libspeexdsp unavailable")
         rng = np.random.default_rng(44)
-        reference = rng.integers(-10000, 10000, size=(1600 * 100, 2), dtype=np.int16)
-        echo = np.zeros(reference.shape, dtype=np.float32)
+        reference = rng.integers(-10000, 10000, size=(1600 * 100, 1), dtype=np.int16)
+        echo = np.zeros((len(reference), 2), dtype=np.float32)
         echo[480:] = reference[:-480].astype(np.float32) / 32768 * [0.08, 0.12]
         near_end = rng.normal(0, 0.02, echo.shape).astype(np.float32)
         near_end[:80000] = 0
@@ -509,10 +509,18 @@ esac''',
             self.assertNotIn("THINKSMART_KIOSK_HEARTBEAT", software)
             with (
                 patch.object(launcher.signal, "signal"),
-                patch.object(launcher, "run_kiosk", side_effect=[1, 0]) as run,
+                patch.object(launcher.time, "sleep"),
+                patch.object(launcher, "run_kiosk", side_effect=[1, 0]) as run_transient,
             ):
                 self.assertEqual(launcher.main(), 0)
-            self.assertEqual([call.args[0] for call in run.call_args_list], ["gpu", "software"])
+            self.assertEqual([call.args[0] for call in run_transient.call_args_list], ["gpu", "gpu"])
+            with (
+                patch.object(launcher.signal, "signal"),
+                patch.object(launcher.time, "sleep"),
+                patch.object(launcher, "run_kiosk", side_effect=[1, 1, 0]) as run,
+            ):
+                self.assertEqual(launcher.main(), 0)
+            self.assertEqual([call.args[0] for call in run.call_args_list], ["gpu", "gpu", "software"])
 
     def test_dmic_gain_restores_only_channel_with_incorrect_gain(self):
         async def scenario():
@@ -759,7 +767,7 @@ esac''',
                 before = path.read_text()
                 changed = old.model_copy(deep=True)
                 changed.screen.brightness = 20
-                with patch("app.config.os.replace", side_effect=OSError("simulated disk failure")):
+                with patch("app.utils.fs.os.replace", side_effect=OSError("simulated disk failure")):
                     with self.assertRaises(OSError):
                         store.save(changed)
                 self.assertEqual(path.read_text(), before)
@@ -897,7 +905,7 @@ esac''',
             asyncio.run(scenario(Path(root) / "music.json"))
 
     def test_tts_runtime_temp_dir_prefers_xdg_runtime_tmpfs_on_linux(self):
-        from app.services.tts_service import _runtime_temp_dir
+        from app.services.tts_service import _resolve_raw_stream_player_cmd, _runtime_temp_dir
 
         with tempfile.TemporaryDirectory() as runtime_dir:
             with (
@@ -905,6 +913,15 @@ esac''',
                 patch.dict("os.environ", {"XDG_RUNTIME_DIR": runtime_dir}, clear=False),
             ):
                 self.assertEqual(_runtime_temp_dir(), runtime_dir)
+                with patch("app.services.tts_service.shutil.which", side_effect=lambda b: "/usr/bin/pw-cat" if b == "pw-cat" else None):
+                    cmd = _resolve_raw_stream_player_cmd()
+                    self.assertEqual(cmd, ["pw-cat", "-p", "--rate=24000", "--channels=1", "--format=s16", "-"])
+                    self.assertNotIn("--raw", cmd)
+                with patch("app.services.tts_service.shutil.which", side_effect=lambda b: "/usr/bin/paplay" if b == "paplay" else None):
+                    self.assertEqual(
+                        _resolve_raw_stream_player_cmd(),
+                        ["paplay", "--raw", "--rate=24000", "--channels=1", "--format=s16le"],
+                    )
             with patch("app.services.tts_service.platform.system", return_value="Darwin"):
                 self.assertIsNone(_runtime_temp_dir())
 
@@ -1545,3 +1562,137 @@ esac''',
 
         with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
             asyncio.run(scenario(ConfigStore()))
+
+    def test_debug_log_default_off_toggle_and_clear_api(self):
+        import logging
+        from app.utils import debug_log
+
+        self.assertFalse(AppConfig().server.debug_log_to_disk)
+        with tempfile.TemporaryDirectory() as root:
+            log_dir = Path(root) / "logs"
+            log_file = log_dir / "debug.log"
+            with (
+                patch.object(debug_log, "DEBUG_LOG_DIR", log_dir),
+                patch.object(debug_log, "DEBUG_LOG_PATH", log_file),
+            ):
+                try:
+                    debug_log.apply_debug_log_setting(False)
+                    self.assertFalse(debug_log.get_debug_log_status()["enabled"])
+                    self.assertFalse(log_file.exists())
+
+                    debug_log.apply_debug_log_setting(True)
+                    self.assertTrue(debug_log.get_debug_log_status()["enabled"])
+                    logging.getLogger("thinksmart.test_debug_log").warning("probe-emmc-debug-line")
+                    self.assertTrue(log_file.exists())
+                    self.assertIn("probe-emmc-debug-line", log_file.read_text(encoding="utf-8"))
+                    status = debug_log.get_debug_log_status()
+                    self.assertTrue(status["exists"])
+                    self.assertGreater(status["size_bytes"], 0)
+
+                    debug_log.apply_debug_log_setting(False)
+                    self.assertFalse(debug_log.get_debug_log_status()["enabled"])
+                    cleared = debug_log.clear_debug_log()
+                    self.assertFalse(cleared["exists"])
+                    self.assertEqual(cleared["size_bytes"], 0)
+                finally:
+                    debug_log.apply_debug_log_setting(False)
+
+    def test_voice_mute_and_debug_log_capabilities_and_fast_paths(self):
+        from app.services.capability_registry import capability_registry
+        from app.services.voice_agent import voice_agent
+
+        async def scenario(store: ConfigStore):
+            self.assertEqual(capability_registry.match_fast_path("静音"), ("audio_set_volume", {"mute": True}))
+            self.assertEqual(capability_registry.match_fast_path("取消静音"), ("audio_set_volume", {"mute": False}))
+            self.assertEqual(
+                capability_registry.match_fast_path("开启调试日志"),
+                ("system_set_debug_log", {"enabled": True}),
+            )
+            self.assertEqual(
+                capability_registry.match_fast_path("关闭调试日志"),
+                ("system_set_debug_log", {"enabled": False}),
+            )
+
+            with (
+                patch("app.services.voice_agent.config_store", store),
+                patch("app.services.voice_agent.hardware_service.set_mute_async", new=AsyncMock(return_value={"volume": 40, "muted": True})) as set_mute,
+            ):
+                res = await voice_agent.execute_tool("audio_set_volume", {"mute": True})
+                self.assertEqual(res["spoken"], "已静音。")
+                set_mute.assert_awaited_once_with(True)
+
+                res_on = await voice_agent.execute_tool("system_set_debug_log", {"enabled": True})
+                self.assertTrue(res_on["ok"])
+                self.assertTrue(store.config.server.debug_log_to_disk)
+
+                res_off = await voice_agent.execute_tool("system_set_debug_log", {"enabled": False})
+                self.assertTrue(res_off["ok"])
+                self.assertFalse(store.config.server.debug_log_to_disk)
+
+        with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
+            asyncio.run(scenario(ConfigStore()))
+
+    def test_weather_fresh_cache_mpv_idle_stop_and_photo_upload_size_guard(self):
+        from fastapi import HTTPException
+        from types import SimpleNamespace
+        from app.routers.photos import _check_upload_content_length
+        from app.services import weather_service
+
+        # 1. Photo upload rejects Content-Length > 32 MiB before buffering into /tmp tmpfs
+        ok_req = SimpleNamespace(headers={"content-length": str(1024 * 1024)})
+        _check_upload_content_length(ok_req)
+        huge_req = SimpleNamespace(headers={"content-length": str(40 * 1024 * 1024)})
+        with self.assertRaises(HTTPException) as ctx:
+            _check_upload_content_length(huge_req)
+        self.assertEqual(ctx.exception.status_code, 413)
+
+        # 2. Idle MpvPlayer.stop() never spawns mpv subprocess
+        async def mpv_scenario(state_path: Path):
+            with (
+                patch("app.services.mpv_player.STATE_PATH", state_path),
+                patch("app.services.mpv_player.HAS_MPV", True),
+            ):
+                player = MpvPlayer()
+                with (
+                    patch.object(player, "_send_cmd", new=AsyncMock()) as send_cmd,
+                    patch("app.services.mpv_player.ws_hub.broadcast", new=AsyncMock()),
+                ):
+                    await player.stop()
+                    send_cmd.assert_not_awaited()
+
+        with tempfile.TemporaryDirectory() as root:
+            asyncio.run(mpv_scenario(Path(root) / "music.json"))
+
+        # 3. weather_service serves fresh cache within TTL without re-hitting upstream
+        async def weather_scenario():
+            fetch_calls = 0
+            weather_service._weather_cache.clear()
+            weather_service._geocode_cache.clear()
+
+            class _Resp:
+                status_code = 200
+
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return {
+                        "current": {"temperature_2m": 22.0, "relative_humidity_2m": 50, "apparent_temperature": 22.0, "weather_code": 0, "wind_speed_10m": 5.0},
+                        "daily": {"temperature_2m_max": [25.0, 26.0], "temperature_2m_min": [16.0, 17.0], "weather_code": [0, 1], "precipitation_probability_max": [0, 10]},
+                    }
+
+            class _Client:
+                async def get(self, *_a, **_kw):
+                    nonlocal fetch_calls
+                    fetch_calls += 1
+                    return _Resp()
+
+            with patch("app.services.weather_service.get_http_client", return_value=_Client()):
+                first = await weather_service.fetch_weather()
+                second = await weather_service.fetch_weather()
+                self.assertEqual(fetch_calls, 1)
+                self.assertEqual(first["temp"], 22.0)
+                self.assertEqual(second["temp"], 22.0)
+            weather_service._weather_cache.clear()
+
+        asyncio.run(weather_scenario())

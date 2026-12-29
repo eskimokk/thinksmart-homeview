@@ -93,13 +93,23 @@ class KioskApp(Gtk.Application):
 
         data_dir = Path.home() / ".local" / "share" / "thinksmart-kiosk" / "data"
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        # Always keep WebKit HTTP/media caches on RAM-backed tmpfs (never eMMC).
         cache_dir = (
             Path(runtime_dir) / "thinksmart-kiosk-cache"
             if runtime_dir and Path(runtime_dir).is_dir()
-            else Path.home() / ".cache" / "thinksmart-kiosk"
+            else Path("/tmp") / "thinksmart-kiosk-cache"
         )
         data_dir.mkdir(parents=True, exist_ok=True)
         cache_dir.mkdir(parents=True, exist_ok=True)
+        # Bound tmpfs cache size on startup so long-running sessions never crowd XDG_RUNTIME_DIR.
+        try:
+            cache_bytes = sum(p.stat().st_size for p in cache_dir.rglob("*") if p.is_file())
+            if cache_bytes > 48 * 1024 * 1024:
+                import shutil
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
         session = WebKit.NetworkSession(data_directory=str(data_dir), cache_directory=str(cache_dir))
         cookie_mgr = session.get_cookie_manager()

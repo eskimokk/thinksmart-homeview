@@ -10,7 +10,10 @@ def get_http_client() -> httpx.AsyncClient:
     global _client, _client_loop
     loop = asyncio.get_running_loop()
     if _client is None or _client.is_closed or _client_loop is not loop or _client_loop.is_closed():
-        _client = httpx.AsyncClient(timeout=20.0)
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=8),
+        )
         _client_loop = loop
     return _client
 

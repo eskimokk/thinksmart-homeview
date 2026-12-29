@@ -17,6 +17,7 @@ from app.services.audio_routing import AudioRoutingService, DMIC_GAIN
 from app.services.mpv_player import mpv_player
 from app.services.vcnl4200 import Vcnl4200
 from app.services.wifi_service import WifiService, default_run_cmd, split_nmcli_terse
+from app.utils.process import get_local_ip as _default_local_ip
 from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.hardware")
@@ -176,7 +177,7 @@ class HardwareService:
             await self._broadcast_screen(res)
             return res
         if percent == 0:
-            return await self.sleep_screen()
+            return await self._sleep_screen_unlocked()
         res = self._apply_brightness(percent, True)
         if not res["error"]:
             if config_store.config.screen.brightness != percent:
@@ -195,7 +196,7 @@ class HardwareService:
         self._pending_schedule_retries = 0
         self._pending_schedule_next_retry_at = 0.0
 
-    async def wake_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+    async def _wake_screen_unlocked(self, *, _from_schedule: bool = False) -> dict[str, Any]:
         if not _from_schedule:
             self._clear_pending_schedule_action()
         cfg = config_store.config.screen
@@ -209,14 +210,22 @@ class HardwareService:
         await self._broadcast_screen(res)
         return res
 
-    async def sleep_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+    async def wake_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+        async with self._brightness_lock:
+            return await self._wake_screen_unlocked(_from_schedule=_from_schedule)
+
+    async def _sleep_screen_unlocked(self, *, _from_schedule: bool = False) -> dict[str, Any]:
         if not _from_schedule:
             self._clear_pending_schedule_action()
         res = self._apply_brightness(0, False)
         await self._broadcast_screen(res)
         return res
 
-    async def _retry_configured_brightness(self, now: float) -> None:
+    async def sleep_screen(self, *, _from_schedule: bool = False) -> dict[str, Any]:
+        async with self._brightness_lock:
+            return await self._sleep_screen_unlocked(_from_schedule=_from_schedule)
+
+    async def _retry_configured_brightness_unlocked(self, now: float) -> None:
         cfg = config_store.config.screen
         if cfg.auto_brightness:
             self._pending_brightness = None
@@ -235,6 +244,10 @@ class HardwareService:
             self._pending_brightness = None
         await self._broadcast_screen(result)
 
+    async def _retry_configured_brightness(self, now: float) -> None:
+        async with self._brightness_lock:
+            await self._retry_configured_brightness_unlocked(now)
+
     async def on_config_updated(self, prev, saved) -> None:
         auto_changed = prev.screen.auto_brightness != saved.screen.auto_brightness
         if prev.screen.brightness != saved.screen.brightness or auto_changed:
@@ -244,11 +257,16 @@ class HardwareService:
                     target = max(1, current.brightness)
                     if current.auto_brightness:
                         self._pending_brightness = None
-                    elif target != self._configured_brightness or auto_changed or self._pending_brightness is not None:
+                    elif (
+                        target != self._configured_brightness
+                        or target != self._brightness
+                        or auto_changed
+                        or self._pending_brightness is not None
+                    ):
                         self._pending_brightness = target
                         self._brightness_attempts = 0
                         self._next_brightness_attempt = 0.0
-                        await self._retry_configured_brightness(time.monotonic())
+                        await self._retry_configured_brightness_unlocked(time.monotonic())
                     else:
                         self._pending_brightness = None
         if prev.screen.auto_sleep_seconds != saved.screen.auto_sleep_seconds:
@@ -275,6 +293,9 @@ class HardwareService:
 
     async def adjust_volume_async(self, delta: int) -> dict[str, Any]:
         return await self.audio.step_volume_async(delta=delta)
+
+    async def set_mute_async(self, muted: bool) -> dict[str, Any]:
+        return await self.audio.set_mute_async(muted)
 
     async def list_wifi_async(self, rescan: bool = False) -> list[dict[str, Any]]:
         return await self.wifi.list_wifi_async(rescan=rescan)
@@ -315,12 +336,7 @@ class HardwareService:
     # --- System Info & Safe Power Control ---
 
     def get_local_ip(self) -> str:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(("8.8.8.8", 80))
-                return s.getsockname()[0]
-        except OSError:
-            return "127.0.0.1"
+        return _default_local_ip()
 
     def get_storage_usage(self) -> dict[str, int]:
         usage = shutil.disk_usage("/")
@@ -483,6 +499,7 @@ class HardwareService:
     async def _proximity_loop(self) -> None:
         """The backend owns screen idleness and schedule; only the sleeping panel enables IR."""
         next_sensor_poll = 0.0
+        sensor_powered_off = False
         while True:
             cfg = config_store.config.screen
             now = time.monotonic()
@@ -495,48 +512,116 @@ class HardwareService:
             ):
                 await self.sleep_screen()
             await self._retry_configured_brightness(now)
+
+            want_prox = bool(cfg.proximity_wake and not self._screen_on)
+            want_als = bool(cfg.auto_brightness and self._screen_on)
             if IS_LINUX and now >= next_sensor_poll:
-                next_sensor_poll = now + 0.5
-                try:
-                    prox, lux = await asyncio.to_thread(
-                        self._sensor.read,
-                        cfg.proximity_wake and not self._screen_on,
-                        cfg.auto_brightness and self._screen_on,
-                    )
-                    self._last_proximity, self._last_illuminance = prox, lux
-                    self._sensor_error = ""
-                    if not self._screen_on and prox is not None and prox > cfg.proximity_threshold:
-                        await self.wake_screen()
-                    elif self._screen_on and lux is not None:
-                        target = compute_auto_brightness(lux)
-                        if abs(target - self._brightness) >= 8 and now - self._last_auto_brightness_ts >= 5.0:
-                            self._last_auto_brightness_ts = now
-                            last_activity = self._last_activity
-                            res = self._apply_brightness(target, True)
-                            self._last_activity = last_activity
-                            await self._broadcast_screen(res)
-                except (OSError, ImportError, ValueError) as exc:
-                    if self._sensor_error != str(exc):
-                        logger.warning("VCNL4200 read failed: %s", exc)
-                    self._sensor_error = str(exc)
-                    self._last_proximity = self._last_illuminance = None
-                    next_sensor_poll = now + 5.0
-            await asyncio.sleep(0.5)
+                if not want_prox and not want_als and sensor_powered_off:
+                    next_sensor_poll = now + 2.0
+                else:
+                    next_sensor_poll = now + (0.5 if want_prox else 2.0)
+                    try:
+                        prox, lux = await asyncio.to_thread(self._sensor.read, want_prox, want_als)
+                        sensor_powered_off = not want_prox and not want_als
+                        self._last_proximity, self._last_illuminance = prox, lux
+                        self._sensor_error = ""
+                        if not self._screen_on and prox is not None and prox > cfg.proximity_threshold:
+                            await self.wake_screen()
+                        elif self._screen_on and lux is not None:
+                            target = compute_auto_brightness(lux)
+                            if abs(target - self._brightness) >= 8 and now - self._last_auto_brightness_ts >= 5.0:
+                                self._last_auto_brightness_ts = now
+                                async with self._brightness_lock:
+                                    last_activity = self._last_activity
+                                    res = self._apply_brightness(target, True)
+                                    self._last_activity = last_activity
+                                    await self._broadcast_screen(res)
+                    except (OSError, ImportError, ValueError) as exc:
+                        sensor_powered_off = False
+                        if self._sensor_error != str(exc):
+                            logger.warning("VCNL4200 read failed: %s", exc)
+                        self._sensor_error = str(exc)
+                        self._last_proximity = self._last_illuminance = None
+                        next_sensor_poll = now + 5.0
+            # Fast 0.5s tick only while sleeping with proximity wake or pending retry; 2s otherwise.
+            sleep_sec = 0.5 if (want_prox or self._pending_brightness is not None or self._pending_schedule_action is not None) else 2.0
+            await asyncio.sleep(sleep_sec)
+
+    async def _refresh_audio_state(self, *, check_dmic: bool = True) -> None:
+        if shutil.which("wpctl"):
+            before = (self.audio.volume, self.audio.muted)
+            volume, muted = await self.audio.read_wpctl_volume()
+            if before != (volume, muted):
+                await ws_hub.broadcast("volume", {"volume": volume, "muted": muted})
+        await self.reconcile_audio_output()
+        if check_dmic:
+            await self.ensure_builtin_microphone()
 
     async def _audio_loop(self) -> None:
-        """Refresh PipeWire separately from latency-sensitive proximity polling."""
+        """Event-driven PipeWire monitor via `pactl subscribe` (eliminates 5s subprocess fork storms)."""
+        if not shutil.which("pactl"):
+            while True:
+                try:
+                    await self._refresh_audio_state(check_dmic=False)
+                except Exception as exc:
+                    logger.warning("Audio status refresh failed: %s", exc)
+                await asyncio.sleep(30.0)
+
+        try:
+            await self._refresh_audio_state(check_dmic=True)
+        except Exception as exc:
+            logger.warning("Initial audio status refresh failed: %s", exc)
+
         while True:
+            proc: asyncio.subprocess.Process | None = None
             try:
-                if shutil.which("wpctl"):
-                    before = (self.audio.volume, self.audio.muted)
-                    volume, muted = await self.audio.read_wpctl_volume()
-                    if before != (volume, muted):
-                        await ws_hub.broadcast("volume", {"volume": volume, "muted": muted})
-                await self.reconcile_audio_output()
-                await self.ensure_builtin_microphone()
+                proc = await asyncio.create_subprocess_exec(
+                    "pactl", "subscribe",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                assert proc.stdout is not None
+                last_refresh = time.monotonic()
+                while True:
+                    try:
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=60.0)
+                    except asyncio.TimeoutError:
+                        # Low-frequency 60s safety reconciliation tick.
+                        await self._refresh_audio_state(check_dmic=False)
+                        last_refresh = time.monotonic()
+                        continue
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="ignore").lower()
+                    if not any(tok in line for tok in (" on sink ", " on source ", " on card ", " on server ")):
+                        continue
+                    # Coalesce bursts of PipeWire events (e.g. BT connect emits 5-10 lines in 50ms).
+                    now = time.monotonic()
+                    if now - last_refresh < 0.35:
+                        continue
+                    last_refresh = now
+                    await asyncio.sleep(0.2)
+                    check_dmic = (" on source " in line) or (" on card " in line)
+                    await self._refresh_audio_state(check_dmic=check_dmic)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                logger.warning("Audio status refresh failed: %s", exc)
-            await asyncio.sleep(5.0)
+                logger.warning("PipeWire subscribe loop interrupted: %s", exc)
+                await asyncio.sleep(5.0)
+            finally:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    except (asyncio.TimeoutError, ProcessLookupError):
+                        try:
+                            proc.kill()
+                            await proc.wait()
+                        except ProcessLookupError:
+                            pass
 
 
 __all__ = [

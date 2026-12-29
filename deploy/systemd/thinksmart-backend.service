@@ -1,16 +1,18 @@
 [Unit]
 Description=ThinkSmart HomeView Local Python Backend (Vue SPA + API + Hardware)
-After=default.target pipewire.service wireplumber.service
-Wants=pipewire.service wireplumber.service
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=/home/ubuntu/thinksmart-desktop/backend
+Environment=PYTHONUNBUFFERED=1
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do pactl list short sources 2>/dev/null | grep -q "alsa_input.platform-c051000" && exit 0; sleep 1; done; exit 0'
-ExecStart=/home/ubuntu/thinksmart-desktop/backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8765
+ExecStart=/home/ubuntu/thinksmart-desktop/backend/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8765 --no-access-log
 Restart=always
-RestartSec=2
+RestartSec=3
+TimeoutStopSec=15
 
 [Install]
 WantedBy=default.target

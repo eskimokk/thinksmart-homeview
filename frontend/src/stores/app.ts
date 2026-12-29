@@ -4,10 +4,10 @@ import {
   apiGet,
   apiPatch,
   apiPost,
-  apiPut,
   clonePlain,
   getWsUrl,
   type AppConfig,
+  type AudioSink,
   type DeepPartial,
   type HaEntity,
   type PhotoGalleryState,
@@ -32,7 +32,7 @@ export type SettingsSectionKey =
   | "system";
 
 const DEFAULT_CONFIG: AppConfig = {
-  server: { host: "0.0.0.0", port: 8765, lan_pin: "" },
+  server: { host: "0.0.0.0", port: 8765, lan_pin: "", debug_log_to_disk: false },
   ui: {
     orientation: "landscape",
     theme_mode: "ambient",
@@ -97,6 +97,8 @@ export const useAppStore = defineStore("app", () => {
   const now = ref<Date>(new Date());
   const config = ref<AppConfig>(clonePlain(DEFAULT_CONFIG));
   const systemInfo = ref<SystemInfo | null>(null);
+  const audioSinks = ref<AudioSink[]>([]);
+  let audioSinksInFlight: Promise<AudioSink[]> | null = null;
   const weather = ref<WeatherState | null>(null);
   const haEnabled = ref<boolean>(false);
   const haEntities = ref<HaEntity[]>([]);
@@ -252,17 +254,28 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  async function saveConfig(updated: AppConfig) {
-    config.value = await apiPut<AppConfig>("/api/system/config", updated);
-    await Promise.all([refreshWeather(), refreshHa()]);
+  async function refreshAudioSinks(): Promise<AudioSink[]> {
+    if (audioSinksInFlight) return audioSinksInFlight;
+    audioSinksInFlight = apiGet<{ sinks: AudioSink[] }>("/api/system/audio/sinks")
+      .then((res) => {
+        audioSinks.value = res.sinks || [];
+        return audioSinks.value;
+      })
+      .finally(() => {
+        audioSinksInFlight = null;
+      });
+    return audioSinksInFlight;
   }
 
   async function patchConfig(partial: DeepPartial<AppConfig>) {
     config.value = await apiPatch<AppConfig>("/api/system/config", partial);
-    const tasks: Array<Promise<unknown>> = [];
-    if (partial.weather) tasks.push(refreshWeather());
-    if (partial.home_assistant) tasks.push(refreshHa());
-    if (tasks.length) await Promise.all(tasks);
+    // When WebSocket is connected, the server's WS "config" broadcast triggers weather/HA refreshes once.
+    if (!wsConnected.value) {
+      const tasks: Array<Promise<unknown>> = [];
+      if (partial.weather) tasks.push(refreshWeather());
+      if (partial.home_assistant) tasks.push(refreshHa());
+      if (tasks.length) await Promise.all(tasks);
+    }
   }
 
   async function setThemeMode(mode: "ambient" | "auto_day_night") {
@@ -285,10 +298,6 @@ export const useAppStore = defineStore("app", () => {
     } catch {
       // local preview still updates even if backend is offline
     }
-  }
-
-  async function toggleStandbyMode() {
-    await setStandbyMode(config.value.ui.standby_mode === "photo_frame" ? "clock" : "photo_frame");
   }
 
   async function refreshSystemInfo() {
@@ -842,9 +851,17 @@ export const useAppStore = defineStore("app", () => {
             showVolumeHud(vol, muted);
           } else if (msg.type === "ui") {
             const p = msg.payload as { tab?: TabKey; settings_section?: SettingsSectionKey; vinyl_open?: boolean };
-            if (p.tab) activeTab.value = p.tab;
-            if (p.settings_section) settingsSection.value = p.settings_section;
-            if (typeof p.vinyl_open === "boolean") musicStore.vinylPlayerOpen = p.vinyl_open;
+            if (["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname)) {
+              if (p.settings_section) {
+                settingsSection.value = p.settings_section;
+                if (!p.tab) activeTab.value = "settings";
+              }
+              if (p.tab) {
+                activeTab.value = p.tab;
+                if (p.vinyl_open !== true) musicStore.vinylPlayerOpen = false;
+              }
+              if (typeof p.vinyl_open === "boolean") musicStore.vinylPlayerOpen = p.vinyl_open;
+            }
           } else if (msg.type === "photos") {
             photoStore.applyPhotoGallery(msg.payload as unknown as PhotoGalleryState);
           } else if (msg.type === "photo_control") {
@@ -881,6 +898,10 @@ export const useAppStore = defineStore("app", () => {
     connectWebSocket();
   }
 
+  watch(screenOn, (on) => {
+    if (on) now.value = new Date();
+  });
+
   function startLifecycle() {
     lifecycleRunning = true;
     lastHydrationStarted = 0;
@@ -888,6 +909,7 @@ export const useAppStore = defineStore("app", () => {
     connectWebSocket();
 
     clockTimer = window.setInterval(() => {
+      if (!screenOn.value) return;
       now.value = new Date();
       musicStore.tickDemoPlayback();
     }, 1000);
@@ -896,7 +918,11 @@ export const useAppStore = defineStore("app", () => {
     haTimer = window.setInterval(() => {
       if (!screenOn.value) return;
       if (config.value.home_assistant.enabled) void refreshHa();
-      void refreshSystemInfo();
+      const missingIp = !systemInfo.value?.ip || systemInfo.value.ip === "127.0.0.1";
+      const weatherBroken = !weather.value || Boolean(weather.value.error);
+      if (activeTab.value === "settings" || missingIp || weatherBroken) {
+        void refreshSystemInfo();
+      }
     }, 15000);
     window.addEventListener("pointerdown", reportDeviceActivity, { passive: true });
   }
@@ -924,6 +950,7 @@ export const useAppStore = defineStore("app", () => {
     now,
     config,
     systemInfo,
+    audioSinks,
     weather,
     haEnabled,
     haEntities,
@@ -961,12 +988,11 @@ export const useAppStore = defineStore("app", () => {
     stopLifecycle,
     reconnectWebSocket,
     refreshConfig,
-    saveConfig,
+    refreshAudioSinks,
     patchConfig,
     setThemeMode,
     toggleThemeMode,
     setStandbyMode,
-    toggleStandbyMode,
     refreshSystemInfo,
     refreshWeather,
     refreshHa,

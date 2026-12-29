@@ -53,6 +53,7 @@ class VoiceAgent:
             "music_set_favorite": self._tool_music_set_favorite,
             "ha_call_service": self._tool_ha_call_service,
             "system_get_info": self._tool_system_get_info,
+            "system_set_debug_log": self._tool_system_set_debug_log,
             "voice_set_ack_phrase": self._tool_voice_set_ack_phrase,
             "voice_set_audio_options": self._tool_voice_set_audio_options,
         }
@@ -118,8 +119,11 @@ class VoiceAgent:
             if section not in valid_sections:
                 return {"ok": False, "error": f"不支持的设置分栏: {section}"}
             payload["settings_section"] = section
+            payload.setdefault("tab", "settings")
         if "vinyl_open" in args:
             payload["vinyl_open"] = bool(args["vinyl_open"])
+        elif "tab" in payload:
+            payload["vinyl_open"] = False
         await ws_hub.broadcast("ui", payload)
         return {"ok": True, **payload, "spoken": "已为您切换界面。"}
 
@@ -136,7 +140,7 @@ class VoiceAgent:
         if mode not in ("clock", "photo_frame"):
             return {"ok": False, "error": f"不支持的待机模式: {mode}"}
         await config_store.patch({"ui": {"standby_mode": mode}})
-        await ws_hub.broadcast("ui", {"tab": "standby"})
+        await ws_hub.broadcast("ui", {"tab": "standby", "vinyl_open": False})
         label = "电子相框" if mode == "photo_frame" else "时钟与天气"
         return {"ok": True, "standby_mode": mode, "spoken": f"已切换为{label}待机模式。"}
 
@@ -207,6 +211,12 @@ class VoiceAgent:
         }
 
     async def _tool_audio_set_volume(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("mute") is not None:
+            want_mute = bool(args["mute"])
+            res = await hardware_service.set_mute_async(want_mute)
+            if res.get("error"):
+                return {**res, "spoken": "静音切换失败。"}
+            return {**res, "spoken": "已静音。" if res["muted"] else f"已取消静音，当前音量 {res['volume']}%。"}
         if args.get("delta") is not None:
             res = await hardware_service.adjust_volume_async(int(args["delta"]))
         else:
@@ -221,7 +231,13 @@ class VoiceAgent:
             hardware_service.list_bluetooth_devices_async(),
             hardware_service.list_audio_sinks_async(),
         )
-        return {"bluetooth_devices": bt, "audio_sinks": sinks}
+        active = next((s["description"] for s in sinks if s.get("is_default")), "本机扬声器")
+        bt_names = [d["name"] for d in bt[:4]]
+        if bt_names:
+            spoken = f"当前音频输出为{active}，附近已知蓝牙设备有{'、'.join(bt_names)}。"
+        else:
+            spoken = f"当前音频输出为{active}，暂未发现已配对的蓝牙音箱。"
+        return {"bluetooth_devices": bt, "audio_sinks": sinks, "spoken": spoken}
 
     async def _tool_music_play(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()
@@ -287,10 +303,29 @@ class VoiceAgent:
         entity_id = str(args.get("entity_id") or "").strip()
         if not (domain and service and entity_id):
             return {"ok": False, "error": "缺少智能家居设备或服务参数", "spoken": "缺少要控制的设备信息。"}
-        return await ha_client.call_service(domain, service, entity_id)
+        res = await ha_client.call_service(domain, service, entity_id)
+        if not res.get("ok"):
+            return {**res, "spoken": "智能家居控制失败，请检查 Home Assistant 连接。"}
+        friendly = next(
+            (e["name"] for e in ha_client.get_cached_entities_nonblocking() if e.get("entity_id") == entity_id),
+            entity_id,
+        )
+        svc_labels = {"turn_on": "已打开", "turn_off": "已关闭", "toggle": "已切换"}
+        verb = svc_labels.get(service, "已操作")
+        return {**res, "spoken": f"{verb}{friendly}。"}
 
     async def _tool_system_get_info(self, _args: dict[str, Any]) -> dict[str, Any]:
-        return hardware_service.get_system_info()
+        info = hardware_service.get_system_info()
+        free_mb = (info.get("storage") or {}).get("free_mb")
+        storage_str = f"，剩余存储 {round(free_mb / 1024, 1)} GB" if isinstance(free_mb, (int, float)) else ""
+        spoken = f"本机 IP 为 {info['ip']}，当前亮度 {info['brightness']}%，音量 {info['volume']}%{storage_str}。"
+        return {**info, "spoken": spoken}
+
+    async def _tool_system_set_debug_log(self, args: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(args.get("enabled", False))
+        await config_store.patch({"server": {"debug_log_to_disk": enabled}})
+        spoken = "已临时开启调试日志写入本地存储，排查完成后记得关闭。" if enabled else "已关闭调试日志写盘，日志仅留存内存。"
+        return {"ok": True, "debug_log_to_disk": enabled, "spoken": spoken}
 
     async def _tool_voice_set_ack_phrase(self, args: dict[str, Any]) -> dict[str, Any]:
         kind = "wake" if str(args.get("kind", "asr")) == "wake" else "asr"
@@ -360,10 +395,14 @@ class VoiceAgent:
         track = mpv_player.current_track
         track_desc = f"{track.get('name')} - {track.get('artists')}" if track else "无"
 
-        # Query cached BT & HA contexts concurrently with tight HA timeout so prompt building never stalls voice
-        bt_coro = hardware_service.list_bluetooth_devices_async(use_cache=True)
-        ha_coro = ha_client.get_entities(use_cache=True, timeout=1.5) if ha_ready else asyncio.sleep(0, result=[])
-        bt_devs, entities = await asyncio.gather(bt_coro, ha_coro)
+        # Stale-while-revalidate snapshots for BT & HA; only await HA on cold boot so first voice turn has entities.
+        bt_devs = hardware_service.audio.get_cached_bluetooth_devices()
+        if not ha_ready:
+            entities: list[dict[str, Any]] = []
+        elif ha_client.has_cached_entities():
+            entities = ha_client.get_cached_entities_nonblocking()
+        else:
+            entities = await ha_client.get_entities(use_cache=True, timeout=1.5)
 
         bt_summary = (
             ", ".join(
@@ -413,7 +452,7 @@ class VoiceAgent:
             vc = config_store.config.voice
             llm_key = self._resolve_llm_key()
             if not vc.llm_base_url or not llm_key or not vc.llm_model:
-                reply = "未命中本地快捷指令，请在「设置 → 语音与大模型」配置大模型地址与 Key。"
+                reply = "未命中本地快捷指令，请在「设置 → 语音助手」配置大模型地址与 Key。"
                 await ws_hub.broadcast("voice", _payload(state="done", text=text, reply=reply, actions=[]))
                 return _payload(reply=reply, actions=[])
 
@@ -424,10 +463,18 @@ class VoiceAgent:
                 {"role": "system", "content": await self._build_system_prompt()},
                 {"role": "user", "content": text},
             ]
+            req_body: dict[str, Any] = {
+                "model": vc.llm_model,
+                "messages": messages,
+                "tools": self.get_tool_schemas(),
+            }
+            # Disable hidden chain-of-thought on Qwen3 models for snappy voice tool-calling turns.
+            if "qwen3" in vc.llm_model.lower():
+                req_body["enable_thinking"] = False
             resp = await client.post(
                 chat_url,
                 headers=headers,
-                json={"model": vc.llm_model, "messages": messages, "tools": self.get_tool_schemas()},
+                json=req_body,
                 timeout=25.0,
             )
             resp.raise_for_status()
@@ -481,10 +528,13 @@ class VoiceAgent:
                 else:
                     reply = ""
                     try:
+                        follow_body: dict[str, Any] = {"model": vc.llm_model, "messages": messages}
+                        if "qwen3" in vc.llm_model.lower():
+                            follow_body["enable_thinking"] = False
                         follow = await client.post(
                             chat_url,
                             headers=headers,
-                            json={"model": vc.llm_model, "messages": messages},
+                            json=follow_body,
                             timeout=25.0,
                         )
                         if follow.status_code < 400:

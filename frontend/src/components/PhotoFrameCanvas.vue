@@ -283,6 +283,7 @@ onUnmounted(deactivatePhotoFrame);
       <img
         v-if="layerUrls[0]"
         :src="layerUrls[0]"
+        decoding="async"
         @load="photoLoaded(0)"
         @error="photoFailed(0)"
         alt=""
@@ -293,6 +294,7 @@ onUnmounted(deactivatePhotoFrame);
       <img
         v-if="layerUrls[1]"
         :src="layerUrls[1]"
+        decoding="async"
         @load="photoLoaded(1)"
         @error="photoFailed(1)"
         alt=""

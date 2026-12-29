@@ -269,6 +269,7 @@ capabilities:
       - "设置每天早上7点半亮屏晚上11点息屏"
     parameters:
       type: object
+      minProperties: 1
       properties:
         enabled:
           type: boolean
@@ -290,14 +291,16 @@ capabilities:
   # ----------------------------------------------------------------------------
   - id: audio_set_volume
     module: audio
-    title: "调节扬声器音量"
-    ui_sync: "设置 → 声音与蓝牙 → 扬声器主音量滑块"
+    title: "调节扬声器音量或静音"
+    ui_sync: "设置 → 声音与蓝牙 → 扬声器主音量滑块 / 静音"
     enabled_when: always
-    description: "设置音量百分比 (0-100)，或通过 delta 相对调大/调小音量。"
+    description: "设置音量百分比 (0-100)、通过 delta 相对调大/调小音量，或通过 mute 开启/取消静音（保留原音量）。"
     examples:
       - "音量调到 40"
       - "大声一点"
       - "小声一点"
+      - "静音"
+      - "取消静音"
     parameters:
       type: object
       minProperties: 1
@@ -312,6 +315,9 @@ capabilities:
           minimum: -100
           maximum: 100
           description: "相对增减值，如 +15 或 -15"
+        mute:
+          type: boolean
+          description: "true 为静音，false 为取消静音（保留静音前音量）"
     fast_path_rules:
       - pattern: "^(?:把|将)?(?:音量|声音)(?:调|调整|设|设置|调节|降低|提高|调低|调高|调小|调大)(?:到|至|为|成)(?:百分之)?(?P<percent>[0-9]{1,3}|[零〇一二两三四五六七八九十百]{1,3})%?$"
         args: {}
@@ -321,6 +327,10 @@ capabilities:
         args: { delta: 15 }
       - pattern: "^(?:小声(?:一点|点)?|(?:把|将)?(?:声音|音量)(?:调小|调低|降低|减小|减低|小一点|小点|低一点|低点)(?:一点|点|一些)?|(?:调小|调低|降低|减小|减低|减少)(?:音量|声音)(?:一点|点|一些)?)$"
         args: { delta: -15 }
+      - pattern: "^(?:静音|开启静音|打开静音|关掉声音|关闭声音)$"
+        args: { mute: true }
+      - pattern: "^(?:取消静音|解除静音|关闭静音|打开声音|恢复声音)$"
+        args: { mute: false }
 
   - id: audio_switch_output
     module: audio
@@ -475,9 +485,6 @@ capabilities:
       - pattern: "^(列表循环|顺序播放|切回列表循环)$"
         args: { mode: "list" }
 
-  # ----------------------------------------------------------------------------
-  # 5. 智能家居（Home Assistant，按需自动启用）
-  # ----------------------------------------------------------------------------
   - id: music_set_favorite
     module: music
     title: "收藏或取消收藏当前歌曲"
@@ -500,6 +507,9 @@ capabilities:
       - pattern: "^(取消收藏这首歌|取消喜欢这首歌)$"
         args: { liked: false }
 
+  # ----------------------------------------------------------------------------
+  # 5. 智能家居（Home Assistant，按需自动启用）
+  # ----------------------------------------------------------------------------
   - id: ha_call_service
     module: home_assistant
     title: "控制 Home Assistant 智能家居设备"
@@ -539,6 +549,28 @@ capabilities:
       type: object
       properties: {}
 
+  - id: system_set_debug_log
+    module: system
+    title: "临时开启或关闭调试日志写盘（eMMC）"
+    ui_sync: "设置 → 系统与电源 → 调试日志写入本地存储"
+    enabled_when: always
+    description: "临时开启或关闭后端调试日志写入 eMMC（默认关闭，日志仅留存内存/tmpfs）。"
+    examples:
+      - "开启调试日志写盘"
+      - "关闭调试日志"
+    parameters:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: "true 为临时开启写入 eMMC（上限 4 MB 轮转），false 为关闭"
+      required: ["enabled"]
+    fast_path_rules:
+      - pattern: "^(?:开启|打开)调试日志(?:写盘|写入磁盘)?$"
+        args: { enabled: true }
+      - pattern: "^(?:关闭|关掉)调试日志(?:写盘|写入磁盘)?$"
+        args: { enabled: false }
+
   - id: voice_set_ack_phrase
     module: voice
     title: "修改唤醒后或识别后固定应答词"
@@ -575,6 +607,7 @@ capabilities:
       - "开启回声消除"
     parameters:
       type: object
+      minProperties: 1
       properties:
         aec_enabled:
           type: boolean

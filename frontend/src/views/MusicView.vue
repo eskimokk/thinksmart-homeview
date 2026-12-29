@@ -646,15 +646,13 @@ function openDemoPlaylist(pl: PlaylistCardItem) {
           <span>返回</span>
         </button>
 
-        <KeepAlive>
-          <MusicTrackList
-            :title="trackListTitle"
-            :subtitle="subView === 'search' ? searchNote : subView === 'playlist' ? playlistError : ''"
-            :empty-text="trackListEmptyText"
-            :tracks="displayTrackList"
-            :loading="subView === 'search' ? searching : subView === 'playlist' && playlistLoading"
-          />
-        </KeepAlive>
+        <MusicTrackList
+          :title="trackListTitle"
+          :subtitle="subView === 'search' ? searchNote : subView === 'playlist' ? playlistError : ''"
+          :empty-text="trackListEmptyText"
+          :tracks="displayTrackList"
+          :loading="subView === 'search' ? searching : subView === 'playlist' && playlistLoading"
+        />
       </div>
     </div>
 

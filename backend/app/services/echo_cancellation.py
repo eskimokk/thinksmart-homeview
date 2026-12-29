@@ -23,9 +23,11 @@ class CapturedAudio(NamedTuple):
 
 
 class SpeexEchoCanceller:
-    """Two microphone channels, two render channels, 20 ms blocks."""
+    """Two microphone channels, mono speaker reference (ThinkSmart View single speaker), 20 ms blocks."""
 
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, ref_channels: int = 1):
+        self.channels = channels
+        self.ref_channels = ref_channels
         self.lib = ctypes.CDLL("libspeexdsp.so.1")
         self.lib.speex_echo_state_init_mc.argtypes = [ctypes.c_int] * 4
         self.lib.speex_echo_state_init_mc.restype = ctypes.c_void_p
@@ -36,7 +38,9 @@ class SpeexEchoCanceller:
         self.lib.speex_echo_state_reset.restype = None
         self.lib.speex_echo_state_destroy.argtypes = [ctypes.c_void_p]
         self.lib.speex_echo_state_destroy.restype = None
-        self.state = self.lib.speex_echo_state_init_mc(FRAME, RATE * FILTER_TAIL_MS // 1000, channels, 2)
+        self.state = self.lib.speex_echo_state_init_mc(
+            FRAME, RATE * FILTER_TAIL_MS // 1000, channels, ref_channels,
+        )
         if not self.state:
             raise RuntimeError("SpeexDSP echo state allocation failed")
         rate = ctypes.c_int(RATE)
@@ -53,24 +57,29 @@ class SpeexEchoCanceller:
         if len(samples) % FRAME:
             return samples
         mic = np.ascontiguousarray(np.clip(samples * 32768, -32768, 32767), dtype=np.int16)
+        if self.ref_channels == 1 and reference.ndim == 2 and reference.shape[1] > 1:
+            ref = np.ascontiguousarray(np.round(reference.mean(axis=1)), dtype=np.int16)
+        else:
+            ref = np.ascontiguousarray(reference, dtype=np.int16)
         out = np.empty_like(mic)
         for i in range(0, len(mic), FRAME):
             self.lib.speex_echo_cancellation(
                 self.state,
                 mic[i:i + FRAME].ctypes.data_as(PCM_POINTER),
-                reference[i:i + FRAME].ctypes.data_as(PCM_POINTER),
+                ref[i:i + FRAME].ctypes.data_as(PCM_POINTER),
                 out[i:i + FRAME].ctypes.data_as(PCM_POINTER),
             )
         return out.astype(np.float32) / 32768
 
 
 class SpeakerEchoCancellation:
-    """Subscribe to the native monitor without creating or reconfiguring audio devices."""
+    """Subscribe to the native mono speaker monitor without creating or reconfiguring audio devices."""
 
-    def __init__(self, sink: str, channels: int):
+    def __init__(self, sink: str, channels: int, ref_channels: int = 1):
         self.sink = sink
-        self.canceller = SpeexEchoCanceller(channels)
-        self.reference = np.zeros((HISTORY, 2), dtype=np.int16)
+        self.ref_channels = ref_channels
+        self.canceller = SpeexEchoCanceller(channels, ref_channels=ref_channels)
+        self.reference = np.zeros((HISTORY, ref_channels), dtype=np.int16)
         self.written = 0
         self.last_reference_at = 0.0
         self.cursor: int | None = None
@@ -98,20 +107,36 @@ class SpeakerEchoCancellation:
     def start(self) -> None:
         self.task = asyncio.create_task(self._read_reference())
 
+    def _write_ring(self, samples: np.ndarray) -> None:
+        n = len(samples)
+        pos = self.written % HISTORY
+        first = min(n, HISTORY - pos)
+        self.reference[pos:pos + first] = samples[:first]
+        if first < n:
+            self.reference[:n - first] = samples[first:]
+        self.written += n
+
+    def _read_ring(self, start: int, end: int) -> np.ndarray:
+        n = end - start
+        pos = start % HISTORY
+        first = min(n, HISTORY - pos)
+        if first == n:
+            return self.reference[pos:pos + n].copy()
+        return np.concatenate((self.reference[pos:HISTORY], self.reference[:n - first]), axis=0)
+
     async def _read_reference(self) -> None:
         try:
             self.process = await asyncio.create_subprocess_exec(
                 "parec", "--raw", f"--device={self.sink}.monitor", "--rate=16000",
-                "--channels=2", "--format=s16le", "--latency-msec=40",
+                f"--channels={self.ref_channels}", "--format=s16le", "--latency-msec=40",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             )
             assert self.process.stdout is not None
+            chunk_bytes = FRAME * 2 * self.ref_channels
             while True:
-                data = await self.process.stdout.readexactly(FRAME * 4)
-                samples = np.frombuffer(data, dtype="<i2").reshape(-1, 2)
-                positions = np.arange(self.written, self.written + FRAME) % HISTORY
-                self.reference[positions] = samples
-                self.written += FRAME
+                data = await self.process.stdout.readexactly(chunk_bytes)
+                samples = np.frombuffer(data, dtype="<i2").reshape(-1, self.ref_channels)
+                self._write_ring(samples)
                 self.last_reference_at = time.monotonic()
         except (OSError, asyncio.IncompleteReadError) as exc:
             logger.warning("Speaker monitor unavailable: %s", exc)
@@ -137,22 +162,25 @@ class SpeakerEchoCancellation:
             await asyncio.gather(self.task, return_exceptions=True)
         self.active = False
 
-    def _measure_echo_lag(self, anchor: int) -> tuple[int, float] | None:
-        """Estimate residual acoustic lag using the last two seconds of capture.
-
-        The newest 200 ms are excluded so even a slightly delayed monitor can
-        be compared with the corresponding future render samples.
-        """
-        mic = np.concatenate(self.calibration_frames)[:-RATE // 5]
+    def _measure_echo_lag(
+        self, anchor: int, ref_slice: np.ndarray | None = None, mic_frames: list[np.ndarray] | None = None,
+    ) -> tuple[int, float] | None:
+        """Estimate residual acoustic lag via FFT cross-correlation (~50x faster than time-domain)."""
+        frames = mic_frames if mic_frames is not None else list(self.calibration_frames)
+        if not frames:
+            return None
+        mic = np.concatenate(frames)[:-RATE // 5]
         if len(mic) < RATE:
             return None
         anchor -= RATE // 5
         max_lag, min_lag = RATE * 300 // 1000, -RATE // 10
-        start = anchor - len(mic) - max_lag
-        end = anchor - min_lag
-        if start < max(0, self.written - HISTORY) or end > self.written:
-            return None
-        ref = self.reference[np.arange(start, end) % HISTORY].astype(np.float32).mean(axis=1)
+        if ref_slice is None:
+            start = anchor - len(mic) - max_lag
+            end = anchor - min_lag
+            if start < max(0, self.written - HISTORY) or end > self.written:
+                return None
+            ref_slice = self._read_ring(start, end)
+        ref = ref_slice.astype(np.float32).mean(axis=1) if ref_slice.ndim == 2 else ref_slice.astype(np.float32)
         # Decimate to 4 kHz for a cheap broadband correlation search.
         ref = ref.reshape(-1, 4).mean(axis=1)
         mic = mic.reshape(-1, 4).mean(axis=1)
@@ -160,20 +188,33 @@ class SpeakerEchoCancellation:
         ref -= ref.mean()
         if np.mean(ref * ref) < 10000 or np.mean(mic * mic) < 1e-8:
             return None
+        m_len = len(mic)
+        r_len = len(ref)
+        valid_len = r_len - m_len + 1
+        if valid_len <= 0:
+            return None
         power = np.concatenate(([0.0], np.cumsum(ref.astype(np.float64) ** 2)))
-        energy = power[len(mic):] - power[:-len(mic)]
-        corr = np.abs(np.correlate(ref, mic, mode="valid")) / np.sqrt(
-            np.maximum(energy * np.sum(mic * mic), 1e-9)
-        )
+        energy = power[m_len:] - power[:-m_len]
+        # FFT-based valid cross-correlation: correlate(ref, mic)[k] = sum_j ref[k+j]*mic[j]
+        n_fft = 1 << int(np.ceil(np.log2(r_len + m_len - 1)))
+        xc = np.fft.irfft(np.fft.rfft(ref, n=n_fft) * np.conj(np.fft.rfft(mic, n=n_fft)), n=n_fft)[:valid_len]
+        corr = np.abs(xc) / np.sqrt(np.maximum(energy * float(np.sum(mic * mic)), 1e-9))
         offset = int(np.argmax(corr))
         return max_lag - offset * 4, float(corr[offset])
 
     async def clean(self, capture: CapturedAudio) -> np.ndarray:
         samples, received_at = capture
         now = time.monotonic()
-        if self.task is None or self.task.done() or now - self.last_reference_at > 0.5 or len(samples) % FRAME:
+        if self.task is None or self.task.done() or len(samples) % FRAME:
             self.cursor = None
             self.active = False
+            return samples
+        # PipeWire suspends an idle sink monitor after ~5s of silence; treat that as digital silence
+        # rather than tearing down `parec` or disabling barge-in.
+        if now - self.last_reference_at > 0.5:
+            self.cursor = None
+            self.silent_samples = max(self.silent_samples, RATE // 2)
+            self.active = self.process is None or self.process.returncode is None
             return samples
 
         # Give the adaptive filter a causal render reference. Both streams
@@ -197,7 +238,16 @@ class SpeakerEchoCancellation:
         self.calibration_frames.append(samples[:, 0].copy() if samples.ndim == 2 else samples.copy())
         if len(self.calibration_frames) == self.calibration_frames.maxlen and now >= self.calibration_at:
             self.calibration_at = now + 3.0
-            result = await asyncio.to_thread(self._measure_echo_lag, end)
+            # Snapshot ring buffer + calibration frames on the event loop to avoid concurrent mutation.
+            mic_snap = list(self.calibration_frames)
+            mic_total = sum(len(f) for f in mic_snap) - RATE // 5
+            cal_anchor = end - RATE // 5
+            cal_start = cal_anchor - mic_total - (RATE * 300 // 1000)
+            cal_end = cal_anchor + (RATE // 10)
+            result = None
+            if mic_total >= RATE and cal_start >= max(0, self.written - HISTORY) and cal_end <= self.written:
+                ref_snap = self._read_ring(cal_start, cal_end)
+                result = await asyncio.to_thread(self._measure_echo_lag, end, ref_snap, mic_snap)
             if result is not None:
                 lag, confidence = result
                 self.echo_lag_samples = lag
@@ -218,7 +268,7 @@ class SpeakerEchoCancellation:
                     self.previous_lag = None if reset else lag
                 else:
                     self.previous_lag = None
-        reference = self.reference[np.arange(start, end) % HISTORY]
+        reference = self._read_ring(start, end)
         self.cursor = end
         self.last_capture_at = received_at
         self.reset_pending |= reset

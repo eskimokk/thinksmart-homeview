@@ -1,14 +1,13 @@
 import asyncio
 import logging
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.utils.fs import atomic_write_text
 from app.ws_hub import ws_hub
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
@@ -20,6 +19,7 @@ class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8765
     lan_pin: str = ""
+    debug_log_to_disk: bool = False
 
 
 class UiConfig(BaseModel):
@@ -222,17 +222,8 @@ class ConfigStore:
 
     def save(self, updated: AppConfig) -> AppConfig:
         # A sudden power cut must leave either the old or the new complete YAML.
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False) as f:
-                temp_path = Path(f.name)
-                yaml.safe_dump(updated.model_dump(), f, allow_unicode=True, sort_keys=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, CONFIG_PATH)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        dumped = yaml.safe_dump(updated.model_dump(), allow_unicode=True, sort_keys=False)
+        atomic_write_text(CONFIG_PATH, dumped)
         self.config = updated
         return self.config
 
@@ -253,9 +244,21 @@ class ConfigStore:
             logger.exception("Failed to broadcast saved configuration")
         for listener in self._listeners:
             try:
-                await listener(prev, saved)
+                await asyncio.wait_for(listener(prev, saved), timeout=15.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out applying saved configuration in listener %s", listener)
             except Exception:
                 logger.exception("Failed to apply saved configuration")
+
+    async def shutdown(self) -> None:
+        pending = self._notifications
+        if pending is not None and not pending.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(pending), timeout=3.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        self._notifications = None
 
     async def _commit(
         self, build: Callable[[AppConfig], AppConfig],

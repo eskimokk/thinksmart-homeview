@@ -122,17 +122,21 @@ sudo apt clean
 * `python3-gi` + `gir1.2-gtk-4.0` + `gir1.2-webkit-6.0` 驱动轻量全屏 Wayland Kiosk（`deploy/kiosk/thinksmart-kiosk.py`）；
 * `fonts-noto-cjk` 保障中文字体渲染不出现方块。**注意**：`rickx` 镜像为了压缩体积删除了 `/usr/share/fonts/opentype/noto/` 字体文件但保留了 `dpkg` 已安装记录，若 `fc-list :lang=zh` 为空，必须执行 `sudo apt-get purge -y fonts-noto-cjk-extra && sudo apt-get install -y --reinstall fonts-noto-cjk && sudo fc-cache -fv`（`apply-device-config.sh` 也会自动检测并修复）。
 
-### 4. 配置 1 GB zram、50 MB `journald` 上限并禁用崩溃转储风暴（保护 2 GB RAM & 8 GB eMMC）
+### 4. 配置 1 GB zram、纯内存 `journald`（零日志写盘）并禁用崩溃转储风暴（保护 2 GB RAM & 8 GB eMMC）
+> 提前启用 zram/禁转储以防阶段 3 `pip install` OOM；阶段 4 的 `apply-device-config.sh` 会幂等复核。
+
 ```bash
 # 1) 配置 1 GB zram（与 apply-device-config.sh 一致）
 printf 'ALGO=lz4\nSIZE=1024\nPRIORITY=100\n' | sudo tee /etc/default/zramswap
 sudo systemctl enable --now zramswap
 swapon --show
 
-# 2) 限制 systemd 日志最多占用 50 MB，减少 eMMC 擦写
+# 2) 将 systemd 日志改为纯内存/tmpfs（Storage=volatile，上限 16 MB），避免长期写坏 8 GB eMMC
+#    需要排查故障时可在 Web「设置 → 系统与电源」临时打开调试日志写盘开关（默认关闭）
 sudo mkdir -p /etc/systemd/journald.conf.d /etc/systemd/coredump.conf.d
-printf '[Journal]\nSystemMaxUse=50M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
+printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\nMaxLevelStore=info\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
 sudo systemctl restart systemd-journald
+sudo rm -rf /var/log/journal 2>/dev/null || true
 
 # 3) 禁用 apport / systemd-coredump / KDE baloo（防止 2 GB RAM 上出现崩溃转储 OOM 死亡螺旋）
 printf '[Coredump]\nStorage=none\nProcessSizeMax=0\n' | sudo tee /etc/systemd/coredump.conf.d/99-no-coredump.conf
@@ -269,7 +273,7 @@ sudo systemctl reboot
 
 上述脚本完成以下真机必需项：
 1. **硬件、网络权限与免密关机**：安装 `udev` 背光/I2C 规则、加入 `video,i2c,netdev,input` 组、安装 `polkit/45-thinksmart-networkmanager.rules` 供后台扫描及切换 Wi-Fi、安装 `sudoers` 免密 `halt/reboot` 与 `udevadm trigger`（供冷开机输入设备补发），并禁用/屏蔽上游系统级 `screen-wake.service`（防止其绕过后端改写背光导致息屏黑屏常亮）。
-2. **内存与磁盘保护**：配置 1 GB `zram`（lz4）、`journald` 50 MB 日志上限，启用 `deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启后生效，避免破坏当前会话 `/tmp` 套接字；大包解压/安装可用 `TMPDIR=/var/tmp`），安装 `/etc/systemd/coredump.conf.d/99-no-coredump.conf` 并关闭 `apport` 与 KDE `baloo` 防止崩溃转储拖垮 2 GB RAM 与 8 GB eMMC，写入 `/etc/sysctl.d/99-quiet-console.conf` 防止内核警告刷屏覆盖画面。
+2. **内存与磁盘（eMMC 写保护）**：配置 1 GB `zram`（lz4）、纯内存 `journald`（`Storage=volatile` / `RuntimeMaxUse=16M` / `MaxLevelStore=info`，并清理 `/var/log/journal`）、后端 `--no-access-log`；启用 `deploy/systemd/tmp.mount` 将 `/tmp` 挂载为 `192M` 限额 `tmpfs`（重启后生效，避免破坏当前会话 `/tmp` 套接字；大包解压/安装可用 `TMPDIR=/var/tmp`），WebKit 缓存与运行态临时文件均驻留内存/tmpfs（默认不落盘写日志，排障可在设置页临时开启 4 MB 调试日志写盘）；安装 `/etc/systemd/coredump.conf.d/99-no-coredump.conf` 并关闭 `apport` 与 KDE `baloo` 防止崩溃转储拖垮 2 GB RAM 与 8 GB eMMC，写入 `/etc/sysctl.d/99-quiet-console.conf` 防止内核警告刷屏覆盖画面。
 3. **Wi-Fi 省电关闭、CN 监管域持久化与 SSH 防丢包**：写入 `/etc/NetworkManager/conf.d/99-wifi-powersave-off.conf`（`wifi.powersave = 2`）、`/etc/modprobe.d/99-thinksmart-regdom.conf`（`options cfg80211 ieee80211_regdom=CN`）与 `/etc/ssh/sshd_config.d/99-thinksmart-ipqos.conf`（`IPQoS none`，防止企业 Wi-Fi WMM / `ath10k_sdio` 丢弃 DSCP `af21`/`cs1` 导致 SSH 握手超时或卡顿）。
    * `thinksmart-wifi-watchdog.timer` 每 90 秒探测网关，在连续失败且邻居无法解析时恢复连接；配置 `Asia/Shanghai` 时区与 `99-thinksmart-timesync.conf` 的 NTP 源，避免原镜像时间偏差。
 4. **WirePlumber 0.4 `S16LE` 锁定与蓝牙防劫持（优先级 `<90`）**：安装 `deploy/wireplumber/55-thinksmart-s16.lua` 与 `deploy/wireplumber/55-thinksmart-bluetooth.lua`（优先级 `55`，确保在 `90-enable-all.lua` 之前加载），修复上游 `99-cd18781y-alsa.lua` 节点名落空且晚于 `90-enable-all.lua` 导致的 `S24` 近乎无声与功放休眠吞音问题，限制蓝牙仅用 A2DP 角色并禁用 `bluez_input.*`；同时清理旧 `99-thinksmart-s16.lua` 与会导致高通 `q6asm-dai` 崩溃的旧 `99-thinksmart-aec.conf`，并立即重启 WirePlumber 生效。安装 `pulseaudio-utils` 与 `libspeexdsp1`；后端独立订阅内置扬声器 monitor 并在采音后执行软件 AEC，保留原生 HiFi 输出。
@@ -305,7 +309,7 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 * `"audio_frontend.beamforming_active": true`
 * `audio_frontend.enc_enabled` 应与设备配置一致。未启用 ENC 时 `enc_active: false` 是正常状态；GTCRN 启用且模型加载成功才会报告 active。样例配置默认启用，A53 低负载配置可关闭。
 * `"audio_frontend.vad_backend": "silero_vad"`
-* `amixer -c cd18781y sget 'TX1 Digital'` 与 `amixer -c cd18781y sget 'TX2 Digital'` 均显示 `105`（+21 dB）。后端在采音流打开及音频状态刷新时恢复双麦数字增益，防止初始化后的 0 dB 弱信号无法触发 VAD。
+* `amixer -c cd18781y cget "name=TX1 Digital Volume"` 与 `amixer -c cd18781y cget "name=TX2 Digital Volume"` 均显示 `values=105`（+21 dB）。后端在采音流打开及事件驱动音频刷新时恢复双麦数字增益，防止初始化后的 0 dB 弱信号无法触发 VAD。
 * `"audio_frontend.aec_enabled": true`、`"audio_frontend.aec_active": true`（内置扬声器参考已正确连接），开启语音打断后 `"audio_frontend.barge_in_active": true`；链路不可用或蓝牙模式时回退原始麦克风。开启唤醒和打断后 `"audio_frontend.quiet_barge_in_active": true`（无播报的思考期可用唤醒词打断）。 `audio_frontend.aec_diagnostics` 提供处理块数、校准、相关性与耗时。使用内置扬声器播放时，结合播放输入/输出能量和真人识别结果判断消除效果。
 
 ### 3. 真机互动验收
@@ -340,6 +344,6 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 | `apt upgrade` 后声卡或 Wi-Fi 失效 | `rickx` 定制内核开启 KCFI，`snd-soc-tas5782m-dbg.ko`（需 `clang-18`）与 `ath10k_core.ko` 补丁强绑定当前内核，请勿随意覆盖/升级内核模块 |
 | 屏幕滚 `q6asm-dai ... (-22)` 且声卡变 `off` | 检查并删除遗留的 `~/.config/pipewire/pipewire.conf.d/99-thinksmart-aec.conf*`，停用实验性 `thinksmart-aec.service`（若曾安装），必要时重启设备并恢复 HiFi；软件 AEC 可在设置中关闭，原生采音无需重开 |
 | `sounddevice` 报错 `Error querying device -1` | 补装 `sudo apt install -y pipewire-alsa libportaudio2` 后重启后端服务 |
-| 唤醒正常但说话后自动退出 | 检查 `GET /api/voice/status` 的 `capture` 字段及 `amixer -c cd18781y sget 'TX1 Digital'` / `'TX2 Digital'`；双通道应为 105（+21 dB），避免 0 dB 导致 VAD 漏检 |
+| 唤醒正常但说话后自动退出 | 检查 `GET /api/voice/status` 的 `capture` 字段及 `amixer -c cd18781y cget "name=TX1 Digital Volume"` / `"name=TX2 Digital Volume"`；双通道应为 `values=105`（+21 dB），避免 0 dB 导致 VAD 漏检 |
 | 画面是横屏但上下颠倒 | 修改 `~/.config/sway/config` 中 `output DSI-1 transform 270` 为 `90`，重启 `greetd` |
 | 首次加组后背光/I2C 仍提示无权限 | `usermod -aG video,i2c ubuntu` 需冷重启设备（`sudo systemctl reboot`）让用户会话继承新组权限 |

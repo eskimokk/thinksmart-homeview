@@ -288,54 +288,52 @@ onActivated(() => {
 
       <!-- Detail Pane: Clean Scrollable Canvas Hosting Grouped Inset Lists -->
       <div ref="panelScroll" class="min-h-0 overflow-y-auto pr-1 pb-6" @scroll.passive="rememberScroll">
-        <KeepAlive :max="9">
-          <SettingsAppearanceSection
-            v-if="store.settingsSection === 'appearance'"
-            :draft="draft"
-            @notify="showNotice"
-          />
-          <SettingsStandbySection
-            v-else-if="store.settingsSection === 'standby'"
-            :draft="draft"
-            @notify="showNotice"
-          />
-          <SettingsNetworkSection
-            v-else-if="store.settingsSection === 'network'"
-            v-model:client-pin="clientPin"
-            :draft="draft"
-            :lan-url="lanUrl"
-            @notify="showNotice"
-          />
-          <SettingsAudioSection
-            v-else-if="store.settingsSection === 'audio'"
-            @notify="showNotice"
-          />
-          <SettingsNeteaseSection
-            v-else-if="store.settingsSection === 'netease'"
-            :draft="draft"
-            @notify="showNotice"
-          />
-          <SettingsWeatherSection
-            v-else-if="store.settingsSection === 'weather'"
-            :draft="draft"
-            @notify="showNotice"
-          />
-          <SettingsHaSection
-            v-else-if="store.settingsSection === 'home_assistant'"
-            v-model:ha-entities-text="haEntitiesText"
-            :draft="draft"
-          />
-          <SettingsVoiceSection
-            v-else-if="store.settingsSection === 'voice'"
-            :draft="draft"
-            @notify="showNotice"
-          />
-          <SettingsSystemSection
-            v-else
-            :lan-url="lanUrl"
-            @notify="showNotice"
-          />
-        </KeepAlive>
+        <SettingsAppearanceSection
+          v-if="store.settingsSection === 'appearance'"
+          :draft="draft"
+          @notify="showNotice"
+        />
+        <SettingsStandbySection
+          v-else-if="store.settingsSection === 'standby'"
+          :draft="draft"
+          @notify="showNotice"
+        />
+        <SettingsNetworkSection
+          v-else-if="store.settingsSection === 'network'"
+          v-model:client-pin="clientPin"
+          :draft="draft"
+          :lan-url="lanUrl"
+          @notify="showNotice"
+        />
+        <SettingsAudioSection
+          v-else-if="store.settingsSection === 'audio'"
+          @notify="showNotice"
+        />
+        <SettingsNeteaseSection
+          v-else-if="store.settingsSection === 'netease'"
+          :draft="draft"
+          @notify="showNotice"
+        />
+        <SettingsWeatherSection
+          v-else-if="store.settingsSection === 'weather'"
+          :draft="draft"
+          @notify="showNotice"
+        />
+        <SettingsHaSection
+          v-else-if="store.settingsSection === 'home_assistant'"
+          v-model:ha-entities-text="haEntitiesText"
+          :draft="draft"
+        />
+        <SettingsVoiceSection
+          v-else-if="store.settingsSection === 'voice'"
+          :draft="draft"
+          @notify="showNotice"
+        />
+        <SettingsSystemSection
+          v-else
+          :lan-url="lanUrl"
+          @notify="showNotice"
+        />
       </div>
     </div>
   </section>

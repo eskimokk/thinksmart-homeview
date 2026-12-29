@@ -68,6 +68,23 @@ class WebSocketHub:
             peer.writer.cancel()
             await asyncio.gather(peer.writer, return_exceptions=True)
 
+    async def shutdown(self) -> None:
+        peers = list(self._peers.items())
+        self._peers.clear()
+        tasks: list[asyncio.Task[None]] = []
+        for ws, peer in peers:
+            peer.closing = True
+            peer.ready.set()
+            if peer.writer:
+                peer.writer.cancel()
+                tasks.append(peer.writer)
+            try:
+                await asyncio.wait_for(ws.close(code=1001), 0.2)
+            except Exception:
+                pass
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _write(self, ws: WebSocket, peer: _Peer) -> None:
         try:
             while not peer.closing:

@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
-import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+
+from app.utils.fs import atomic_write_text
 
 logger = logging.getLogger("thinksmart.netease")
 SESSION_FILE = Path(__file__).resolve().parent.parent.parent / ".netease_session"
@@ -117,6 +119,7 @@ class NetEaseService:
         self._user: dict[str, Any] | None = None
         self._qr_session: tuple[str, Any] | None = None
         self._restored = False
+        self._last_profile_retry_ts = 0.0
         if HAS_PYNCM:
             _configure_session()
             self._restore_session()
@@ -144,7 +147,7 @@ class NetEaseService:
             return
         from app.ws_hub import ws_hub
 
-        for delay in (0, 5, 15, 30):
+        for delay in (0, 5, 15, 30, 60):
             if delay:
                 await asyncio.sleep(delay)
             await asyncio.to_thread(self._refresh_user_profile)
@@ -152,27 +155,26 @@ class NetEaseService:
             if self._user is not None:
                 return
 
+    def ensure_profile_restored(self) -> None:
+        """Lazily retry profile hydration after late post-outage router recovery."""
+        if not self._restored or self._user is not None:
+            return
+        now = time.monotonic()
+        if now - self._last_profile_retry_ts < 15.0:
+            return
+        self._last_profile_retry_ts = now
+        self._refresh_user_profile()
+
     def _save_session(self) -> bool:
         if not HAS_PYNCM:
             return False
-        temp_path = None
         try:
             with SESSION_LOCK:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=SESSION_FILE.parent, delete=False
-                ) as f:
-                    temp_path = Path(f.name)
-                    f.write(pyncm.DumpCurrentSessionAsString())
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(temp_path, SESSION_FILE)
+                atomic_write_text(SESSION_FILE, pyncm.DumpCurrentSessionAsString())
             return True
         except Exception as exc:
             logger.warning("Failed to persist NetEase session: %s", exc)
             return False
-        finally:
-            if temp_path:
-                temp_path.unlink(missing_ok=True)
 
     def _refresh_user_profile(self) -> dict[str, Any] | None:
         def _query() -> dict[str, Any] | None:
@@ -298,6 +300,9 @@ class NetEaseService:
                     return str(data[0]["url"])
             except Exception as exc:
                 logger.warning("NetEase get_track_url(%s, %s) failed: %s", song_id, quality, exc)
+                # Abort immediately on network/timeout errors instead of tripling the stall across 3 qualities.
+                if isinstance(exc, OSError) or "timed out" in str(exc).lower() or "connection" in str(exc).lower():
+                    return None
         return None
 
     def get_lyric(self, song_id: int) -> str:
@@ -311,6 +316,7 @@ class NetEaseService:
         )
 
     def get_daily_songs(self) -> list[dict[str, Any]]:
+        self.ensure_profile_restored()
         if not self._user:
             return []
 
@@ -333,6 +339,7 @@ class NetEaseService:
         return self.get_playlist_tracks(3136952023).get("songs", [])
 
     def get_user_playlists(self, limit: int = 12) -> list[dict[str, Any]]:
+        self.ensure_profile_restored()
         if not self._user:
             return []
         uid = self._user["user_id"]

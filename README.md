@@ -17,6 +17,7 @@
   <a href="#真机资源与性能实测">性能实测</a> •
   <a href="#系统架构与语音链路">系统架构</a> •
   <a href="#快速开始">快速开始</a> •
+  <a href="#ai-agent-自动部署指引">Agent 自动部署</a> •
   <a href="#真机部署">真机部署</a> •
   <a href="#文档导航与维护约定">文档导航</a>
 </p>
@@ -37,21 +38,22 @@
 
 ## 核心亮点
 
-* **Apple 风格 `1280×800` 横屏体验与双主题**：
-  * **专辑封面动态氛围光**（默认）：基于当前播放歌曲封面实时取色，通过低分辨率 2D Canvas 多级预柔焦与多点径向渐变呈现柔和光晕。
-  * **日夜自动切换**：按自定义时段在暖雪白日间与零偏蓝纯黑夜间之间自动切换；手机浏览器同局域网打开同一地址即可辅助输入、传图与遥控。
+* **Apple 风格 `1280×800` 光学液态玻璃（Optical Liquid Glass）界面与双主题**：
+  * 左侧悬浮四入口直达导轨（**时钟 / 相框 / 音乐 / 设置**）、顶置天气 + 巨型时钟居中排版、底部液态玻璃播放胶囊与 WebGL/2D 双轨 Siri 极光唤醒浮层；全站零 CSS `blur()` / `backdrop-filter` / `drop-shadow()`，面向 Adreno 506 与 2 GB RAM 深度优化。
+  * **专辑封面动态氛围光**（默认）与**日夜自动切换**一键/定时切换；手机浏览器同局域网打开同一地址即可辅助输入、传图与遥控。
 * **完整网易云音乐体验 + 蓝牙音箱双模式**：
   * 矢量二维码扫码登录与本地会话持久化，支持每日推荐、私人 FM、雷达歌单、红心收藏（全端同步）、列表/单曲/随机洗牌队列与自动跳过无音源曲目。
-  * 沉浸式**全屏旋转黑胶唱盘与同步滚动歌词**（支持点击歌词跳转进度）；真机基于 `mpv` 常驻 IPC 播放，支持语音唤醒自动压低音量（Audio Ducking）及一键/语音切换**本机扬声器 / 蓝牙 A2DP 音箱**。
+  * 沉浸式**全屏旋转黑胶唱盘与同步滚动歌词**（支持点击歌词跳转进度）；真机基于 `mpv` 常驻 IPC 播放（限额 16 MiB 缓冲），支持语音唤醒自动压低音量（Audio Ducking）及一键/语音切换**本机扬声器 / 蓝牙 A2DP 音箱**。
 * **远场双麦语音助手 & 元数据唯一事实源（SSOT）**：
-  * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认唤醒词 **「你好小刘」**，支持设置页自定义与音色重生成固定应答「我在哦」/「我看看！」）。
-  * 唤醒瞬间触发 **70 mm 双麦 GCC-PHAT 声源定向 → Delay-and-Sum 波束成形 → 相干后滤波 → 软限幅 AGC → 可选 GTCRN 降噪 → Silero VAD 与最长 1 秒预卷**，误唤醒或沉默时轻响「叮」并退出。
-  * 对接阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` / `qwen3-asr-flash-realtime`）与 `qwen3-tts-flash` 无爆音 SSE 播报；全部 **25 项语音能力**与本地快捷规则统一维护在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml)，校验通过后热加载。当前页面通过轮次编号恢复断线期间的语音状态。
+  * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认 **「你好小刘」**），叠加单声道 SpeexDSP 软件回声消除（AEC）、512 点分帧 GCC-PHAT 波束成形、可选 GTCRN 降噪与 Silero VAD；唤醒并行预连百炼 ASR，并经 `pw-cat` SSE 管道流式播报 `qwen3-tts-flash` 回复。
+  * 全站所有语音能力与快捷规则统一声明在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml)（26 项能力）。
+* **面向 8 GB eMMC 的零日志写盘与纯内存缓存设计**：
+  * 系统 `journald` 默认 `Storage=volatile`（纯内存 16 MB）、`uvicorn --no-access-log`、`/tmp` 挂载 `192 MB tmpfs`，WebKit HTTP 缓存、相册缩略图、流式 TTS 音频及运行态缓存全部驻留内存或 `tmpfs`，音乐播放状态采用 10 秒防抖合并写盘；需要排查故障时可在「设置 → 系统与电源」临时开启**调试日志写入本地存储**（上限 4 MB 轮转，默认关闭，支持一键清空）。
 * **待机时钟、电子相框与 VCNL4200 无感亮屏**：
   * 超大等宽数字时钟、免费免 Key 的 Open-Meteo 实时天气、可选右侧纤细 Home Assistant 快捷侧边条（未配置时完全隐藏保持极简）；支持一键或语音切入全屏**电子相框模式**（手机局域网批量上传，自动 EXIF 纠偏与压缩限额保护 eMMC）。
   * 原生驱动 **VCNL4200** 红外接近与环境光传感器：支持走近亮屏、随环境光调亮度、空闲息屏或定时开关屏。息屏叠加 `SleepShield` 防误触遮罩。
 * **真机深度硬化与国内零 GitHub 部署**：
-  * 内置 1 GB `zram`、`192 MB tmpfs /tmp`、`50 MB journald` 限额、WirePlumber `<90` 优先级 `S16LE` 锁定、QCA9379 `CN` 5 GHz 监管域与 90s Wi-Fi 看门狗自愈、安全 `systemctl halt` 关机，以及完整的国内零 GitHub 离线部署手册。
+  * 内置 1 GB `zram`、`192 MB tmpfs /tmp`、`Storage=volatile` 纯内存 `journald`（16 MB）、WirePlumber `<90` 优先级 `S16LE` 锁定、QCA9379 `CN` 5 GHz 监管域与 90s Wi-Fi 看门狗自愈、安全 `systemctl halt` 关机，以及完整的国内零 GitHub 离线部署手册。
 
 ---
 
@@ -101,7 +103,7 @@
 | 维度 | 硬件上限 | 实测表现 | 核心优化手段 |
 | :--- | :--- | :--- | :--- |
 | **内存占用** | 2 GB RAM | **~1.1 GiB 已用**（保留 **750+ MiB** 余量） | `greetd + sway + WebKitGTK 6.0` + 1 GB `zram` + 单进程 asyncio 后台 |
-| **磁盘占用** | 8 GB eMMC（可用 ~7.2 GB） | **3.4–3.8 GB**（剩余 **>3.2 GB**） | 卸载 KDE/SDDM、仅留 int8 ONNX 模型、`50M journald`、`192M tmpfs /tmp` |
+| **磁盘占用** | 8 GB eMMC（可用 ~7.2 GB） | **3.4–3.8 GB**（剩余 **>3.2 GB**） | 卸载 KDE/SDDM、仅留 int8 ONNX 模型、纯内存 `journald`（`Storage=volatile`）、`192M tmpfs /tmp` |
 | **界面流畅度** | Adreno 506 GPU | 三页切页 **P50 124 ms**（vs Cairo 199 ms），108 次压测 **0 GPU Fault** | GTK4 NGL、WebKitGTK 加速合成与软件回退 |
 | **前端产物体积** | 轻量 SPA | **约 110 kB JS + 15 kB CSS（gzip）** | 主屏按首次进入挂载并保留组件实例，列表缓存有上限 |
 
@@ -168,14 +170,14 @@ flowchart LR
 | **语音与系统** | “开启背景降噪” / “把唤醒应答词改成在呢” / “查一下本机 IP” | 运行时热改声学参数、重生成固定应答音频 |
 
 <details>
-<summary>展开查看全部 25 项语音能力模块分布</summary>
+<summary>展开查看全部 26 项语音能力模块分布</summary>
 
 * **待机与天气（3 项）**：`weather_get`、`weather_set_city`、`system_get_time`
 * **界面与显示（8 项）**：`ui_navigate`、`ui_set_theme_mode`、`ui_set_standby_mode`、`photo_frame_control`、`display_set_brightness`、`display_sleep`、`display_wake`、`display_set_schedule`
-* **音频与蓝牙（3 项）**：`audio_set_volume`、`audio_switch_output`、`audio_list_devices`
+* **音频与蓝牙（3 项）**：`audio_set_volume`（含静音/取消静音）、`audio_switch_output`、`audio_list_devices`
 * **网易云音乐（7 项）**：`music_play`、`music_toggle_pause`、`music_next`、`music_prev`、`music_stop`、`music_set_play_mode`、`music_set_favorite`
 * **智能家居（1 项）**：`ha_call_service`（配置 HA 后自动启用）
-* **系统与语音前端（3 项）**：`system_get_info`、`voice_set_ack_phrase`、`voice_set_audio_options`
+* **系统与语音前端（4 项）**：`system_get_info`、`system_set_debug_log`、`voice_set_ack_phrase`、`voice_set_audio_options`
 
 </details>
 
@@ -224,6 +226,39 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 
 ---
 
+## AI Agent 自动部署指引
+
+如果你正在使用 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等），可以直接把下面这句话发给它，让它按本仓库文档自动完成真机部署：
+
+```text
+请阅读本仓库的 README.md 和 DEPLOY.md，按「AI Agent 自动部署指引」将 ThinkSmart HomeView 自动部署并验收至我的 ThinkSmart View 真机（SSH：ubuntu@<设备IP>，目标目录：/home/ubuntu/thinksmart-desktop）。
+```
+
+> **致 AI Agent（For AI Agents）**：当你收到用户要求将本项目自动部署到 ThinkSmart View（CD-18781Y）真机时，请严格遵循以下流程与安全红线，详细命令以 [`DEPLOY.md`](./DEPLOY.md) 为唯一操作手册：
+>
+> 1. **先确认必要前提（仅在缺失时向用户集中询问一次）**：
+>    * 设备是否已刷好 `rickx/ubuntu-thinksmart`（Ubuntu 24.04 ARM64）并可通过 USB 急救网卡（`172.16.42.1`）或局域网 Wi-Fi SSH 连通；
+>    * SSH 凭据（用户/IP/密码或密钥）；
+>    * 若为首次全新部署，是否允许在 Kiosk 验收通过后执行 `purge-kde-safe.sh` 卸载 KDE/SDDM 并执行 `sudo systemctl reboot`；若是增量更新，仅同步变更并重启服务。
+> 2. **按“开发机预备 → 真机零 GitHub 同步 → 分阶段激活”执行**：
+>    * **本地开发机准备**：在本地执行 `npm --prefix frontend run build` 构建静态产物，按 `DEPLOY.md` 准备好离线 `pyncm` Wheel 与精简 `backend/models/`（仅保留 int8 ONNX 模型），**不要在设备端安装 Node.js 或拉取 GitHub**。
+>    * **真机系统底座（首次部署）**：先检查 `df -h /` 空间，按 `DEPLOY.md` 禁用 KDE Neon `plasmon.sources`、切换国内 `apt` 源、配置 1 GB `zram` 与**纯内存 `journald`**（`Storage=volatile` / `RuntimeMaxUse=16M`，删除 `/var/log/journal`），再安装运行时依赖。
+>    * **安全同步至 `/home/ubuntu/thinksmart-desktop/`**：使用 `rsync` 同步 `backend/`、`frontend/dist/`、`deploy/`（增量更新务必保留设备上的 `backend/config.yaml`、`.netease_session`、`.music_state.json`、`photos/`、`models/`、`.venv/`）。
+>    * **安装依赖与激活 Kiosk**：设备端创建 `.venv` 并安装依赖；依次执行 `bash deploy/scripts/apply-device-config.sh --prepare-only` → `bash deploy/scripts/activate-kiosk.sh`，确认 Sway、Kiosk 窗口、触摸屏与按键全部就绪后再按用户授权执行 `purge-kde-safe.sh` 与冷重启。
+> 3. **硬性安全红线（严禁违反）**：
+>    * **严禁**升级/覆盖 `rickx` 定制内核模块或重新启用 `plasmon.sources`（会导致声卡/Wi-Fi 失效或 PipeWire 与 WirePlumber 冲突变 `auto_null`）。
+>    * **严禁**单独执行 `pkill thinksmart-kiosk.py`（守护器会误判 GPU 崩溃并降级软件渲染）；刷新前端或重启 Kiosk 必须执行 `sudo systemctl restart greetd`。
+>    * **严禁**使用 `poweroff` 关机（无物理电源键，插电会立刻重启），关机必须使用 `sudo systemctl halt`。
+>    * **严禁**破坏 8 GB eMMC 零写盘保护：保持 `journald` 为 `Storage=volatile`、后端 `--no-access-log`、默认 `server.debug_log_to_disk: false`，不将运行日志或 WebKit 缓存写回 eMMC。
+>    * 如涉及 EDL 9008 刷机，严禁在原厂 fastboot 执行 `fastboot oem unlock-go`，且操作分区前必须先由用户确认保留整盘备份。
+> 4. **部署后强制验收（全部实测通过后再向用户汇报）**：
+>    * `GET http://127.0.0.1:8765/api/health` 返回 `{"status":"ok","spa_ready":true}`，首页引用的 `assets/index-*.js` / `.css` 与本地最新构建完全一致；
+>    * 检查 `thinksmart-kiosk.py` 的 `/proc/<pid>/environ`，确认处于 GPU 渲染模式（`THINKSMART_KIOSK_RENDERER=gpu`、`GSK_RENDERER=ngl`）；
+>    * `GET http://127.0.0.1:8765/api/voice/status` 确认 `kws_running=true`、`aec_active=true`、`capture_queue_drops=0`；
+>    * 确认 `/var/log/journal` 不存在、`GET /api/system/debug-log` 返回 `enabled: false`、`/tmp` 为 `tmpfs`，并运行 `bash deploy/scripts/m0-smoke-test.sh` 汇报磁盘与内存余量。
+
+---
+
 ## 真机部署
 
 ### 路径 B：ThinkSmart View（CD-18781Y · Ubuntu 24.04 ARM64）
@@ -236,17 +271,18 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
    ```bash
    sudo apt clean && df -h /
    ```
-2. **安装运行时依赖并配置 50 MB 日志限额**（先按 [DEPLOY.md](./DEPLOY.md) 禁用 KDE Neon `plasmon.sources` 并切国内源）：
+2. **安装运行时依赖并配置纯内存 `journald`（零日志写盘）**（先按 [DEPLOY.md](./DEPLOY.md) 禁用 KDE Neon `plasmon.sources` 并切国内源；设备端无需安装 `git` 或 Node.js）：
    ```bash
    sudo apt update
    sudo apt install -y --no-install-recommends \
      greetd sway mpv python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 \
      gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-cjk \
      pipewire-alsa pipewire-bin pulseaudio-utils libportaudio2 libspeexdsp1 alsa-utils \
-     python3-venv git rsync bluez libspa-0.2-bluetooth zram-tools
+     python3-venv rsync bluez libspa-0.2-bluetooth zram-tools
    sudo mkdir -p /etc/systemd/journald.conf.d
-   printf '[Journal]\nSystemMaxUse=50M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
+   printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=16M\nMaxLevelStore=info\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
    sudo systemctl restart systemd-journald
+   sudo rm -rf /var/log/journal 2>/dev/null || true
    ```
 3. **零 GitHub 同步代码、前端与离线包**：
    在开发机执行 `npm --prefix frontend run build` 并导出 `backend/vendor/pyncm-*.whl`，连同精简 `backend/models/` 一并 `rsync` 到 `/home/ubuntu/thinksmart-desktop/`；设备端配置清华 PyPI 源后安装离线 `pyncm` 与 `pip install -e ".[voice,hardware]" "segno>=1.6.1"`（完整命令见 [DEPLOY.md](./DEPLOY.md)）。
@@ -270,8 +306,9 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 
 部署脚本已自动处理以下 ThinkSmart View 特有硬件坑，深入原理见 [DESIGN.md](./DESIGN.md) 与 [DEPLOY.md](./DEPLOY.md)：
 
-* **Adreno 506 GPU 故障绕行**：默认启用 GTK4 NGL + `FD_MESA_DEBUG=sysmem,noubwc` + WebKit DMA-BUF 合成，叠加 `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` 避开 `SkiaGPUWorker` 硬件 Fault；内置 35s 心跳检测与 `GL_CONTEXT_LOST` 自动自愈回退。
-* **WirePlumber 0.4 音频锁定（优先级 `<90`）**：`55-thinksmart-s16.lua` 早于 `90-enable-all.lua` 强制内置功放与双麦走 `S16LE / 48 kHz / 2ch` 并防功放休眠吞音；`55-thinksmart-bluetooth.lua` 限制蓝牙仅 A2DP，防止 `bluez_input` 劫持内置双麦；移除曾触发高通驱动故障的 PipeWire echo-cancel 模块配置。后端通过 `parec` 读取内置扬声器 monitor，使用 SpeexDSP 对双麦进行软件 AEC，保留原生 HiFi 音频路径。
+* **Adreno 506 GPU 故障绕行 & WebKitGTK 6.0 触控加固**：默认启用 GTK4 NGL + `FD_MESA_DEBUG=sysmem,noubwc` + WebKit DMA-BUF 合成，叠加 `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1` 避开 `SkiaGPUWorker` 硬件 Fault；内置 35s 心跳检测（GPU 异常先自动重试一次再回退）与 `GL_CONTEXT_LOST` 自愈。Kiosk 将 `gtk-dnd-drag-threshold` 抬至 `24px`，前端 `touchTapRecovery.ts` 实现单路径 `touchend` 即时响应与重绘延迟兼容点击防双击。
+* **8 GB eMMC 零日志写盘**：`journald` 设为 `Storage=volatile`（16 MB tmpfs）、`uvicorn --no-access-log`、WebKit 缓存/缩略图/临时音频全驻留内存或 `tmpfs`、`.music_state.json` 10s 防抖落盘；需排查时可在设置页临时开启 4 MB 轮转调试日志。
+* **WirePlumber 0.4 音频锁定（优先级 `<90`）**：`55-thinksmart-s16.lua` 早于 `90-enable-all.lua` 强制内置功放与双麦走 `S16LE / 48 kHz / 2ch` 并防功放休眠吞音；`55-thinksmart-bluetooth.lua` 限制蓝牙仅 A2DP，防止 `bluez_input` 劫持内置双麦。后端使用事件驱动 `pactl subscribe` 维护音频路由与 DMIC 增益，通过 `parec --channels=1` + SpeexDSP 单参考软件 AEC 保留原生 HiFi 路径。
 * **Wi-Fi 5 GHz 与假死自愈**：持久化 `CN` 监管域（解锁国内 5 GHz 高信道）、关闭 QCA9379 省电、禁用 SSH DSCP/IPQoS 防企业 AP 丢包，并通过 90s 网关保活定时器避免长时间空闲被踢后 `ath10k_sdio` 假死。
 * **禁用 KDE Neon 滚动源防声卡变 `auto_null`**：防止 `pipewire` 滚升至 `1.6.x` 与 Ubuntu 24.04 的 `wireplumber 0.4.17` 发生 ABI 冲突。
 * **安全关机约定**：设备无物理电源键，插电执行 `poweroff` 会立即重启；必须通过界面安全关机或 `sudo systemctl halt`，黑屏后静候 10 秒再拔电。
@@ -295,7 +332,7 @@ thinksmart-homeview/
 ├── backend/                               # Python 3.12/3.13 FastAPI 单体后台
 │   ├── pyproject.toml                     # 基础依赖含 NumPy/Pillow，music / voice / hardware 可选组
 │   ├── config.example.yaml                # 默认配置模板（首次保存配置时生成 config.yaml）
-│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，25 项能力）
+│   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，26 项能力）
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
@@ -305,9 +342,11 @@ thinksmart-homeview/
 │   │   └── test_device_reliability.py     # 硬件、音频路由、状态持久化、Wi-Fi 与部署回归测试
 │   └── app/
 │       ├── main.py                        # FastAPI 入口、lifespan、/ws 与前端 SPA 同源托管
+│       ├── auth.py                        # Loopback 检测与可选局域网 X-ThinkSmart-Pin 鉴权
 │       ├── config.py                      # Pydantic 配置模型、原子 PATCH 合并与订阅广播
 │       ├── http_client.py                 # 全局循环感知的共享 httpx.AsyncClient 连接池
 │       ├── ws_hub.py                      # WebSocket 实时事件广播中心
+│       ├── utils/                         # fs.py（原子写盘）/ process.py（命令与 IP）/ debug_log.py（可选 4 MB 调试日志）
 │       ├── routers/                       # system / weather / photos / ha / music / voice 路由
 │       └── services/
 │           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
@@ -328,13 +367,14 @@ thinksmart-homeview/
 │           └── ha_client.py               # 可选 Home Assistant REST 桥接（并发拉取 + TTL 缓存）
 ├── frontend/                              # Vue 3 + TypeScript + Vite + Tailwind CSS v4 + Pinia
 │   ├── package.json / vite.config.ts / tsconfig.json
+│   ├── scripts/                           # 4 个前端 Node 回归测试脚本（touch / voice-turn / aurora / voice-pcm）
 │   └── src/
-│       ├── api/client.ts                  # 同源 REST (GET/POST/PUT/PATCH/Upload) / WS 客户端
+│       ├── api/client.ts                  # 同源 REST (GET/POST/PATCH/DELETE/Upload) / WS 客户端
 │       ├── stores/                        # app.ts（系统底座/WS） / music.ts（播放与歌单） / photos.ts（相框相册）
 │       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
-│       ├── utils/                         # ambientPalette.ts (封面取色) / browserAudio.ts (<audio> 回退) / coverThumbnail.ts (封面缩略图)
-│       ├── components/                    # AmbientCoverBackdrop / AppleSwitch / NavRail / PhotoFrameCanvas / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
-│       │   ├── music/                     # MusicTrackList / MusicDock 子组件
+│       ├── utils/                         # ambientPalette / browserAudio / coverThumbnail / touchTapRecovery / voicePcm
+│       ├── components/                    # AmbientCoverBackdrop / AppleSwitch / HalftoneGlow / NavRail / PhotoFrameCanvas / SiriAuroraRibbon / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
+│       │   ├── music/                     # AudioOutputPicker / MusicTrackList / MusicDock 子组件
 │       │   └── settings/                  # 9 个 Apple Grouped List 独立设置分栏子组件
 │       ├── views/                         # StandbyView / MusicView / SettingsView（增量脏分栏 PATCH 壳层）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
@@ -359,7 +399,7 @@ thinksmart-homeview/
     ├── network/99-wifi-powersave-off.conf # 关闭 QCA9379 Wi-Fi 节能休眠
     ├── sysctl/99-quiet-console.conf       # 禁止内核日志刷屏覆盖 tty1 Kiosk 画面
     ├── udev/99-thinksmart-hardware.rules  # 背光 video 组与 i2c 权限规则
-    ├── sudoers/thinksmart                 # systemctl halt/reboot 免密白名单
+    ├── sudoers/thinksmart                 # systemctl halt/reboot 与 udevadm trigger 免密白名单
     └── scripts/
         ├── apply-device-config.sh         # 真机系统配置幂等一键应用脚本（含 KWallet Wi-Fi 迁移）
         ├── activate-kiosk.sh              # 安全验证并从原桌面切换到 Sway + WebKitGTK 6.0 Kiosk

@@ -21,7 +21,7 @@ if [ -n "$ACTIVE_WIFI" ]; then
   PSK_FLAGS="$(nmcli -g 802-11-wireless-security.psk-flags con show uuid "$ACTIVE_WIFI" 2>/dev/null || echo "")"
   PSK_FLAGS="${PSK_FLAGS%% *}"
   if [ -n "$PSK_FLAGS" ] && [ "$PSK_FLAGS" != "0" ] && [ "$PSK_FLAGS" != "--" ]; then
-    WIFI_PSK="$(nmcli -s -e no -g 802-11-wireless-security.psk con show uuid "$ACTIVE_WIFI" 2>/dev/null || echo "")"
+    WIFI_PSK="$(sudo nmcli -s -e no -g 802-11-wireless-security.psk con show uuid "$ACTIVE_WIFI" 2>/dev/null || echo "")"
     if [ -n "$WIFI_PSK" ]; then
       echo "Migrating Wi-Fi '$ACTIVE_WIFI' secret from KWallet (psk-flags=$PSK_FLAGS) to system-wide storage..."
       sudo nmcli con mod uuid "$ACTIVE_WIFI" \
