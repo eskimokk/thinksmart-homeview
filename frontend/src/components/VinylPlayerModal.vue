@@ -320,8 +320,8 @@ const currentTags = computed(() => {
               />
             </div>
             <div
-              class="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2"
-              :style="{ transform: `translate3d(${progressPct}%, -50%, 0)` }"
+              class="pointer-events-none absolute inset-0 flex items-center"
+              :style="{ transform: `translate3d(${progressPct}%, 0, 0)` }"
             >
               <div class="h-3 w-3 -translate-x-1/2 rounded-full bg-white shadow" />
             </div>

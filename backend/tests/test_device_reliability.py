@@ -1636,6 +1636,68 @@ esac''',
         with tempfile.TemporaryDirectory() as root, patch("app.config.CONFIG_PATH", Path(root) / "config.yaml"):
             asyncio.run(scenario(ConfigStore()))
 
+    def test_voice_music_play_rejects_mismatched_artist_and_unrelated_medley(self):
+        from app.services.voice_agent import voice_agent
+
+        async def scenario():
+            # 1) Counterfeit & cover results for Jay Chou's 双截棍 must NOT play Jinhua Jue
+            jay_results = [
+                {"id": 1, "name": "双截棍", "artists": "Jinhua Jue"},
+                {"id": 2, "name": "双截棍 (Live)", "artists": "华晨宇"},
+                {"id": 3, "name": "该怎么停在你心中", "artists": "周杰伦."},
+                {"id": 4, "name": "双截棍 (DJ伴奏版)", "artists": "DJ天强"},
+            ]
+            with (
+                patch("app.services.voice_agent.netease_service.search", return_value=jay_results),
+                patch("app.services.voice_agent.mpv_player.play_from_queue", new=AsyncMock()) as play_mock,
+            ):
+                for args in (
+                    {"artist": "周杰伦", "title": "双截棍"},
+                    {"query": "周杰伦的双截棍"},
+                    {"query": "周杰伦 双截棍"},
+                ):
+                    res = await voice_agent.execute_tool("music_play", args)
+                    self.assertFalse(res["ok"])
+                    self.assertIn("没有找到", res["spoken"])
+                play_mock.assert_not_awaited()
+
+            # 2) Unrelated medley (古巨基 - 情歌王) for 任贤齐的大海 must NOT play
+            ren_results = [{"id": 10, "name": "情歌王", "artists": "古巨基"}]
+            with (
+                patch("app.services.voice_agent.netease_service.search", return_value=ren_results),
+                patch("app.services.voice_agent.mpv_player.play_from_queue", new=AsyncMock()) as play_mock,
+            ):
+                res = await voice_agent.execute_tool("music_play", {"artist": "任贤齐", "title": "大海"})
+                self.assertFalse(res["ok"])
+                self.assertIn("任贤齐", res["spoken"])
+                self.assertIn("大海", res["spoken"])
+                play_mock.assert_not_awaited()
+
+            # 3) Exact studio original beats Live/DJ covers, and titles with "的" still match
+            valid_results = [
+                {"id": 20, "name": "大海 (DJ版)", "artists": "张雨生"},
+                {"id": 21, "name": "大海 (Live)", "artists": "张雨生"},
+                {"id": 22, "name": "大海", "artists": "张雨生"},
+            ]
+            with (
+                patch("app.services.voice_agent.netease_service.search", return_value=valid_results),
+                patch("app.services.voice_agent.mpv_player.play_from_queue", new=AsyncMock(return_value={"ok": True})) as play_mock,
+            ):
+                res = await voice_agent.execute_tool("music_play", {"artist": "张雨生", "title": "大海"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(play_mock.await_args.args[0]["id"], 22)
+
+            de_title_results = [{"id": 30, "name": "隐形的翅膀", "artists": "张韶涵"}]
+            with (
+                patch("app.services.voice_agent.netease_service.search", return_value=de_title_results),
+                patch("app.services.voice_agent.mpv_player.play_from_queue", new=AsyncMock(return_value={"ok": True})) as play_mock,
+            ):
+                res = await voice_agent.execute_tool("music_play", {"query": "隐形的翅膀"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(play_mock.await_args.args[0]["id"], 30)
+
+        asyncio.run(scenario())
+
     def test_weather_fresh_cache_mpv_idle_stop_and_photo_upload_size_guard(self):
         from fastapi import HTTPException
         from types import SimpleNamespace

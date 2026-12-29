@@ -2,7 +2,9 @@ import asyncio
 from contextvars import ContextVar
 from datetime import datetime
 import json
+import re
 from typing import Any, Awaitable, Callable
+import unicodedata
 
 from app.config import config_store, normalize_hhmm
 from app.http_client import get_http_client
@@ -19,6 +21,116 @@ from app.ws_hub import ws_hub
 PLAY_MODE_LABELS = {"list": "列表循环", "single": "单曲循环", "shuffle": "随机播放"}
 current_voice_turn_id: ContextVar[int | None] = ContextVar("voice_turn_id", default=None)
 current_voice_meta: ContextVar[dict[str, Any] | None] = ContextVar("voice_turn_meta", default=None)
+
+_NORM_PUNCT_RE = re.compile(r"[\s\-_·•.,!?;:'\"`~()（）\[\]【】《》<>、，。！？：；“”‘’]+")
+_PAREN_SUFFIX_RE = re.compile(r"\s*[\(（\[【][^\)）\]】]*[\)）\]】]")
+_ARTIST_SPLIT_RE = re.compile(r"[,/、&]+")
+_COUNTERFEIT_ARTIST_RE = re.compile(r"(?:[.\-_~]+$|[♚♛★☆♪♫♬♡♥❤✦✧🔥🎵🎶])")
+_ALT_VERSION_KEYWORDS = (
+    "dj", "remix", "伴奏", "纯音乐", "钢琴版", "吉他版", "翻唱",
+    "治愈版", "女声版", "男声版", "卡拉ok", "铃声", "片段", "串烧", "cover",
+)
+_LIVE_KEYWORDS = ("live", "现场")
+_NON_ARTIST_DE_PREFIXES = {"我", "你", "他", "她", "它", "我们", "你们", "他们", "她们", "这", "那", "谁", "最", "爱"}
+
+
+def _norm_music_text(text: str) -> str:
+    return _NORM_PUNCT_RE.sub("", unicodedata.normalize("NFKC", text or "").strip().lower())
+
+
+def _split_song_artists(raw: str) -> list[str]:
+    return [part.strip() for part in _ARTIST_SPLIT_RE.split(raw or "") if part.strip()]
+
+
+def _artist_matches(song_artists_raw: str, wanted_artist: str) -> bool:
+    wanted_norm = _norm_music_text(wanted_artist)
+    if not wanted_norm:
+        return True
+    wanted_has_symbol = bool(_COUNTERFEIT_ARTIST_RE.search(wanted_artist.strip()))
+    for raw_part in _split_song_artists(song_artists_raw):
+        if not wanted_has_symbol and _COUNTERFEIT_ARTIST_RE.search(raw_part):
+            continue
+        base_part = _PAREN_SUFFIX_RE.sub("", raw_part).strip()
+        if _norm_music_text(raw_part) == wanted_norm or _norm_music_text(base_part) == wanted_norm:
+            return True
+    return False
+
+
+def _title_match_score(song_name_raw: str, wanted_title: str) -> int:
+    wanted_norm = _norm_music_text(wanted_title)
+    if not wanted_norm:
+        return 1
+    full_norm = _norm_music_text(song_name_raw)
+    base_norm = _norm_music_text(_PAREN_SUFFIX_RE.sub("", song_name_raw))
+    if base_norm == wanted_norm or full_norm == wanted_norm:
+        return 100
+    if len(wanted_norm) >= 2 and (base_norm.startswith(wanted_norm) or wanted_norm in base_norm):
+        return 60
+    return 0
+
+
+def _rank_music_candidates(
+    songs: list[dict[str, Any]],
+    *,
+    query: str,
+    artist: str,
+    title: str,
+    inferred_from_de: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter and rank NetEase search results strictly against requested artist/title."""
+    req_lower = unicodedata.normalize("NFKC", f"{query} {artist} {title}").lower()
+    wants_live = any(k in req_lower for k in _LIVE_KEYWORDS)
+    wants_alt = any(k in req_lower for k in _ALT_VERSION_KEYWORDS)
+    tokens = [tok for tok in re.split(r"\s+", query.strip()) if tok]
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, song in enumerate(songs):
+        name = str(song.get("name") or "")
+        artists_str = str(song.get("artists") or "")
+        score = 0
+
+        if artist and title:
+            if _artist_matches(artists_str, artist) and (t_score := _title_match_score(name, title)) > 0:
+                score = 200 + t_score
+            elif inferred_from_de and _title_match_score(name, query) >= 100:
+                # Preserve real song titles containing "的" (e.g. "隐形的翅膀", "你的答案").
+                score = 250
+            else:
+                continue
+        elif artist:
+            if not _artist_matches(artists_str, artist):
+                continue
+            score = 180
+        elif title:
+            t_score = _title_match_score(name, title)
+            if t_score <= 0:
+                continue
+            score = 100 + t_score
+        elif len(tokens) >= 2:
+            # Multi-token raw query (e.g. "周杰伦 双截棍", "任贤齐 大海"): every token must match artist or title.
+            if not all(_artist_matches(artists_str, tok) or _title_match_score(name, tok) > 0 for tok in tokens):
+                continue
+            score = 160
+        else:
+            if not (_artist_matches(artists_str, query) or _title_match_score(name, query) > 0):
+                continue
+            score = 140
+
+        # Penalize counterfeit artist accounts when artist wasn't explicitly constrained.
+        raw_artists = _split_song_artists(artists_str)
+        if raw_artists and all(_COUNTERFEIT_ARTIST_RE.search(a) for a in raw_artists):
+            score -= 80
+
+        name_lower = unicodedata.normalize("NFKC", name).lower()
+        if not wants_alt and any(k in name_lower for k in _ALT_VERSION_KEYWORDS):
+            score -= 50
+        if not wants_live and any(k in name_lower for k in _LIVE_KEYWORDS):
+            score -= 20
+
+        scored.append((score, -idx, song))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [song for _, _, song in scored]
 
 
 class VoiceAgent:
@@ -241,15 +353,55 @@ class VoiceAgent:
 
     async def _tool_music_play(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()
-        if not query:
+        artist = str(args.get("artist") or "").strip()
+        title = str(args.get("title") or "").strip()
+        if title in ("歌", "歌曲", "一首歌", "音乐"):
+            title = ""
+
+        inferred_from_de = False
+        if not artist and not title and query:
+            m = re.fullmatch(r"(.+?)的(.+)", query)
+            if m:
+                left, right = m.group(1).strip(), m.group(2).strip()
+                if len(left) >= 2 and left not in _NON_ARTIST_DE_PREFIXES and right:
+                    artist = left
+                    title = "" if right in ("歌", "歌曲", "一首歌", "音乐") else right
+                    inferred_from_de = True
+
+        search_q = f"{artist} {title}".strip() if (artist or title) else query
+        if not search_q:
             return {"ok": False, "error": "请提供要播放的歌名或歌手", "spoken": "您想听哪首歌呢？"}
-        songs = await asyncio.to_thread(netease_service.search, query, 1)
-        if not songs:
-            return {"ok": False, "error": f"未在网易云音乐找到「{query}」", "spoken": f"没有找到{query}。"}
-        res = await mpv_player.play_from_queue(songs[0])
-        if res.get("superseded"):
-            return {**res, "ok": False, "error": "播放请求已取消", "spoken": "这次播放已取消。"}
-        return {**res, "spoken": "这首歌暂时无法播放。" if res.get("ok") is False else f"好的，正在播放{songs[0]['artists']}的{songs[0]['name']}。"}
+
+        songs = await asyncio.to_thread(netease_service.search, search_q, 10)
+        if inferred_from_de and query != search_q and not songs:
+            songs = await asyncio.to_thread(netease_service.search, query, 10)
+        candidates = _rank_music_candidates(
+            songs,
+            query=query or search_q,
+            artist=artist,
+            title=title,
+            inferred_from_de=inferred_from_de,
+        )
+        if not candidates:
+            if artist and title:
+                msg = f"网易云音乐没有找到{artist}的《{title}》，可能没有这首歌或暂无版权。"
+            elif title:
+                msg = f"网易云音乐没有找到《{title}》。"
+            elif artist:
+                msg = f"网易云音乐暂未找到{artist}的歌曲。"
+            else:
+                msg = f"网易云音乐没有找到与「{search_q}」匹配的歌曲。"
+            return {"ok": False, "error": msg, "spoken": msg}
+
+        last_res: dict[str, Any] = {"ok": False, "error": "这首歌暂时无法播放。"}
+        for song in candidates[:5]:
+            res = await mpv_player.play_from_queue(song)
+            if res.get("superseded"):
+                return {**res, "ok": False, "error": "播放请求已取消", "spoken": "这次播放已取消。"}
+            if res.get("ok") is not False:
+                return {**res, "spoken": f"好的，正在播放{song['artists']}的{song['name']}。"}
+            last_res = res
+        return {**last_res, "spoken": f"找到匹配歌曲，但暂时无法获取音源（可能需要 VIP 或版权受限）。"}
 
     async def _tool_music_toggle_pause(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "toggle").strip().lower()
