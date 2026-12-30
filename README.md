@@ -187,6 +187,43 @@ flowchart LR
 
 ## 快速开始
 
+### AI Agent 自动部署指引
+
+如果你正在使用 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等），**无需提前手动 `git clone` 或配置工作目录**——只需先按 [`rickx/ubuntu-thinksmart`](https://github.com/rickx/ubuntu-thinksmart) 指引刷好固件、在初始 KDE 桌面配置好 Wi-Fi 并记下设备 IP（默认 SSH 账号密码为 `ubuntu:thinksmart`），然后在任意空白对话中直接复制下面这段提示词发给 Agent，即可由它自动拉取仓库、在本地完成构建与离线包准备，再推送到 ThinkSmart View 真机并完成验收：
+
+```text
+请先拉取仓库 https://github.com/eskimokk/thinksmart-homeview.git 到本地工作目录（如本地已有则更新到最新 main），然后阅读仓库内的 README.md 和 DEPLOY.md，严格按照「AI Agent 自动部署指引」完成本地构建与模型准备，并将 ThinkSmart HomeView 自动部署并验收至我的 ThinkSmart View 真机（SSH：ubuntu@<设备IP>，默认密码 thinksmart，目标目录：/home/ubuntu/thinksmart-desktop）。
+```
+
+> **致 AI Agent（For AI Agents）**：当你收到用户从 GitHub 复制的部署提示词时，用户本机可能尚未拉取本仓库。请严格遵循以下流程与安全红线，所有详细命令以仓库内的 [`DEPLOY.md`](./DEPLOY.md) 为唯一操作手册：
+>
+> 1. **自动拉取仓库并进入工作目录**：
+>    * 先检查当前工作目录是否已是 `thinksmart-homeview` 仓库根目录（存在 `backend/pyproject.toml`、`frontend/package.json` 与 `DEPLOY.md`）；
+>    * 若不是，则在本地合适目录执行 `git clone https://github.com/eskimokk/thinksmart-homeview.git` 并进入该目录；若本地已存在旧副本且工作区干净，先 `git pull --ff-only` 更新到最新 `main`；
+>    * 完整阅读仓库根目录的 `README.md` 与 `DEPLOY.md` 后再执行后续步骤。
+> 2. **先确认必要前提（仅在缺失时向用户集中询问一次）**：
+>    * 设备已按 [`rickx/ubuntu-thinksmart`](https://github.com/rickx/ubuntu-thinksmart) 的指引刷好固件，并在初始 KDE 桌面中配置好 Wi-Fi、已获取局域网 IP（或已通过 USB 急救网卡 `172.16.42.1` 连通）；
+>    * 确认设备 IP 与 SSH 凭据（固件默认账号密码为 `ubuntu:thinksmart`，若用户已修改密码或配置密钥则以用户提供为准；遇到 `known_hosts` 主机指纹变更时，须先向用户核对指纹再更新）；
+>    * 若为首次全新部署，是否允许在 Kiosk 验收通过后执行 `purge-kde-safe.sh` 卸载 KDE/SDDM 并执行 `sudo systemctl reboot`；若是增量更新，仅同步变更并重启服务。
+> 3. **按“本地开发机预备 → 真机零 GitHub 同步 → 分阶段激活”执行**：
+>    * **本地开发机准备（均在仓库根目录执行）**：执行 `npm --prefix frontend install && npm --prefix frontend run build` 构建静态产物；按 `DEPLOY.md` 准备好跨架构纯 Python 离线包 `backend/vendor/pyncm-*.whl`；校验随仓库自带的默认唤醒权重 `backend/models/kws_mdtc_xiaomiao.onnx`（`kws_mdtc_xiaomiao.sha256`）并按需在本地备齐 `gtcrn_simple.onnx` / `silero_vad.onnx`（如需自定义中文唤醒词再按需下载 `sherpa-onnx` 通用模型）。**不要在设备端安装 Node.js、不要在设备端访问 GitHub，也严禁同步 `tools/` 训练目录**。
+>    * **真机系统底座（首次部署）**：先检查 `df -h /` 空间，按 `DEPLOY.md` 禁用 KDE Neon `plasmon.sources`、切换国内 `apt` 源、配置 1 GB `zram` 与**纯内存 `journald`**（`Storage=volatile` / `RuntimeMaxUse=16M`，删除 `/var/log/journal`），再安装运行时依赖。
+>    * **安全同步至 `/home/ubuntu/thinksmart-desktop/`**：按 `DEPLOY.md` 使用 `rsync`（必须带 `--exclude 'tools/'`）同步源码、`frontend/dist/`、`deploy/`、`backend/vendor/` 与精简 `backend/models/`（增量更新务必保留设备上的 `backend/config.yaml`、`.netease_session`、`.music_state.json`、`photos/`、`.venv/` 与已生成的应答音频，并在设备 `.venv` 补装 `onnxruntime>=1.19.0`）。
+>    * **安装依赖与激活 Kiosk**：设备端配置国内 PyPI 镜像，创建 `.venv` 并安装离线 `pyncm` 与 `.[voice,hardware]` + `segno`；依次执行 `bash deploy/scripts/apply-device-config.sh --prepare-only` → `bash deploy/scripts/activate-kiosk.sh`，确认 Sway、Kiosk 窗口、触摸屏与按键全部就绪后再按用户授权执行 `purge-kde-safe.sh` 与冷重启（增量更新执行 `systemctl --user restart thinksmart-backend.service` 与 `sudo systemctl restart greetd`）。
+> 4. **硬性安全红线（严禁违反）**：
+>    * **严禁**升级/覆盖 `rickx` 定制内核模块或重新启用 `plasmon.sources`（会导致声卡/Wi-Fi 失效或 PipeWire 与 WirePlumber 冲突变 `auto_null`）。
+>    * **严禁**单独执行 `pkill thinksmart-kiosk.py`（守护器会误判 GPU 崩溃并降级软件渲染）；刷新前端或重启 Kiosk 必须执行 `sudo systemctl restart greetd`。
+>    * **严禁**使用 `poweroff` 关机（无物理电源键，插电会立刻重启），关机必须使用 `sudo systemctl halt`。
+>    * **严禁**破坏 8 GB eMMC 零写盘保护：保持 `journald` 为 `Storage=volatile`、后端 `--no-access-log`、默认 `server.debug_log_to_disk: false`，不将运行日志或 WebKit 缓存写回 eMMC。
+>    * 如涉及 EDL 9008 刷机，严禁在原厂 fastboot 执行 `fastboot oem unlock-go`，且操作分区前必须先由用户确认保留整盘备份。
+> 5. **部署后强制验收（全部实测通过后再向用户汇报）**：
+>    * `GET http://127.0.0.1:8765/api/health` 返回 `{"status":"ok","spa_ready":true}`，首页引用的 `assets/index-*.js` / `.css` 与本地最新构建完全一致；
+>    * 检查 `thinksmart-kiosk.py` 的 `/proc/<pid>/environ`，确认处于 GPU 渲染模式（`THINKSMART_KIOSK_RENDERER=gpu`、`GSK_RENDERER=ngl`）；
+>    * `GET http://127.0.0.1:8765/api/voice/status` 确认 `kws_running=true`、`kws_state="running"`、`active_kws_engine="mdtc-onnx"`、`active_wake_word="小喵小喵"`、`aec_active=true`、`capture_queue_drops=0`；
+>    * 确认设备端无 `tools/` 目录、`/var/log/journal` 不存在、`GET /api/system/debug-log` 返回 `enabled: false`、`/tmp` 为 `tmpfs`，并运行 `bash deploy/scripts/m0-smoke-test.sh` 汇报磁盘与内存余量。
+
+---
+
 ### 路径 A：本地体验与开发（macOS / Linux，无需真机）
 
 即使手头没有 ThinkSmart View，也可以在电脑上直接运行完整前后端；未安装 `mpv` 时前端会自动切换至浏览器 `<audio>` 回退播放。
@@ -223,39 +260,6 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 ```
 * 打开浏览器访问 **`http://127.0.0.1:8765/`**（推荐将窗口调整为 `1280×800` 横屏比例），同一局域网手机可访问 `http://<本机IP>:8765/`。
 * 前端热更新开发可另开终端执行 `npm --prefix frontend run dev` 并访问 `http://localhost:5173/`（Vite 自动代理 `/api` 与 `/ws` 至 `8765`）。
-
----
-
-## AI Agent 自动部署指引
-
-如果你正在使用 AI Coding Agent（Antigravity / Claude Code / Codex / Cursor 等），可以直接把下面这句话发给它，让它按本仓库文档自动完成真机部署：
-
-```text
-请阅读本仓库的 README.md 和 DEPLOY.md，按「AI Agent 自动部署指引」将 ThinkSmart HomeView 自动部署并验收至我的 ThinkSmart View 真机（SSH：ubuntu@<设备IP>，目标目录：/home/ubuntu/thinksmart-desktop）。
-```
-
-> **致 AI Agent（For AI Agents）**：当你收到用户要求将本项目自动部署到 ThinkSmart View（CD-18781Y）真机时，请严格遵循以下流程与安全红线，详细命令以 [`DEPLOY.md`](./DEPLOY.md) 为唯一操作手册：
->
-> 1. **先确认必要前提（仅在缺失时向用户集中询问一次）**：
->    * 设备是否已刷好 `rickx/ubuntu-thinksmart`（Ubuntu 24.04 ARM64）并可通过 USB 急救网卡（`172.16.42.1`）或局域网 Wi-Fi SSH 连通；
->    * SSH 凭据（用户/IP/密码或密钥）；
->    * 若为首次全新部署，是否允许在 Kiosk 验收通过后执行 `purge-kde-safe.sh` 卸载 KDE/SDDM 并执行 `sudo systemctl reboot`；若是增量更新，仅同步变更并重启服务。
-> 2. **按“开发机预备 → 真机零 GitHub 同步 → 分阶段激活”执行**：
->    * **本地开发机准备**：在本地执行 `npm --prefix frontend run build` 构建静态产物，按 `DEPLOY.md` 准备好离线 `pyncm` Wheel，校验随仓库自带的 `backend/models/kws_mdtc_xiaomiao.onnx`（`kws_mdtc_xiaomiao.sha256`）并备齐 `gtcrn_simple.onnx` / `silero_vad.onnx`，**不要在设备端安装 Node.js、不要拉取 GitHub，也严禁同步 `tools/` 训练目录**。
->    * **真机系统底座（首次部署）**：先检查 `df -h /` 空间，按 `DEPLOY.md` 禁用 KDE Neon `plasmon.sources`、切换国内 `apt` 源、配置 1 GB `zram` 与**纯内存 `journald`**（`Storage=volatile` / `RuntimeMaxUse=16M`，删除 `/var/log/journal`），再安装运行时依赖。
->    * **安全同步至 `/home/ubuntu/thinksmart-desktop/`**：按 `DEPLOY.md` 使用 `rsync`（必须带 `--exclude 'tools/'`）同步源码、`frontend/dist/`、`deploy/` 与精简 `backend/models/`（增量更新务必保留设备上的 `backend/config.yaml`、`.netease_session`、`.music_state.json`、`photos/`、`.venv/`，并在设备 `.venv` 补装 `onnxruntime>=1.19.0`）。
->    * **安装依赖与激活 Kiosk**：设备端创建 `.venv` 并安装依赖；依次执行 `bash deploy/scripts/apply-device-config.sh --prepare-only` → `bash deploy/scripts/activate-kiosk.sh`，确认 Sway、Kiosk 窗口、触摸屏与按键全部就绪后再按用户授权执行 `purge-kde-safe.sh` 与冷重启。
-> 3. **硬性安全红线（严禁违反）**：
->    * **严禁**升级/覆盖 `rickx` 定制内核模块或重新启用 `plasmon.sources`（会导致声卡/Wi-Fi 失效或 PipeWire 与 WirePlumber 冲突变 `auto_null`）。
->    * **严禁**单独执行 `pkill thinksmart-kiosk.py`（守护器会误判 GPU 崩溃并降级软件渲染）；刷新前端或重启 Kiosk 必须执行 `sudo systemctl restart greetd`。
->    * **严禁**使用 `poweroff` 关机（无物理电源键，插电会立刻重启），关机必须使用 `sudo systemctl halt`。
->    * **严禁**破坏 8 GB eMMC 零写盘保护：保持 `journald` 为 `Storage=volatile`、后端 `--no-access-log`、默认 `server.debug_log_to_disk: false`，不将运行日志或 WebKit 缓存写回 eMMC。
->    * 如涉及 EDL 9008 刷机，严禁在原厂 fastboot 执行 `fastboot oem unlock-go`，且操作分区前必须先由用户确认保留整盘备份。
-> 4. **部署后强制验收（全部实测通过后再向用户汇报）**：
->    * `GET http://127.0.0.1:8765/api/health` 返回 `{"status":"ok","spa_ready":true}`，首页引用的 `assets/index-*.js` / `.css` 与本地最新构建完全一致；
->    * 检查 `thinksmart-kiosk.py` 的 `/proc/<pid>/environ`，确认处于 GPU 渲染模式（`THINKSMART_KIOSK_RENDERER=gpu`、`GSK_RENDERER=ngl`）；
->    * `GET http://127.0.0.1:8765/api/voice/status` 确认 `kws_running=true`、`active_kws_engine=mdtc-onnx`、`active_wake_word=小喵小喵`、`aec_active=true`、`capture_queue_drops=0`；
->    * 确认 `/var/log/journal` 不存在、`GET /api/system/debug-log` 返回 `enabled: false`、`/tmp` 为 `tmpfs`，并运行 `bash deploy/scripts/m0-smoke-test.sh` 汇报磁盘与内存余量。
 
 ---
 
