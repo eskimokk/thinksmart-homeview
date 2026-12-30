@@ -16,6 +16,8 @@ def _coalesce_key(message: dict[str, Any]) -> tuple | None:
     event, payload = message["type"], message["payload"]
     if event == "music" and payload.keys() == {"position"}:
         return ("position",)
+    if event == "voice_status":
+        return ("voice_status",)
     if event == "voice" and payload.get("state") in ("listening", "thinking"):
         return ("voice", payload.get("turn_epoch"), payload.get("turn_id"), payload["state"])
     return None

@@ -5,18 +5,40 @@ import logging
 import platform
 import re
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
-from app.config import AppConfig, config_store, resolve_dashscope_host
+from app.config import (
+    AppConfig,
+    DEFAULT_MDTC_THRESHOLD,
+    DEFAULT_SHERPA_THRESHOLD,
+    VoiceConfig,
+    config_store,
+    register_kws_plan_resolver,
+    resolve_dashscope_host,
+)
 from app.services.asr_client import asr_client
 from app.services.audio_frontend import AudioFrontend, SAMPLE_RATE
 from app.services.capability_registry import capability_registry
 from app.services.echo_cancellation import SpeakerEchoCancellation
 from app.services.ha_client import ha_client
 from app.services.hardware import hardware_service
+from app.services.kws_engine import (
+    DEFAULT_KWS_MODEL_DIR,
+    DEFAULT_MDTC_MODEL,
+    FIXED_WAKE_WORD,
+    FIXED_WAKE_WORD_PINYIN,
+    HAS_ONNXRUNTIME,
+    KwsPlan as _KwsPlan,
+    MdtcKwsSpotter,
+    is_valid_sherpa_dir as _is_valid_sherpa_dir_fn,
+    resolve_kws_plan as _resolve_kws_plan_fn,
+    validate_sherpa_pinyin as _validate_sherpa_pinyin_fn,
+    verify_default_mdtc_model,
+)
 from app.services.mpv_player import mpv_player
 from app.services.tts_service import tts_service
 from app.services.voice_agent import current_voice_meta, current_voice_turn_id, voice_agent
@@ -25,12 +47,6 @@ from app.ws_hub import ws_hub
 
 logger = logging.getLogger("thinksmart.voice_listener")
 
-DEFAULT_KWS_MODEL_DIR = (
-    Path(__file__).resolve().parent.parent.parent
-    / "models"
-    / "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
-)
-KEYWORDS_FILE = Path(__file__).resolve().parent.parent.parent / "models" / "thinksmart_keywords.txt"
 BLOCK_SAMPLES = 1600  # 100 ms per chunk @ 16 kHz
 PRE_ROLL_BLOCKS = 10  # 1 s covers slower VAD onset on quiet, multi-syllable commands
 MAX_UTTERANCE_BLOCKS = 100  # 10.0 s hard cap
@@ -56,7 +72,15 @@ except Exception:
 
 def _kws_signature(cfg: AppConfig) -> tuple[Any, ...]:
     vc = cfg.voice
-    return (vc.enabled, vc.kws_enabled, vc.wake_word, vc.wake_word_pinyin, vc.kws_threshold, vc.kws_model_dir)
+    return (
+        vc.enabled,
+        vc.kws_enabled,
+        vc.wake_word,
+        vc.wake_word_pinyin,
+        vc.mdtc_threshold,
+        vc.sherpa_threshold,
+        vc.kws_model_dir,
+    )
 
 
 AEC_RECHECK_SECONDS = 10.0
@@ -268,8 +292,14 @@ class VoiceListener:
         self._capture_idle.set()
         self._stop_event: asyncio.Event = asyncio.Event()
         self._kws_task: asyncio.Task[None] | None = None
+        self._kws_generation: int = 0
         self._kws_running: bool = False
         self._kws_error: str = ""
+        self._kws_engine: str = ""
+        self._active_kws_engine: str = ""
+        self._active_kws_model: str = ""
+        self._active_wake_word: str = ""
+        self._active_kws_threshold: float | None = None
         self._using_aec_mic: bool = False
         self._aec_route_changed = asyncio.Event()
         self._echo: SpeakerEchoCancellation | None = None
@@ -334,6 +364,26 @@ class VoiceListener:
             await self.sync_frontend_config()
         if _kws_signature(saved) != _kws_signature(prev):
             await self.restart_kws_daemon()
+        elif (
+            prev.voice.kws_input_mode,
+            prev.voice.aec_enabled,
+            prev.voice.beamforming_enabled,
+            prev.voice.enc_enabled,
+            prev.voice.barge_in_enabled,
+            prev.voice.mic_distance_m,
+            prev.voice.vad_threshold,
+            prev.music.audio_device,
+        ) != (
+            saved.voice.kws_input_mode,
+            saved.voice.aec_enabled,
+            saved.voice.beamforming_enabled,
+            saved.voice.enc_enabled,
+            saved.voice.barge_in_enabled,
+            saved.voice.mic_distance_m,
+            saved.voice.vad_threshold,
+            saved.music.audio_device,
+        ):
+            await self._broadcast_kws_status()
 
     async def _close_aec(self) -> None:
         echo, self._echo = self._echo, None
@@ -390,13 +440,67 @@ class VoiceListener:
             await self._close_aec()
         return output
 
+    def _clear_active_kws_state(self) -> None:
+        self._kws_running = False
+        self._kws_engine = ""
+        self._active_kws_engine = ""
+        self._active_kws_model = ""
+        self._active_wake_word = ""
+        self._active_kws_threshold = None
+
+    def _publish_active_kws_state(self, plan: _KwsPlan) -> None:
+        self._kws_engine = plan.engine
+        self._active_kws_engine = plan.engine
+        self._active_kws_model = plan.model_path.name if plan.model_path is not None else ""
+        self._active_wake_word = plan.wake_word
+        self._active_kws_threshold = plan.threshold
+        self._kws_error = ""
+        self._kws_running = True
+
+    def _is_current_kws_generation(self, generation: int) -> bool:
+        return generation == self._kws_generation and (
+            self._kws_task is None or self._kws_task is asyncio.current_task()
+        )
+
+    async def _broadcast_kws_status(self) -> None:
+        try:
+            await ws_hub.broadcast("voice_status", self.get_status())
+        except Exception:
+            logger.debug("Failed to broadcast voice_status", exc_info=True)
+
+    def _is_valid_sherpa_dir(self, model_dir: Path) -> bool:
+        return _is_valid_sherpa_dir_fn(model_dir)
+
+    def _validate_sherpa_pinyin(self, configured_word: str, raw_pinyin: str) -> tuple[str, str]:
+        """Returns (resolved_pinyin, error). Fixed wake word always uses its pinned pinyin."""
+        return _validate_sherpa_pinyin_fn(configured_word, raw_pinyin)
+
+    def _resolve_kws_plan(self, vc: VoiceConfig | None = None) -> _KwsPlan:
+        """Resolve engine/model/threshold strictly matching configured wake word and optional override."""
+        cfg = config_store.config.voice if vc is None else vc
+        return _resolve_kws_plan_fn(
+            wake_word=cfg.wake_word,
+            wake_word_pinyin=cfg.wake_word_pinyin,
+            mdtc_threshold=cfg.mdtc_threshold,
+            sherpa_threshold=cfg.sherpa_threshold,
+            kws_model_dir=cfg.kws_model_dir,
+            has_onnxruntime=HAS_ONNXRUNTIME,
+            has_sherpa=HAS_SHERPA,
+            default_mdtc_model=DEFAULT_MDTC_MODEL,
+            default_sherpa_dir=DEFAULT_KWS_MODEL_DIR,
+            verify_default_mdtc=verify_default_mdtc_model,
+        )
+
+    def _resolve_mdtc_model(self) -> Path | None:
+        plan = self._resolve_kws_plan()
+        return plan.model_path if plan.ready and plan.engine == "mdtc-onnx" else None
+
     def _resolve_kws_dir(self) -> Path | None:
-        raw = config_store.config.voice.kws_model_dir.strip()
-        if raw:
-            p = Path(raw).expanduser()
-            if p.exists():
-                return p
-        return DEFAULT_KWS_MODEL_DIR if DEFAULT_KWS_MODEL_DIR.exists() else None
+        plan = self._resolve_kws_plan()
+        return plan.model_path if plan.ready and plan.engine == "sherpa-onnx" else None
+
+    def _kws_model_ready(self) -> bool:
+        return self._resolve_kws_plan().ready
 
     def _find_model_file(self, model_dir: Path, prefix: str) -> str:
         int8 = sorted(model_dir.glob(f"{prefix}*.int8.onnx"))
@@ -407,32 +511,71 @@ class VoiceListener:
             return str(full[0])
         raise FileNotFoundError(f"Missing {prefix}*.onnx in {model_dir}")
 
+    def _build_spotter_with_plan(
+        self,
+        plan: _KwsPlan | None = None,
+        raw_pinyin: str | None = None,
+    ) -> tuple[Any, _KwsPlan]:
+        """Pure builder safe for background worker threads: returns (spotter, plan) without mutating active state."""
+        resolved = plan if plan is not None else self._resolve_kws_plan()
+        pinyin_input = config_store.config.voice.wake_word_pinyin if raw_pinyin is None else raw_pinyin
+        if not resolved.ready or resolved.model_path is None:
+            raise FileNotFoundError(resolved.error or "未找到匹配的本地唤醒模型")
+
+        if resolved.engine == "mdtc-onnx":
+            logger.info(
+                "Using dedicated MDTC ONNX KWS model: %s (word=%s, thr=%.2f)",
+                resolved.model_path.name,
+                resolved.wake_word,
+                resolved.threshold,
+            )
+            spotter = MdtcKwsSpotter(
+                resolved.model_path,
+                label=resolved.wake_word,
+                threshold=resolved.threshold,
+                num_threads=1,
+            )
+            return spotter, resolved
+
+        pinyin, pinyin_err = self._validate_sherpa_pinyin(resolved.wake_word, pinyin_input)
+        if pinyin_err:
+            raise ValueError(pinyin_err)
+        label = resolved.wake_word.replace(" ", "_")
+        tmp_kw_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                prefix="thinksmart_kws_",
+                suffix=".txt",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp_kw:
+                tmp_kw_path = Path(tmp_kw.name)
+                tmp_kw.write(f"{pinyin} @{label}\n")
+
+            spotter = sherpa_onnx.KeywordSpotter(
+                tokens=str(resolved.model_path / "tokens.txt"),
+                encoder=self._find_model_file(resolved.model_path, "encoder"),
+                decoder=self._find_model_file(resolved.model_path, "decoder"),
+                joiner=self._find_model_file(resolved.model_path, "joiner"),
+                # Encoder/decoder/joiner each create an ONNX Runtime thread pool.
+                # On the A53 a single thread avoids three busy-waiting workers;
+                # batch the two mic streams to amortize inference overhead.
+                num_threads=1,
+                max_active_paths=4,
+                keywords_file=str(tmp_kw_path),
+                keywords_score=1.5,
+                keywords_threshold=resolved.threshold,
+                provider="cpu",
+            )
+            return spotter, resolved
+        finally:
+            if tmp_kw_path is not None:
+                tmp_kw_path.unlink(missing_ok=True)
+
     def _build_spotter(self) -> Any:
-        model_dir = self._resolve_kws_dir()
-        if not model_dir:
-            raise FileNotFoundError("未找到 sherpa-onnx 中文唤醒词模型目录")
-
-        vc = config_store.config.voice
-        pinyin = vc.wake_word_pinyin.strip() or "n ǐ h ǎo x iǎo l iú"
-        label = (vc.wake_word.strip() or "你好小刘").replace(" ", "_")
-        KEYWORDS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        KEYWORDS_FILE.write_text(f"{pinyin} @{label}\n", encoding="utf-8")
-
-        return sherpa_onnx.KeywordSpotter(
-            tokens=str(model_dir / "tokens.txt"),
-            encoder=self._find_model_file(model_dir, "encoder"),
-            decoder=self._find_model_file(model_dir, "decoder"),
-            joiner=self._find_model_file(model_dir, "joiner"),
-            # Encoder/decoder/joiner each create an ONNX Runtime thread pool.
-            # On the A53 a single thread avoids three busy-waiting workers;
-            # batch the two mic streams to amortize inference overhead.
-            num_threads=1,
-            max_active_paths=4,
-            keywords_file=str(KEYWORDS_FILE),
-            keywords_score=1.5,
-            keywords_threshold=float(vc.kws_threshold or 0.25),
-            provider="cpu",
-        )
+        spotter, _ = self._build_spotter_with_plan()
+        return spotter
 
     def _barge_in_state(self) -> tuple[bool, str]:
         """Automatic KWS barge-in requires closed AEC loop to prevent TTS self-triggering."""
@@ -484,21 +627,37 @@ class VoiceListener:
     async def start_kws_daemon(self) -> None:
         await self.sync_frontend_config()
         vc = config_store.config.voice
-        if not (vc.enabled and vc.kws_enabled and HAS_SHERPA and HAS_SOUNDDEVICE):
-            self._kws_running = False
+        if not (vc.enabled and vc.kws_enabled):
+            self._kws_generation += 1
+            self._clear_active_kws_state()
+            self._kws_error = ""
+            await self._broadcast_kws_status()
             return
-        if not self._resolve_kws_dir():
-            self._kws_running = False
-            self._kws_error = "未找到唤醒模型目录"
+        if not HAS_SOUNDDEVICE:
+            self._kws_generation += 1
+            self._clear_active_kws_state()
+            self._kws_error = "本机未安装 sounddevice，无法启动常驻唤醒"
+            await self._broadcast_kws_status()
+            return
+        plan = self._resolve_kws_plan()
+        if not plan.ready:
+            self._kws_generation += 1
+            self._clear_active_kws_state()
+            self._kws_error = plan.error or "未找到匹配的唤醒模型"
+            await self._broadcast_kws_status()
             return
         if self._kws_task and not self._kws_task.done():
             return
+        self._kws_generation += 1
+        generation = self._kws_generation
         self._kws_error = ""
-        self._kws_task = asyncio.create_task(self._kws_loop())
+        self._kws_task = asyncio.create_task(self._kws_loop(generation))
+        await self._broadcast_kws_status()
 
-    async def stop_kws_daemon(self) -> None:
+    async def stop_kws_daemon(self, *, broadcast_status: bool = True) -> None:
         last_turn = self._last_started_turn_id
-        self._kws_running = False
+        self._kws_generation += 1
+        self._clear_active_kws_state()
         self._stop_event.set()
         self._resolve_manual_future({"ok": False, "error": "语音监听服务已停止"})
         if self._kws_task:
@@ -512,9 +671,11 @@ class VoiceListener:
         await asr_client.discard_prewarm()
         if last_turn == self._last_started_turn_id and not self._listening:
             await ws_hub.broadcast("voice", {"state": "idle", **self._turn_fields(last_turn)})
+        if broadcast_status:
+            await self._broadcast_kws_status()
 
     async def restart_kws_daemon(self) -> None:
-        await self.stop_kws_daemon()
+        await self.stop_kws_daemon(broadcast_status=False)
         await self.start_kws_daemon()
 
     async def interrupt_active_response(self) -> bool:
@@ -679,33 +840,55 @@ class VoiceListener:
             diagnostics["capture_ms"] = round((time.monotonic() - started_at) * 1000)
             diagnostics["ended_at"] = time.monotonic()
 
-    async def _kws_loop(self) -> None:
+    async def _kws_loop(self, generation: int | None = None) -> None:
         """Single always-on capture stream supporting dual-channel KWS, Wake-Word DOA Lock, and AEC-guarded Barge-in."""
+        gen = self._kws_generation if generation is None else generation
+        plan = self._resolve_kws_plan()
+        raw_pinyin = config_store.config.voice.wake_word_pinyin
         try:
-            spotter = await asyncio.to_thread(self._build_spotter)
+            spotter, built_plan = await asyncio.to_thread(self._build_spotter_with_plan, plan, raw_pinyin)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            self._kws_error = str(exc)
-            self._kws_running = False
-            logger.warning("Failed to initialize sherpa-onnx KWS: %s", exc)
+            if self._is_current_kws_generation(gen):
+                self._clear_active_kws_state()
+                self._kws_error = str(exc)
+                await self._broadcast_kws_status()
+            logger.warning("Failed to initialize KWS engine: %s", exc)
             return
 
-        while True:
+        if not self._is_current_kws_generation(gen):
+            return
+
+        while self._is_current_kws_generation(gen):
             async with self._kws_input_lease():
+                if not self._is_current_kws_generation(gen):
+                    return
                 try:
-                    await self._run_kws_stream(spotter)
+                    await self._run_kws_stream(spotter, built_plan, gen)
                 except asyncio.CancelledError:
-                    self._resolve_manual_future({"ok": False, "error": "语音监听已取消"})
+                    if self._is_current_kws_generation(gen):
+                        self._resolve_manual_future({"ok": False, "error": "语音监听已取消"})
                     raise
                 except Exception as exc:
-                    self._kws_error = str(exc)
-                    self._resolve_manual_future({"ok": False, "error": f"音频流异常：{exc}"})
+                    if self._is_current_kws_generation(gen):
+                        self._kws_error = str(exc)
+                        self._resolve_manual_future({"ok": False, "error": f"音频流异常：{exc}"})
                     logger.warning("KWS audio stream error: %s", exc)
                 finally:
-                    self._kws_running = False
+                    if self._is_current_kws_generation(gen):
+                        self._clear_active_kws_state()
+                        await self._broadcast_kws_status()
                     await self._close_aec()
             await asyncio.sleep(3.0)
 
-    async def _run_kws_stream(self, spotter: Any) -> None:
+    async def _run_kws_stream(
+        self,
+        spotter: Any,
+        plan: _KwsPlan | None = None,
+        generation: int | None = None,
+    ) -> None:
+        gen = self._kws_generation if generation is None else generation
         loop = asyncio.get_running_loop()
         input_dev, channels, _ = await _select_capture_device()
         audio_q: asyncio.Queue[Any] = asyncio.Queue(maxsize=40)
@@ -721,10 +904,16 @@ class VoiceListener:
         ):
             # Qualcomm capture controls may reset when the native microphone opens.
             await hardware_service.ensure_builtin_microphone()
+            if not self._is_current_kws_generation(gen):
+                return
             self._capture_channels = channels
             self._next_aec_check = 0.0
-            self._kws_error = ""
-            self._kws_running = True
+            if plan is not None:
+                self._publish_active_kws_state(plan)
+            else:
+                self._kws_error = ""
+                self._kws_running = True
+            await self._broadcast_kws_status()
             self._frontend.reset_kws_context()
             kws_streams = [spotter.create_stream(), spotter.create_stream()]
             kws_mode = config_store.config.voice.kws_input_mode
@@ -1079,16 +1268,52 @@ class VoiceListener:
             vc.aec_enabled and not aec_active and echo is not None and echo.reference_connected
             and _native_aec_output() and not (speaking or mpv_player.is_playing)
         )
+        plan = self._resolve_kws_plan()
+        configured_word = plan.wake_word
+        configured_engine = plan.engine if plan.ready else ""
+        configured_model = plan.model_path.name if (plan.ready and plan.model_path is not None) else ""
+        enabled_for_kws = bool(vc.enabled and vc.kws_enabled)
+        task_active = self._kws_task is not None and not self._kws_task.done()
+        running = self._kws_running
+        effective_error = self._kws_error or ("" if (not enabled_for_kws or plan.ready) else plan.error)
+        if not enabled_for_kws:
+            kws_state = "stopped"
+        elif running:
+            kws_state = "running"
+        elif effective_error:
+            kws_state = "error"
+        elif task_active:
+            kws_state = "starting"
+        else:
+            kws_state = "stopped"
+        active_word = self._active_wake_word if running else ""
+        active_engine = self._active_kws_engine if running else ""
+        active_model = self._active_kws_model if running else ""
+        active_threshold = self._active_kws_threshold if running else None
         return {
             "listening": self._listening,
             "speaking": speaking,
             "mic_available": HAS_SOUNDDEVICE,
             "sherpa_available": HAS_SHERPA,
+            "onnxruntime_available": HAS_ONNXRUNTIME,
             "kws_enabled": vc.kws_enabled,
-            "kws_model_ready": self._resolve_kws_dir() is not None,
-            "kws_running": self._kws_running,
-            "kws_error": self._kws_error,
-            "wake_word": vc.wake_word,
+            "kws_engine": active_engine if running else configured_engine,
+            "kws_model_ready": plan.ready,
+            "kws_running": running,
+            "kws_starting": kws_state == "starting",
+            "kws_state": kws_state,
+            "kws_error": effective_error,
+            "wake_word": active_word if running else configured_word,
+            "configured_wake_word": configured_word,
+            "configured_kws_engine": configured_engine,
+            "configured_kws_model": configured_model,
+            "configured_kws_threshold": plan.threshold,
+            "active_wake_word": active_word,
+            "active_kws_engine": active_engine,
+            "active_kws_model": active_model,
+            "active_kws_threshold": active_threshold,
+            "mdtc_threshold": vc.mdtc_threshold,
+            "sherpa_threshold": vc.sherpa_threshold,
             "dashscope_host": resolve_dashscope_host(vc),
             "dashscope_model": vc.dashscope_model,
             "asr_configured": bool(vc.dashscope_api_key.strip()),
@@ -1590,4 +1815,5 @@ class VoiceListener:
 
 
 voice_listener = VoiceListener()
+register_kws_plan_resolver(voice_listener._resolve_kws_plan)
 config_store.subscribe(voice_listener.on_config_updated)

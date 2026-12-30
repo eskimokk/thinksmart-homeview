@@ -1704,6 +1704,851 @@ class VoiceCapabilityValidationTests(unittest.TestCase):
                 self.assertEqual(registry.build_tool_schemas(), tools)
                 self.assertEqual(registry.match_fast_path("降低音量"), fast)
 
+    def test_mdtc_kws_spotter_interface_and_noise_rejection(self) -> None:
+        from app.services.kws_engine import (
+            DEFAULT_MDTC_MODEL,
+            FIXED_WAKE_WORD,
+            HAS_ONNXRUNTIME,
+            MdtcKwsSpotter,
+        )
+        from app.services.voice_listener import _decode_kws_streams
+
+        if not (HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.exists()):
+            self.skipTest("onnxruntime or kws_mdtc_xiaomiao.onnx not installed")
+
+        spotter = MdtcKwsSpotter(DEFAULT_MDTC_MODEL, label=FIXED_WAKE_WORD, threshold=0.55, num_threads=1)
+        streams = [spotter.create_stream(), spotter.create_stream()]
+        rng = np.random.default_rng(7)
+        # Feed 2.0 s of quiet room noise + silence in 100 ms blocks (must NOT false-trigger)
+        for _ in range(20):
+            chunk = rng.normal(0.0, 0.002, 1600).astype(np.float32)
+            detected = _decode_kws_streams(spotter, streams, [chunk])
+            self.assertEqual(detected, "")
+
+        # Verify pre-AGC energy & ambient-floor SNR gate suppresses quiet-room floor even if threshold is low
+        quiet_spotter = MdtcKwsSpotter(DEFAULT_MDTC_MODEL, label=FIXED_WAKE_WORD, threshold=0.05, num_threads=1)
+        quiet_stream = quiet_spotter.create_stream()
+        for _ in range(60):
+            # ThinkSmart View typical dead-quiet mic floor (~0.00045 RMS)
+            quiet_chunk = rng.normal(0.0, 0.00045, 1600).astype(np.float32)
+            quiet_stream.accept_waveform(16000, quiet_chunk)
+            if quiet_spotter.is_ready(quiet_stream):
+                quiet_spotter.decode_stream(quiet_stream)
+                self.assertEqual(quiet_spotter.get_result(quiet_stream), "")
+        self.assertFalse(quiet_spotter._speech_energy_ok(quiet_stream))
+        # A genuine far-field speech burst (~0.0035 RMS over 0.00045 floor) passes the gate cleanly
+        speech_chunk = rng.normal(0.0, 0.0035, 1600).astype(np.float32)
+        quiet_stream.accept_waveform(16000, speech_chunk)
+        self.assertTrue(quiet_spotter._speech_energy_ok(quiet_stream))
+
+        # Verify VoiceListener auto-selects mdtc-onnx for the fixed wake word without changing the pipeline
+        orig_cfg = config_store.config.model_copy(deep=True)
+        try:
+            config_store.config.voice = VoiceConfig()
+            listener = VoiceListener()
+            built = listener._build_spotter()
+            self.assertIsInstance(built, MdtcKwsSpotter)
+            status = listener.get_status()
+            self.assertEqual(status["configured_kws_engine"], "mdtc-onnx")
+            self.assertEqual(status["configured_kws_model"], DEFAULT_MDTC_MODEL.name)
+            self.assertAlmostEqual(status["configured_kws_threshold"], 0.55)
+            # Not actively listening yet -> active_* must remain empty
+            self.assertEqual(status["active_kws_engine"], "")
+            self.assertEqual(status["active_wake_word"], "")
+        finally:
+            config_store.config = orig_cfg
+
+    def test_mdtc_default_model_checksum_and_corruption_guard(self) -> None:
+        import tempfile
+        from app.services.kws_engine import (
+            DEFAULT_MDTC_MODEL,
+            DEFAULT_MDTC_MODEL_SHA256,
+            HAS_ONNXRUNTIME,
+            verify_default_mdtc_model,
+        )
+
+        if not (HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.exists()):
+            self.skipTest("onnxruntime or kws_mdtc_xiaomiao.onnx not installed")
+
+        ok, digest = verify_default_mdtc_model(DEFAULT_MDTC_MODEL)
+        self.assertTrue(ok)
+        self.assertEqual(digest, DEFAULT_MDTC_MODEL_SHA256)
+        sha_file = DEFAULT_MDTC_MODEL.with_suffix(".sha256")
+        self.assertTrue(sha_file.is_file())
+        self.assertIn(DEFAULT_MDTC_MODEL_SHA256, sha_file.read_text(encoding="utf-8"))
+
+        orig_cfg = config_store.config.model_copy(deep=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            corrupted = Path(tmpdir) / "kws_mdtc_xiaomiao.onnx"
+            corrupted.write_bytes(b"corrupted-onnx-bytes")
+            missing_sherpa = Path(tmpdir) / "no-sherpa"
+            try:
+                config_store.config.voice = VoiceConfig()
+                listener = VoiceListener()
+                with (
+                    patch("app.services.voice_listener.DEFAULT_MDTC_MODEL", corrupted),
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_sherpa),
+                ):
+                    status = listener.get_status()
+                    self.assertFalse(status["kws_model_ready"])
+                    self.assertIn("SHA-256", status["kws_error"])
+            finally:
+                config_store.config = orig_cfg
+
+    def test_kws_selection_strict_custom_word_and_overrides(self) -> None:
+        import shutil
+        import tempfile
+        from app.services.kws_engine import DEFAULT_MDTC_MODEL, FIXED_WAKE_WORD, FIXED_WAKE_WORD_PINYIN, HAS_ONNXRUNTIME, MdtcKwsSpotter
+
+        orig_cfg = config_store.config.model_copy(deep=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing_dir = tmp / "missing-sherpa"
+            empty_dir = tmp / "empty-sherpa"
+            empty_dir.mkdir()
+            valid_sherpa = tmp / "valid-sherpa"
+            valid_sherpa.mkdir()
+            (valid_sherpa / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+            for pfx in ("encoder", "decoder", "joiner"):
+                (valid_sherpa / f"{pfx}-dummy.int8.onnx").write_bytes(b"x")
+
+            try:
+                listener = VoiceListener()
+
+                # 1) Custom wake word WITHOUT Sherpa dir MUST NOT fall back to fixed 小喵小喵 MDTC model
+                config_store.config.voice = VoiceConfig(wake_word="你好管家", wake_word_pinyin="n ǐ h ǎo g uǎn j iā")
+                with patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_dir):
+                    st = listener.get_status()
+                    self.assertFalse(st["kws_model_ready"])
+                    self.assertEqual(st["configured_wake_word"], "你好管家")
+                    self.assertEqual(st["configured_kws_engine"], "")
+                    self.assertEqual(st["active_wake_word"], "")
+                    self.assertEqual(st["active_kws_engine"], "")
+                    self.assertIn("你好管家", st["kws_error"])
+                    with self.assertRaises(FileNotFoundError):
+                        listener._build_spotter()
+
+                # 2) Custom wake word WITH Sherpa dir + valid pinyin -> selects sherpa-onnx with sherpa_threshold (0.25)
+                with (
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", valid_sherpa),
+                    patch("app.services.voice_listener.HAS_SHERPA", True),
+                ):
+                    st = listener.get_status()
+                    self.assertTrue(st["kws_model_ready"])
+                    self.assertEqual(st["configured_kws_engine"], "sherpa-onnx")
+                    self.assertAlmostEqual(st["configured_kws_threshold"], 0.25)
+
+                    # 2b) Missing pinyin or stale default 小喵小喵 pinyin is rejected cleanly
+                    config_store.config.voice.wake_word_pinyin = ""
+                    st_empty = listener.get_status()
+                    self.assertFalse(st_empty["kws_model_ready"])
+                    self.assertIn("拼音", st_empty["kws_error"])
+
+                    config_store.config.voice.wake_word_pinyin = FIXED_WAKE_WORD_PINYIN
+                    st_stale = listener.get_status()
+                    self.assertFalse(st_stale["kws_model_ready"])
+                    self.assertIn("wake_word_pinyin", st_stale["kws_error"])
+
+                # 3) Custom wake word WITH Sherpa dependency unavailable -> rejected with actionable error
+                config_store.config.voice = VoiceConfig(wake_word="你好管家", wake_word_pinyin="n ǐ h ǎo g uǎn j iā")
+                with (
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", valid_sherpa),
+                    patch("app.services.voice_listener.HAS_SHERPA", False),
+                ):
+                    st = listener.get_status()
+                    self.assertFalse(st["kws_model_ready"])
+                    self.assertIn("sherpa-onnx", st["kws_error"])
+
+                # 4) Default word without onnxruntime falls back to Sherpa (0.25) when Sherpa dir exists, else errors cleanly
+                config_store.config.voice = VoiceConfig(wake_word=FIXED_WAKE_WORD)
+                with (
+                    patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                    patch("app.services.voice_listener.HAS_SHERPA", True),
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", valid_sherpa),
+                ):
+                    st = listener.get_status()
+                    self.assertTrue(st["kws_model_ready"])
+                    self.assertEqual(st["configured_kws_engine"], "sherpa-onnx")
+                    self.assertAlmostEqual(st["configured_kws_threshold"], 0.25)
+                with (
+                    patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_dir),
+                ):
+                    st = listener.get_status()
+                    self.assertFalse(st["kws_model_ready"])
+                    self.assertIn("onnxruntime", st["kws_error"])
+
+                # 5) Explicit override paths (.onnx vs directory)
+                if HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.is_file():
+                    # Built-in fixed .onnx rejected for non-fixed wake word
+                    config_store.config.voice = VoiceConfig(
+                        wake_word="你好管家",
+                        wake_word_pinyin="n ǐ h ǎo g uǎn j iā",
+                        kws_model_dir=str(DEFAULT_MDTC_MODEL),
+                    )
+                    st = listener.get_status()
+                    self.assertFalse(st["kws_model_ready"])
+                    self.assertIn(FIXED_WAKE_WORD, st["kws_error"])
+
+                    # Copied fixed .onnx at another path MUST ALSO be rejected for custom wake words (never relabel fixed model)
+                    copied_onnx = tmp / "custom_guanjia.onnx"
+                    shutil.copy2(DEFAULT_MDTC_MODEL, copied_onnx)
+                    config_store.config.voice = VoiceConfig(
+                        wake_word="你好管家",
+                        wake_word_pinyin="n ǐ h ǎo g uǎn j iā",
+                        mdtc_threshold=0.61,
+                        kws_model_dir=str(copied_onnx),
+                    )
+                    st = listener.get_status()
+                    self.assertFalse(st["kws_model_ready"])
+                    self.assertEqual(st["configured_kws_engine"], "")
+                    self.assertIn(FIXED_WAKE_WORD, st["kws_error"])
+                    with self.assertRaises(FileNotFoundError):
+                        listener._build_spotter()
+
+                    # Explicit .onnx override at another path IS accepted for the fixed wake word 小喵小喵
+                    config_store.config.voice = VoiceConfig(
+                        wake_word=FIXED_WAKE_WORD,
+                        mdtc_threshold=0.61,
+                        kws_model_dir=str(copied_onnx),
+                    )
+                    st = listener.get_status()
+                    self.assertTrue(st["kws_model_ready"])
+                    self.assertEqual(st["configured_kws_engine"], "mdtc-onnx")
+                    self.assertAlmostEqual(st["configured_kws_threshold"], 0.61)
+                    built = listener._build_spotter()
+                    self.assertIsInstance(built, MdtcKwsSpotter)
+                    self.assertEqual(built.label, FIXED_WAKE_WORD)
+
+                # Invalid override directory rejected cleanly
+                config_store.config.voice = VoiceConfig(
+                    wake_word="你好管家",
+                    wake_word_pinyin="n ǐ h ǎo g uǎn j iā",
+                    kws_model_dir=str(empty_dir),
+                )
+                st = listener.get_status()
+                self.assertFalse(st["kws_model_ready"])
+                self.assertIn("无效", st["kws_error"])
+            finally:
+                config_store.config = orig_cfg
+
+    def test_kws_config_switch_clears_active_state_and_recovers(self) -> None:
+        import tempfile
+
+        async def _scenario() -> None:
+            orig_cfg = config_store.config.model_copy(deep=True)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                missing_dir = Path(tmpdir) / "missing-sherpa"
+                try:
+                    config_store.config.voice = VoiceConfig()
+                    listener = VoiceListener()
+                    # Simulate actively listening on fixed 小喵小喵 MDTC
+                    listener._kws_running = True
+                    listener._active_kws_engine = "mdtc-onnx"
+                    listener._active_kws_model = "kws_mdtc_xiaomiao.onnx"
+                    listener._active_wake_word = "小喵小喵"
+                    listener._active_kws_threshold = 0.55
+
+                    st_before = listener.get_status()
+                    self.assertTrue(st_before["kws_running"])
+                    self.assertEqual(st_before["active_wake_word"], "小喵小喵")
+                    self.assertEqual(st_before["active_kws_engine"], "mdtc-onnx")
+
+                    prev = config_store.config.model_copy(deep=True)
+                    config_store.config.voice.wake_word = "你好管家"
+                    config_store.config.voice.wake_word_pinyin = "n ǐ h ǎo g uǎn j iā"
+                    saved = config_store.config.model_copy(deep=True)
+
+                    with (
+                        patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_dir),
+                        patch("app.services.voice_listener.ws_hub.broadcast", new=AsyncMock()),
+                    ):
+                        await listener.on_config_updated(prev, saved)
+                        st_broken = listener.get_status()
+                        self.assertFalse(st_broken["kws_running"])
+                        self.assertFalse(st_broken["kws_model_ready"])
+                        self.assertEqual(st_broken["configured_wake_word"], "你好管家")
+                        self.assertEqual(st_broken["active_wake_word"], "")
+                        self.assertEqual(st_broken["active_kws_engine"], "")
+                        self.assertEqual(st_broken["active_kws_model"], "")
+                        self.assertIsNone(st_broken["active_kws_threshold"])
+                        self.assertIn("你好管家", st_broken["kws_error"])
+
+                        # Switch back to default 小喵小喵 -> recovers plan & launches KWS task
+                        prev2 = saved
+                        config_store.config.voice.wake_word = "小喵小喵"
+                        saved2 = config_store.config.model_copy(deep=True)
+                        with patch.object(listener, "_kws_loop", new=AsyncMock()):
+                            await listener.on_config_updated(prev2, saved2)
+                            if listener._kws_task:
+                                await listener._kws_task
+                            st_rec = listener.get_status()
+                            self.assertTrue(st_rec["kws_model_ready"])
+                            self.assertEqual(st_rec["configured_kws_engine"], "mdtc-onnx")
+                            self.assertEqual(st_rec["kws_error"], "")
+                finally:
+                    config_store.config = orig_cfg
+
+        asyncio.run(_scenario())
+
+    def test_legacy_kws_threshold_migration_and_engine_isolation(self) -> None:
+        import shutil
+        import tempfile
+        import yaml
+        from pydantic import ValidationError
+        from app.config import AppConfig, ConfigStore, migrate_disk_config
+        from app.services.kws_engine import DEFAULT_MDTC_MODEL, FIXED_WAKE_WORD, HAS_ONNXRUNTIME
+
+        # --- Part A: Disk YAML compatibility layer (Finding 1) ---
+        # 1) Legacy Sherpa config (你好小刘 @ 0.25) keeps sherpa=0.25 and default mdtc=0.55
+        cfg_old = AppConfig.model_validate(migrate_disk_config({"voice": {"wake_word": "你好小刘", "kws_threshold": 0.25}}))
+        self.assertAlmostEqual(cfg_old.voice.sherpa_threshold, 0.25)
+        self.assertAlmostEqual(cfg_old.voice.mdtc_threshold, 0.55)
+        self.assertEqual(cfg_old.voice.wake_word_pinyin, "n ǐ h ǎo x iǎo l iú")
+        self.assertNotIn("kws_threshold", cfg_old.model_dump()["voice"])
+
+        # 2) Legacy disk YAML with kws_threshold=0 (legal in 268db80, runtime fallback 0.25) and voice.enabled=False
+        #    MUST load cleanly on startup without losing unrelated settings or existing new fields!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_yaml = Path(tmpdir) / "config.yaml"
+            legacy_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "server": {"port": 9999},
+                        "weather": {"city": "杭州"},
+                        "voice": {
+                            "enabled": False,
+                            "wake_word": "你好小刘",
+                            "kws_threshold": 0,
+                            "dashscope_api_key": "sk-keep-me",
+                        },
+                    },
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+            with patch("app.config.CONFIG_PATH", legacy_yaml):
+                loaded = ConfigStore().config
+            self.assertEqual(loaded.server.port, 9999)
+            self.assertEqual(loaded.weather.city, "杭州")
+            self.assertFalse(loaded.voice.enabled)
+            self.assertEqual(loaded.voice.dashscope_api_key, "sk-keep-me")
+            self.assertEqual(loaded.voice.wake_word, "你好小刘")
+            self.assertEqual(loaded.voice.wake_word_pinyin, "n ǐ h ǎo x iǎo l iú")
+            self.assertAlmostEqual(loaded.voice.sherpa_threshold, 0.25)
+            self.assertAlmostEqual(loaded.voice.mdtc_threshold, 0.55)
+
+            # Out-of-range / invalid legacy disk kws_threshold must preserve existing new fields and never crash startup
+            for bad_disk_val in (0, 0.0, -0.2, 0.01, 1.5, "bad", True):
+                legacy_yaml.write_text(
+                    yaml.safe_dump(
+                        {
+                            "weather": {"city": "南京"},
+                            "voice": {
+                                "enabled": False,
+                                "wake_word": "小喵小喵",
+                                "mdtc_threshold": 0.61,
+                                "sherpa_threshold": 0.29,
+                                "kws_threshold": bad_disk_val,
+                            },
+                        },
+                        allow_unicode=True,
+                    ),
+                    encoding="utf-8",
+                )
+                with patch("app.config.CONFIG_PATH", legacy_yaml):
+                    loaded2 = ConfigStore().config
+                self.assertEqual(loaded2.weather.city, "南京")
+                self.assertAlmostEqual(loaded2.voice.mdtc_threshold, 0.61)
+                self.assertAlmostEqual(loaded2.voice.sherpa_threshold, 0.29)
+
+            # Legacy custom wake word omitting wake_word_pinyin on disk must NOT silently stamp default 小喵小喵 pinyin
+            legacy_yaml.write_text(
+                yaml.safe_dump(
+                    {"voice": {"wake_word": "你好管家", "kws_threshold": 0.18}},
+                    allow_unicode=True,
+                ),
+                encoding="utf-8",
+            )
+            with patch("app.config.CONFIG_PATH", legacy_yaml):
+                loaded_custom = ConfigStore().config
+            self.assertEqual(loaded_custom.voice.wake_word, "你好管家")
+            self.assertEqual(loaded_custom.voice.wake_word_pinyin, "")
+            self.assertAlmostEqual(loaded_custom.voice.sherpa_threshold, 0.18)
+            self.assertAlmostEqual(loaded_custom.voice.mdtc_threshold, 0.55)
+
+        # 3) Conservative disk-only heuristics when wake_word omitted or early MDTC/explicit paths on disk
+        cfg_omitted = AppConfig.model_validate(migrate_disk_config({"voice": {"kws_threshold": 0.25}}))
+        self.assertAlmostEqual(cfg_omitted.voice.sherpa_threshold, 0.25)
+        self.assertAlmostEqual(cfg_omitted.voice.mdtc_threshold, 0.55)
+
+        cfg_mdtc = AppConfig.model_validate(migrate_disk_config({"voice": {"wake_word": "小喵小喵", "kws_threshold": 0.62}}))
+        self.assertAlmostEqual(cfg_mdtc.voice.mdtc_threshold, 0.62)
+        self.assertAlmostEqual(cfg_mdtc.voice.sherpa_threshold, 0.25)
+
+        cfg_onnx = AppConfig.model_validate(migrate_disk_config({"voice": {"kws_model_dir": "/tmp/x.onnx", "kws_threshold": 0.42}}))
+        self.assertAlmostEqual(cfg_onnx.voice.mdtc_threshold, 0.42)
+        self.assertAlmostEqual(cfg_onnx.voice.sherpa_threshold, 0.25)
+        cfg_dir = AppConfig.model_validate(migrate_disk_config({"voice": {"kws_model_dir": "/tmp/sherpa", "kws_threshold": 0.31}}))
+        self.assertAlmostEqual(cfg_dir.voice.sherpa_threshold, 0.31)
+        self.assertAlmostEqual(cfg_dir.voice.mdtc_threshold, 0.55)
+
+        # --- Part B: Live PATCH & PUT routing via unified resolve_kws_plan (Finding 2) ---
+        async def _live_patch_check() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                sherpa_dir = tmp / "sherpa-kws"
+                sherpa_dir.mkdir()
+                (sherpa_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+                for pfx in ("encoder", "decoder", "joiner"):
+                    (sherpa_dir / f"{pfx}-dummy.int8.onnx").write_bytes(b"x")
+                missing_dir = tmp / "missing-sherpa"
+                extra_onnx = tmp / "alt_mdtc.onnx"
+                if DEFAULT_MDTC_MODEL.is_file():
+                    shutil.copy2(DEFAULT_MDTC_MODEL, extra_onnx)
+                else:
+                    extra_onnx.write_bytes(b"fake-onnx")
+
+                with (
+                    patch("app.config.CONFIG_PATH", tmp / "config.yaml"),
+                    patch("app.config.ws_hub.broadcast", new=AsyncMock()),
+                ):
+                    store = ConfigStore()
+                    # Seed non-default sherpa_threshold to prove MDTC patches never clobber it
+                    store.config.voice.sherpa_threshold = 0.19
+
+                    if HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.is_file():
+                        # 1) MDTC active: PATCH 0.30 (< 0.35!) MUST route to mdtc_threshold, NOT sherpa_threshold!
+                        c_30 = await store.patch({"voice": {"kws_threshold": 0.30}})
+                        self.assertAlmostEqual(c_30.voice.mdtc_threshold, 0.30)
+                        self.assertAlmostEqual(c_30.voice.sherpa_threshold, 0.19)
+
+                        # 2) MDTC active: PATCH 0.55 routes to mdtc_threshold, preserves sherpa_threshold=0.19
+                        c_55 = await store.patch({"voice": {"kws_threshold": 0.55}})
+                        self.assertAlmostEqual(c_55.voice.mdtc_threshold, 0.55)
+                        self.assertAlmostEqual(c_55.voice.sherpa_threshold, 0.19)
+
+                        # 3) New-field precedence: explicit mdtc_threshold beats legacy kws_threshold
+                        c_prec = await store.patch({"voice": {"mdtc_threshold": 0.66, "kws_threshold": 0.30}})
+                        self.assertAlmostEqual(c_prec.voice.mdtc_threshold, 0.66)
+                        self.assertAlmostEqual(c_prec.voice.sherpa_threshold, 0.19)
+
+                        # 4) Explicit sherpa_threshold + legacy kws_threshold while MDTC active updates both cleanly
+                        c_both = await store.patch({"voice": {"sherpa_threshold": 0.21, "kws_threshold": 0.44}})
+                        self.assertAlmostEqual(c_both.voice.mdtc_threshold, 0.44)
+                        self.assertAlmostEqual(c_both.voice.sherpa_threshold, 0.21)
+
+                        # 5) Explicit .onnx override routes 0.30 to mdtc_threshold
+                        c_onnx_ov = await store.patch({
+                            "voice": {"wake_word": FIXED_WAKE_WORD, "kws_model_dir": str(extra_onnx), "kws_threshold": 0.30}
+                        })
+                        self.assertAlmostEqual(c_onnx_ov.voice.mdtc_threshold, 0.30)
+                        self.assertAlmostEqual(c_onnx_ov.voice.sherpa_threshold, 0.21)
+                        await store.patch({"voice": {"kws_model_dir": ""}})
+
+                    # 6) Default word in Sherpa fallback (HAS_ONNXRUNTIME=False): PATCH 0.55 MUST route to sherpa_threshold!
+                    with (
+                        patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                        patch("app.services.voice_listener.HAS_SHERPA", True),
+                        patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", sherpa_dir),
+                    ):
+                        store.config.voice.mdtc_threshold = 0.62
+                        c_fb = await store.patch({"voice": {"wake_word": FIXED_WAKE_WORD, "kws_threshold": 0.55}})
+                        self.assertAlmostEqual(c_fb.voice.sherpa_threshold, 0.55)
+                        self.assertAlmostEqual(c_fb.voice.mdtc_threshold, 0.62)
+
+                    # 7) Same-request word change to custom word + valid pinyin routes 0.55 to sherpa_threshold
+                    with (
+                        patch("app.services.voice_listener.HAS_SHERPA", True),
+                        patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", sherpa_dir),
+                    ):
+                        store.config.voice.mdtc_threshold = 0.68
+                        c_word = await store.patch({
+                            "voice": {
+                                "wake_word": "你好管家",
+                                "wake_word_pinyin": "n ǐ h ǎo g uǎn j iā",
+                                "kws_threshold": 0.55,
+                            }
+                        })
+                        self.assertAlmostEqual(c_word.voice.sherpa_threshold, 0.55)
+                        self.assertAlmostEqual(c_word.voice.mdtc_threshold, 0.68)
+
+                        # Same-request explicit Sherpa dir override with fixed word routes 0.48 to sherpa_threshold
+                        c_sdir = await store.patch({
+                            "voice": {
+                                "wake_word": FIXED_WAKE_WORD,
+                                "kws_model_dir": str(sherpa_dir),
+                                "kws_threshold": 0.48,
+                            }
+                        })
+                        self.assertAlmostEqual(c_sdir.voice.sherpa_threshold, 0.48)
+                        self.assertAlmostEqual(c_sdir.voice.mdtc_threshold, 0.68)
+
+                    # 8) No available engine -> legacy kws_threshold MUST fail validation (422), NOT guess an engine;
+                    #    unless BOTH explicit new thresholds are supplied (new fields win).
+                    with (
+                        patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                        patch("app.services.voice_listener.HAS_SHERPA", False),
+                        patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_dir),
+                    ):
+                        await store.patch({"voice": {"wake_word": FIXED_WAKE_WORD, "kws_model_dir": ""}})
+                        with self.assertRaises(ValidationError):
+                            await store.patch({"voice": {"kws_threshold": 0.30}})
+                        # New fields explicitly provided still succeed even when no engine is available
+                        c_new_only = await store.patch({
+                            "voice": {"mdtc_threshold": 0.63, "sherpa_threshold": 0.24, "kws_threshold": 0.30}
+                        })
+                        self.assertAlmostEqual(c_new_only.voice.mdtc_threshold, 0.63)
+                        self.assertAlmostEqual(c_new_only.voice.sherpa_threshold, 0.24)
+
+                    # 9) Strict validation rejects 0, None, bool, strings, out-of-range
+                    for bad_val in (0, 0.0, None, "bad", True, 1.5, 0.01):
+                        with self.assertRaises(ValidationError):
+                            await store.patch({"voice": {"kws_threshold": bad_val}})
+
+        asyncio.run(_live_patch_check())
+
+        # --- Part C: HTTP PATCH & PUT /api/system/config return 422 on invalid / unroutable legacy kws_threshold ---
+        orig_cfg = config_store.config.model_copy(deep=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            missing_dir = tmp / "missing-sherpa"
+            with patch("app.config.CONFIG_PATH", tmp / "config.yaml"):
+                client = TestClient(app)
+                try:
+                    for bad_val in (0, 0.0, None, "bad", True, 1.5, 0.01):
+                        resp = client.patch("/api/system/config", json={"voice": {"kws_threshold": bad_val}})
+                        self.assertEqual(resp.status_code, 422, f"Expected 422 for PATCH kws_threshold={bad_val!r}, got {resp.status_code}")
+                        put_resp = client.put("/api/system/config", json={"voice": {"kws_threshold": bad_val}})
+                        self.assertEqual(put_resp.status_code, 422, f"Expected 422 for PUT kws_threshold={bad_val!r}, got {put_resp.status_code}")
+
+                    # Unroutable live PATCH when no engine is available -> HTTP 422
+                    with (
+                        patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                        patch("app.services.voice_listener.HAS_SHERPA", False),
+                        patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", missing_dir),
+                    ):
+                        resp_no_eng = client.patch("/api/system/config", json={"voice": {"kws_threshold": 0.30}})
+                        self.assertEqual(resp_no_eng.status_code, 422)
+
+                    if HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.is_file():
+                        config_store.config.voice = VoiceConfig(
+                            wake_word=FIXED_WAKE_WORD, mdtc_threshold=0.55, sherpa_threshold=0.18
+                        )
+                        resp_ok = client.patch("/api/system/config", json={"voice": {"kws_threshold": 0.30}})
+                        self.assertEqual(resp_ok.status_code, 200)
+                        body = resp_ok.json()
+                        self.assertAlmostEqual(body["voice"]["mdtc_threshold"], 0.30)
+                        self.assertAlmostEqual(body["voice"]["sherpa_threshold"], 0.18)
+                finally:
+                    config_store.config = orig_cfg
+
+    def test_kws_lifecycle_status_states_and_ws_broadcast(self) -> None:
+        import threading
+        from app.services.kws_engine import DEFAULT_MDTC_MODEL, FIXED_WAKE_WORD, HAS_ONNXRUNTIME
+
+        if not (HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.is_file()):
+            self.skipTest("MDTC runtime model unavailable")
+
+        orig_cfg = config_store.config.model_copy(deep=True)
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def _capture_broadcast(event_type: str, payload: dict[str, Any], **_kwargs: Any) -> None:
+            events.append((event_type, dict(payload)))
+
+        async def _scenario() -> None:
+            try:
+                config_store.config.voice = VoiceConfig(
+                    enabled=True,
+                    kws_enabled=True,
+                    wake_word=FIXED_WAKE_WORD,
+                    mdtc_threshold=0.55,
+                )
+                listener = VoiceListener()
+                entered = threading.Event()
+                release = threading.Event()
+
+                def _slow_build(plan: Any, raw_pinyin: str) -> tuple[Any, Any]:
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return object(), plan
+
+                stream_entered = asyncio.Event()
+                stop_stream = asyncio.Event()
+
+                async def _fake_stream(_spotter: Any, plan: Any = None, generation: int | None = None) -> None:
+                    if listener._is_current_kws_generation(generation or 0) and plan is not None:
+                        listener._publish_active_kws_state(plan)
+                        await listener._broadcast_kws_status()
+                    stream_entered.set()
+                    await stop_stream.wait()
+
+                with (
+                    patch("app.services.voice_listener.HAS_SOUNDDEVICE", True),
+                    patch("app.services.voice_listener.ws_hub.broadcast", side_effect=_capture_broadcast),
+                    patch.object(listener, "_build_spotter_with_plan", side_effect=_slow_build),
+                    patch.object(listener, "_run_kws_stream", side_effect=_fake_stream),
+                ):
+                    await listener.start_kws_daemon()
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2.0))
+
+                    # While model is still loading: kws_state == "starting", active fields remain empty
+                    st_loading = listener.get_status()
+                    self.assertEqual(st_loading["kws_state"], "starting")
+                    self.assertTrue(st_loading["kws_starting"])
+                    self.assertFalse(st_loading["kws_running"])
+                    self.assertEqual(st_loading["active_wake_word"], "")
+                    self.assertEqual(st_loading["configured_wake_word"], FIXED_WAKE_WORD)
+
+                    release.set()
+                    await asyncio.wait_for(stream_entered.wait(), timeout=2.0)
+
+                    # Once stream opens: kws_state == "running", active fields populated
+                    st_running = listener.get_status()
+                    self.assertEqual(st_running["kws_state"], "running")
+                    self.assertFalse(st_running["kws_starting"])
+                    self.assertTrue(st_running["kws_running"])
+                    self.assertEqual(st_running["active_wake_word"], FIXED_WAKE_WORD)
+                    self.assertEqual(st_running["active_kws_engine"], "mdtc-onnx")
+
+                    stop_stream.set()
+                    await listener.stop_kws_daemon()
+                    st_stopped = listener.get_status()
+                    self.assertEqual(st_stopped["kws_state"], "stopped")
+                    self.assertFalse(st_stopped["kws_running"])
+                    self.assertEqual(st_stopped["active_wake_word"], "")
+
+                voice_status_states = [p.get("kws_state") for t, p in events if t == "voice_status"]
+                self.assertIn("starting", voice_status_states)
+                self.assertIn("running", voice_status_states)
+                self.assertIn("stopped", voice_status_states)
+            finally:
+                config_store.config = orig_cfg
+
+        asyncio.run(_scenario())
+
+    def test_fixed_word_sherpa_fallback_uses_fixed_pinyin_not_stale_custom_pinyin(self) -> None:
+        import tempfile
+        from app.services.kws_engine import FIXED_WAKE_WORD, FIXED_WAKE_WORD_PINYIN
+
+        orig_cfg = config_store.config.model_copy(deep=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sherpa_dir = tmp / "sherpa-kws"
+            sherpa_dir.mkdir()
+            (sherpa_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+            for pfx in ("encoder", "decoder", "joiner"):
+                (sherpa_dir / f"{pfx}-dummy.int8.onnx").write_bytes(b"x")
+
+            captured: dict[str, Any] = {}
+
+            class _FakeSherpaSpotter:
+                def __init__(self, **kwargs: Any) -> None:
+                    captured["kwargs"] = kwargs
+                    kw_path = Path(kwargs["keywords_file"])
+                    captured["kw_path"] = kw_path
+                    captured["keywords_text"] = kw_path.read_text(encoding="utf-8")
+
+            try:
+                # Repro: user switched back from "你好管家" to default "小喵小喵" while stale custom pinyin remained,
+                # and onnxruntime is unavailable so default word falls back to sherpa-onnx.
+                config_store.config.voice = VoiceConfig(
+                    wake_word=FIXED_WAKE_WORD,
+                    wake_word_pinyin="n ǐ h ǎo g uǎn j iā",
+                    sherpa_threshold=0.25,
+                )
+                listener = VoiceListener()
+                with (
+                    patch("app.services.voice_listener.HAS_ONNXRUNTIME", False),
+                    patch("app.services.voice_listener.HAS_SHERPA", True),
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", sherpa_dir),
+                    patch("app.services.voice_listener.sherpa_onnx.KeywordSpotter", _FakeSherpaSpotter),
+                ):
+                    spotter = listener._build_spotter()
+                    self.assertIsInstance(spotter, _FakeSherpaSpotter)
+                    self.assertEqual(captured["keywords_text"].strip(), f"{FIXED_WAKE_WORD_PINYIN} @{FIXED_WAKE_WORD}")
+                    self.assertAlmostEqual(captured["kwargs"]["keywords_threshold"], 0.25)
+                    self.assertFalse(captured["kw_path"].exists())
+            finally:
+                config_store.config = orig_cfg
+
+    def test_concurrent_sherpa_builds_use_isolated_keywords_files_and_clean_up(self) -> None:
+        import tempfile
+        import threading
+
+        orig_cfg = config_store.config.model_copy(deep=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sherpa_dir = Path(tmpdir) / "sherpa-kws"
+            sherpa_dir.mkdir()
+            (sherpa_dir / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
+            for pfx in ("encoder", "decoder", "joiner"):
+                (sherpa_dir / f"{pfx}-dummy.int8.onnx").write_bytes(b"x")
+
+            old_entered = threading.Event()
+            new_entered = threading.Event()
+            old_done = threading.Event()
+            seen: dict[str, tuple[Path, str]] = {}
+
+            class _InterleavedSherpaSpotter:
+                def __init__(self, **kwargs: Any) -> None:
+                    kw_path = Path(kwargs["keywords_file"])
+                    content = kw_path.read_text(encoding="utf-8").strip()
+                    if "你好管家" in content:
+                        old_entered.set()
+                        # Wait until new worker has also written its own keywords file
+                        self.assert_ok = new_entered.wait(timeout=3.0)
+                        # Re-read right before construction finishes to prove no cross-overwrite
+                        seen["old"] = (kw_path, kw_path.read_text(encoding="utf-8").strip())
+                        old_done.set()
+                    else:
+                        new_entered.set()
+                        # Wait until old worker has finished & cleaned up before new worker reads its file
+                        self.assert_ok = old_done.wait(timeout=3.0)
+                        seen["new"] = (kw_path, kw_path.read_text(encoding="utf-8").strip())
+
+            try:
+                listener = VoiceListener()
+                with (
+                    patch("app.services.voice_listener.HAS_SHERPA", True),
+                    patch("app.services.voice_listener.DEFAULT_KWS_MODEL_DIR", sherpa_dir),
+                    patch("app.services.voice_listener.sherpa_onnx.KeywordSpotter", _InterleavedSherpaSpotter),
+                ):
+                    config_store.config.voice = VoiceConfig(wake_word="你好管家", wake_word_pinyin="n ǐ h ǎo g uǎn j iā")
+                    old_plan = listener._resolve_kws_plan()
+                    config_store.config.voice = VoiceConfig(wake_word="你好助手", wake_word_pinyin="n ǐ h ǎo zh ù sh ǒu")
+                    new_plan = listener._resolve_kws_plan()
+
+                    errors: list[BaseException] = []
+
+                    def _run(plan: Any, pinyin: str) -> None:
+                        try:
+                            listener._build_spotter_with_plan(plan, pinyin)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    t_old = threading.Thread(target=_run, args=(old_plan, "n ǐ h ǎo g uǎn j iā"))
+                    t_new = threading.Thread(target=_run, args=(new_plan, "n ǐ h ǎo zh ù sh ǒu"))
+                    t_old.start()
+                    self.assertTrue(old_entered.wait(timeout=3.0))
+                    t_new.start()
+                    t_old.join(timeout=5.0)
+                    t_new.join(timeout=5.0)
+
+                    self.assertEqual(errors, [])
+                    self.assertIn("old", seen)
+                    self.assertIn("new", seen)
+                    self.assertNotEqual(seen["old"][0], seen["new"][0])
+                    self.assertEqual(seen["old"][1], "n ǐ h ǎo g uǎn j iā @你好管家")
+                    self.assertEqual(seen["new"][1], "n ǐ h ǎo zh ù sh ǒu @你好助手")
+                    self.assertFalse(seen["old"][0].exists())
+                    self.assertFalse(seen["new"][0].exists())
+            finally:
+                old_entered.set()
+                new_entered.set()
+                old_done.set()
+                config_store.config = orig_cfg
+
+    def test_slow_kws_model_load_cannot_clobber_newer_active_model_on_hot_switch(self) -> None:
+        import shutil
+        import tempfile
+        import threading
+        from contextlib import asynccontextmanager
+        from app.services.kws_engine import DEFAULT_MDTC_MODEL, FIXED_WAKE_WORD, HAS_ONNXRUNTIME
+
+        if not (HAS_ONNXRUNTIME and DEFAULT_MDTC_MODEL.is_file()):
+            self.skipTest("onnxruntime or kws_mdtc_xiaomiao.onnx not installed")
+
+        async def _scenario() -> None:
+            orig_cfg = config_store.config.model_copy(deep=True)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                old_onnx = tmp / "old.onnx"
+                new_onnx = tmp / "new.onnx"
+                shutil.copy2(DEFAULT_MDTC_MODEL, old_onnx)
+                shutil.copy2(DEFAULT_MDTC_MODEL, new_onnx)
+
+                old_started = threading.Event()
+                release_old = threading.Event()
+                old_finished = threading.Event()
+
+                class _FakeSpotter:
+                    def __init__(self, model_path: Path, **_kwargs: Any) -> None:
+                        self.name = Path(model_path).name
+                        if self.name == "old.onnx":
+                            old_started.set()
+                            release_old.wait(timeout=5.0)
+                            old_finished.set()
+
+                    def create_stream(self) -> object:
+                        return object()
+
+                    def reset_stream(self, _st: object) -> None:
+                        pass
+
+                @asynccontextmanager
+                async def _fake_open_stream(**_kwargs: Any):
+                    yield object()
+
+                try:
+                    listener = VoiceListener()
+                    config_store.config.voice = VoiceConfig(
+                        wake_word=FIXED_WAKE_WORD,
+                        kws_model_dir=str(old_onnx),
+                        mdtc_threshold=0.55,
+                    )
+
+                    with (
+                        patch("app.services.voice_listener.HAS_SOUNDDEVICE", True),
+                        patch("app.services.voice_listener.MdtcKwsSpotter", _FakeSpotter),
+                        patch("app.services.voice_listener._select_capture_device", new=AsyncMock(return_value=(None, 2, False))),
+                        patch("app.services.voice_listener._open_input_stream", side_effect=_fake_open_stream),
+                        patch("app.services.voice_listener.hardware_service.ensure_builtin_microphone", new=AsyncMock()),
+                        patch("app.services.voice_listener.ws_hub.broadcast", new=AsyncMock()),
+                    ):
+                        await listener.start_kws_daemon()
+                        self.assertTrue(
+                            await asyncio.to_thread(old_started.wait, 3.0),
+                            "old.onnx worker thread never started",
+                        )
+
+                        # Stop old task while old.onnx thread is still blocked, then switch to new.onnx
+                        await listener.stop_kws_daemon()
+                        config_store.config.voice.kws_model_dir = str(new_onnx)
+                        config_store.config.voice.mdtc_threshold = 0.62
+                        await listener.start_kws_daemon()
+
+                        # Wait until new.onnx opens capture and publishes active state
+                        for _ in range(100):
+                            if listener.get_status()["kws_running"]:
+                                break
+                            await asyncio.sleep(0.02)
+
+                        st_new = listener.get_status()
+                        self.assertTrue(st_new["kws_running"])
+                        self.assertEqual(st_new["active_kws_model"], "new.onnx")
+                        self.assertEqual(st_new["active_kws_engine"], "mdtc-onnx")
+                        self.assertEqual(st_new["active_wake_word"], FIXED_WAKE_WORD)
+                        self.assertAlmostEqual(st_new["active_kws_threshold"], 0.62)
+
+                        # Release blocked old.onnx worker thread and verify active state never regresses
+                        release_old.set()
+                        self.assertTrue(await asyncio.to_thread(old_finished.wait, 3.0))
+                        await asyncio.sleep(0.08)
+
+                        st_after = listener.get_status()
+                        self.assertTrue(st_after["kws_running"])
+                        self.assertEqual(st_after["active_kws_model"], "new.onnx")
+                        self.assertEqual(st_after["active_kws_engine"], "mdtc-onnx")
+                        self.assertEqual(st_after["active_wake_word"], FIXED_WAKE_WORD)
+                        self.assertAlmostEqual(st_after["active_kws_threshold"], 0.62)
+
+                        await listener.stop_kws_daemon()
+                finally:
+                    release_old.set()
+                    config_store.config = orig_cfg
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { Check, ChevronRight } from "lucide-vue-next";
-import { apiGet, apiPost, type AppConfig } from "../../api/client";
+import { apiGet, apiPost, type AppConfig, type VoiceStatus } from "../../api/client";
 import AppleSwitch from "../AppleSwitch.vue";
 import { useAppStore } from "../../stores/app";
+import {
+  createVoiceStatusController,
+  deriveVoiceStatusPresentation,
+  normalizeWakeWord,
+} from "../../utils/voiceStatusSync";
 
 const props = defineProps<{ draft: AppConfig }>();
 const emit = defineEmits<{ (e: "notify", msg: string): void }>();
@@ -24,28 +29,31 @@ const kwsInputModes: Array<{ value: "mono" | "dual_channel" | "broadside"; label
 
 const regeneratingKind = ref<"" | "wake" | "asr">("");
 
-const voiceStatus = ref<{
-  kws_running: boolean;
-  kws_model_ready: boolean;
-  kws_error: string;
-  wake_word: string;
-  audio_frontend?: {
-    input_channels: number;
-    beamforming_active: boolean;
-    locked_doa_deg: number;
-    enc_model_ready: boolean;
-    enc_active: boolean;
-    vad_backend: string;
-    kws_input_mode: string;
-    aec_enabled?: boolean;
-    aec_active?: boolean;
-    aec_standby?: boolean;
-    barge_in_enabled: boolean;
-    barge_in_active?: boolean;
-    quiet_barge_in_active?: boolean;
-    barge_in_suppressed_reason?: string;
-  };
-} | null>(null);
+const voiceStatus = computed(() => store.voiceStatus);
+const pollExhausted = ref(false);
+const lastPollFailed = ref(false);
+
+const statusPresentation = computed(() =>
+  deriveVoiceStatusPresentation(voiceStatus.value, store.config.voice, {
+    pollExhausted: pollExhausted.value,
+    lastPollFailed: lastPollFailed.value,
+  }),
+);
+
+const kwsToggleHint = computed(() => {
+  const draftWord = normalizeWakeWord(props.draft.voice.wake_word);
+  const pres = statusPresentation.value;
+  if (!pres) return `目标唤醒词「${draftWord}」`;
+  if (pres.phase === "running" && pres.activeWakeWord) {
+    return draftWord !== pres.activeWakeWord
+      ? `当前生效「${pres.activeWakeWord}」，保存后切换至「${draftWord}」`
+      : `当前可说「${pres.activeWakeWord}」随时唤醒`;
+  }
+  if (pres.phase === "starting") {
+    return `正在切换唤醒引擎至「${pres.configuredWakeWord}」…`;
+  }
+  return `目标唤醒词「${draftWord}」（当前未监听）`;
+});
 
 const aecStatusLabel = computed(() => {
   const status = voiceStatus.value?.audio_frontend;
@@ -66,18 +74,45 @@ const voiceCapabilities = ref<
   }>
 >([]);
 
-async function refreshVoiceStatus() {
-  try {
-    const [st, caps] = await Promise.all([
-      apiGet<NonNullable<typeof voiceStatus.value>>("/api/voice/status"),
-      apiGet<{ capabilities: typeof voiceCapabilities.value }>("/api/voice/capabilities"),
-    ]);
-    voiceStatus.value = st;
-    voiceCapabilities.value = caps.capabilities || [];
-  } catch {
-    voiceStatus.value = null;
+let capsAbort: AbortController | null = null;
+let capsGen = 0;
+
+function abortCapabilities() {
+  capsGen += 1;
+  if (capsAbort) {
+    capsAbort.abort();
+    capsAbort = null;
   }
 }
+
+async function refreshCapabilities() {
+  const reqGen = ++capsGen;
+  if (capsAbort) capsAbort.abort();
+  const controller = new AbortController();
+  capsAbort = controller;
+  try {
+    const caps = await apiGet<{ capabilities: typeof voiceCapabilities.value }>("/api/voice/capabilities", {
+      signal: controller.signal,
+    });
+    if (reqGen !== capsGen || controller.signal.aborted) return;
+    if (capsAbort === controller) capsAbort = null;
+    voiceCapabilities.value = caps.capabilities || [];
+  } catch {
+    if (capsAbort === controller) capsAbort = null;
+  }
+}
+
+const statusController = createVoiceStatusController({
+  fetchStatus: (signal) => apiGet<VoiceStatus>("/api/voice/status", { signal }),
+  getVoiceConfig: () => store.config.voice,
+  onStatus: (st) => {
+    store.applyVoiceStatus(st, "controller");
+  },
+  onStateChange: (state) => {
+    pollExhausted.value = state.pollExhausted;
+    lastPollFailed.value = state.lastPollFailed;
+  },
+});
 
 async function regenerateAck(kind: "wake" | "asr") {
   regeneratingKind.value = kind;
@@ -112,12 +147,44 @@ async function regenerateAck(kind: "wake" | "asr") {
   }
 }
 
-let needsRefresh = false;
-onMounted(() => void refreshVoiceStatus());
-onDeactivated(() => { needsRefresh = true; });
+let lastReconciledConfigVersion = store.voiceConfigVersion;
+watch(
+  () => store.voiceStatusExternalSeq,
+  () => {
+    if (!statusController.getState().active || !store.voiceStatus) return;
+    const resetAttempts = store.voiceConfigVersion !== lastReconciledConfigVersion;
+    lastReconciledConfigVersion = store.voiceConfigVersion;
+    statusController.reconcileExternalStatus(store.voiceStatus, { resetAttempts });
+  },
+);
+
+function enterSection() {
+  void statusController.activate(store.voiceStatus);
+  void refreshCapabilities();
+}
+
+function leaveSection() {
+  statusController.deactivate();
+  abortCapabilities();
+}
+
+let wasDeactivated = false;
+onMounted(() => {
+  wasDeactivated = false;
+  enterSection();
+});
+onDeactivated(() => {
+  wasDeactivated = true;
+  leaveSection();
+});
 onActivated(() => {
-  if (needsRefresh) void refreshVoiceStatus();
-  needsRefresh = false;
+  if (wasDeactivated) {
+    wasDeactivated = false;
+    enterSection();
+  }
+});
+onUnmounted(() => {
+  leaveSection();
 });
 </script>
 
@@ -128,17 +195,11 @@ onActivated(() => {
       <div class="flex flex-wrap items-center justify-between gap-2 px-1">
         <h3 class="text-xs font-semibold tracking-wide text-[var(--text-muted)]">基本开关</h3>
         <span
-          v-if="voiceStatus"
+          v-if="statusPresentation"
           class="surface-group inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs text-[var(--text-secondary)]"
         >
-          <span class="h-2 w-2 rounded-full" :class="voiceStatus.kws_running ? 'bg-[var(--signal-positive)]' : 'bg-[var(--signal-warning)]'" />
-          <span>
-            {{
-              voiceStatus.kws_running
-                ? `唤醒监听中 · ${voiceStatus.wake_word}`
-                : voiceStatus.kws_error || "唤醒未运行"
-            }}
-          </span>
+          <span class="h-2 w-2 rounded-full" :class="statusPresentation.dotClass" />
+          <span>{{ statusPresentation.pillText }}</span>
         </span>
       </div>
 
@@ -153,7 +214,7 @@ onActivated(() => {
         <div class="flex min-h-[58px] items-center justify-between gap-4 px-4 py-3">
           <div>
             <p class="font-medium text-[var(--text-primary)]">常驻免动手唤醒</p>
-            <p class="text-xs text-[var(--text-muted)]">说「{{ draft.voice.wake_word }}」即可随时唤醒</p>
+            <p class="text-xs text-[var(--text-muted)]">{{ kwsToggleHint }}</p>
           </div>
           <AppleSwitch v-model="draft.voice.kws_enabled" label="常驻免动手唤醒" />
         </div>
@@ -279,10 +340,10 @@ onActivated(() => {
             />
           </label>
           <label class="space-y-1">
-            <span class="text-xs text-[var(--text-secondary)]">唤醒词显示名</span>
+            <span class="text-xs text-[var(--text-secondary)]">唤醒词（默认「小喵小喵」走专用 MDTC 模型）</span>
             <input
               v-model="draft.voice.wake_word"
-              placeholder="你好小刘"
+              placeholder="小喵小喵"
               class="surface-field h-11 w-full rounded-xl px-3.5 text-sm text-[var(--text-primary)] outline-none"
             />
           </label>
@@ -324,7 +385,13 @@ onActivated(() => {
       </summary>
 
       <div class="mt-3.5 space-y-4 border-t border-[var(--separator)] pt-3.5">
-        <div v-if="voiceStatus?.audio_frontend" class="flex flex-wrap gap-1.5 text-xs">
+        <div v-if="voiceStatus?.audio_frontend && statusPresentation" class="flex flex-wrap gap-1.5 text-xs">
+          <span class="surface-field rounded-full px-2.5 py-1 text-[var(--accent-text)]">
+            KWS: {{ statusPresentation.engineBadge }}
+          </span>
+          <span v-if="statusPresentation.modelBadge" class="surface-field rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
+            {{ statusPresentation.modelBadge }}
+          </span>
           <span class="surface-field rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
             {{ voiceStatus.audio_frontend.input_channels }}ch 采音
           </span>
@@ -380,12 +447,34 @@ onActivated(() => {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
           <label class="space-y-1">
-            <span class="text-xs text-[var(--text-secondary)]">唤醒词声调拼音</span>
+            <span class="text-xs text-[var(--text-secondary)]">MDTC 阈值（小喵小喵，默认 0.55）</span>
+            <input
+              v-model.number="draft.voice.mdtc_threshold"
+              type="number"
+              min="0.05"
+              max="0.99"
+              step="0.05"
+              class="surface-field h-10 w-full rounded-xl px-3 font-mono text-xs text-[var(--text-primary)] outline-none"
+            />
+          </label>
+          <label class="space-y-1">
+            <span class="text-xs text-[var(--text-secondary)]">Sherpa 阈值（自定义词，默认 0.25）</span>
+            <input
+              v-model.number="draft.voice.sherpa_threshold"
+              type="number"
+              min="0.05"
+              max="0.99"
+              step="0.05"
+              class="surface-field h-10 w-full rounded-xl px-3 font-mono text-xs text-[var(--text-primary)] outline-none"
+            />
+          </label>
+          <label class="space-y-1">
+            <span class="text-xs text-[var(--text-secondary)]">自定义拼音（非小喵小喵时）</span>
             <input
               v-model="draft.voice.wake_word_pinyin"
-              placeholder="n ǐ h ǎo x iǎo l iú"
+              placeholder="x iǎo m iāo x iǎo m iāo"
               class="surface-field h-10 w-full rounded-xl px-3 font-mono text-xs text-[var(--text-primary)] outline-none"
             />
           </label>

@@ -21,6 +21,7 @@ import HalftoneGlow from "../components/HalftoneGlow.vue";
 import VinylDisc from "../components/VinylDisc.vue";
 import PhotoFrameCanvas from "../components/PhotoFrameCanvas.vue";
 import { useAppStore } from "../stores/app";
+import { deriveStandbyVoiceHint } from "../utils/voiceStatusSync";
 
 const store = useAppStore();
 const showForecast = ref(false);
@@ -54,6 +55,9 @@ const dateStr = computed(() => {
   return `${datePart} ${weekday}`;
 });
 
+const standbyVoiceHint = computed(() =>
+  deriveStandbyVoiceHint(store.voiceStatus, store.config.voice),
+);
 const showHaPanel = computed(() => store.haEnabled && store.haEntities.length > 0);
 const hasTomorrow = computed(() => Boolean(store.weather?.tomorrow));
 const halftoneTone = computed<"light" | "day">(() => (store.resolvedTheme === "day" ? "day" : "light"));
@@ -287,7 +291,7 @@ watch(
           </div>
         </div>
         <div v-else class="truncate text-xs text-[var(--text-muted)]">
-          说 “{{ store.config.voice.wake_word }}” 或点击语音球发起控制
+          {{ standbyVoiceHint }}
         </div>
       </footer>
     </div>

@@ -133,7 +133,7 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
 | 模块 | 对照结果 |
 | --- | --- |
 | **AEC** | 在 ThinkSmart View 上用 SpeexDSP 对比 160、224、240、256、320 ms，覆盖直达、混响、30/75/120 ms 参考错位及双讲。240 ms 对比 320 ms 的处理耗时中位数为 12.32 对 15.00 ms/块。12 个分组的稳态回声衰减差为 −0.40 至 +0.89 dB，双讲近端增益约 0.91–0.95。 |
-| **本地唤醒** | 16 个阳性、204 个负例回放中，左麦、双麦独立、双麦混合各检出 8、9、8 个阳性，误触 6、11、8 个负例。多数误触来自近音词。单路阈值 0.18–0.35 扫描及双路尾随空白帧扫描收益有限，默认使用左麦、阈值 0.25、分数 1.5。 |
+| **本地唤醒** | 默认采用专用流式因果 **MDTC ONNX**（545 KiB，`mdtc-v3-quiet-guard`，随仓库追踪 `backend/models/kws_mdtc_xiaomiao.onnx` 与 `.sha256`，单线程 `onnxruntime` + 宽动态因果 AGC + 预 AGC 滚动能量/5 s 动态底噪信噪比触发门限，固定唤醒词「小喵小喵」，独立默认阈值 `mdtc_threshold=0.55`、5 帧均值平滑；保留与 `sherpa-onnx` 同构 5 接口，未改动采音/AEC/DOA/VAD 链路）。自定义其他唤醒词严格使用 `sherpa-onnx`（独立默认阈值 `sherpa_threshold=0.25`，旧单字段 `kws_threshold` 按引擎语义兼容迁移），缺失匹配模型或拼音时直接停用并输出可恢复诊断，绝不静默沿用「小喵小喵」权重。**历史验证集生产预处理回放（参与过检查点选择，非严格盲测）**：在 142 正 / 242 负未见音色合成验证集上，MDTC v3（`0.55`）命中 **131/142**（近场 29/32、远场 29/32、音乐 30/32、连读 20/22、跨引擎 23/24），近音负例 **6/122**、常见中文负例 **0/90**、噪声负例 **0/30**；30 分钟真机 1×/2×/3× 放大安静底噪压力回放 **0 误触发**（原始神经网络峰值 `0.22–0.28`，叠加能量门限后 1× 安静底噪为 `0.000`）；同批语料 `sherpa-onnx` 在 `0.25` 命中 **57/142**（混用 `0.55` 仅 **2/142**）。6 条真机实录与 40 s 房间负例已参与微调选参，不视作盲测；独立未见真人录音与长时（多小时/24h）误触验收记为待完成，可通过 `tools/kws_train/eval_blind_production.py --mode blind` 执行。 |
 | **AGC** | ASR 保留最大增益 16×、噪声地板 0.0006、attack/release 0.65/0.45。将增益上限减到 12×会让保留样本的起点 P90 多 100 ms，升到 20×会增加噪声误检。 |
 | **VAD** | 将人声确认时长由 100 ms 调到 64 ms。保留子集上起点 P50 从 300 ms 到 200 ms，P90 从 400 ms 到 300 ms，检出均为 103/104，噪声误检均为 9/36。 |
 | **双麦阵列** | 在独立噪声的离轴保留样本上，GCC-PHAT 加入对齐相关性后，普通电平角度误差 P90 从 35.0° 到 8.9°，弱语音从 65.0° 到 35.0°。30 个纯独立噪声样本的非零方向锁定由 7 个降至 0 个。保留 256 点 STFT、相干后滤波最小增益 0.25 和指数 0.6。 |
@@ -163,7 +163,7 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
 - ConfigStore、mpv 音乐状态与网易云登录会话共用 `app/utils/fs.py` 的 `flush + fsync + os.replace` 原子替换。配置写入按提交顺序完成，提交后在写锁外带 15s 超时隔离按序通知订阅者。REST 与 WS 共用 `_config_epoch` 和 `_config_revision`，客户端用它们拒绝迟到的旧配置，启动时取得配置后再刷新 HA 与天气。版本元数据只用于传输，不写入 YAML。亮度拖动预览只更新背光，确认后持久化；生产环境默认关闭通配 CORS（仅 `THINKSMART_DEV_CORS=1` 开放本地 Vite 跨域），`/assets` 静态资源附带 `Cache-Control: immutable`。
 - mpv 限制 `--demuxer-max-bytes=16MiB --demuxer-max-back-bytes=4MiB` 保护 2 GB 内存；闲置 `stop()` 不额外拉起进程；IPC 断开重建按 writer 身份加锁隔离；连续跳过无音源曲目封顶 12 首。
 - 网易云会话由 pyncm 恢复并在断电重启路由器晚就绪时按需懒重试；天气服务命中 10 分钟新鲜内存缓存与 24 小时地理编码缓存；Home Assistant 故障时不覆写既有实体缓存。
-- WebSocket 最多连接 32 个客户端，分别使用单写入任务与最多 32 条待发送消息，关机时主动排空关闭。合并同轮收音/思考的增量和播放进度。重连用 HTTP 补设备状态，用首个 `voice_sync` 消息同步同一进程的语音状态。WS `ui` 导航仅作用于本机 Kiosk 且切页自动收起全屏黑胶弹层。
+- WebSocket 最多连接 32 个客户端，分别使用单写入任务与最多 32 条待发送消息，关机时主动排空关闭。合并同轮收音/思考的增量、`voice_status` 状态切换事件和播放进度。重连用 HTTP 补设备状态，用首个 `voice_sync` 消息同步同一进程的语音状态。WS `ui` 导航仅作用于本机 Kiosk 且切页自动收起全屏黑胶弹层。
 - 前端优化适配 Adreno 506 与 2 GB 内存：`HalftoneGlow` 预编码为 SVG Data URI 精灵（1 个节点替代 113 个 `<circle>`）、`VinylDisc` 阴影移至静止外环、进度条统一 `transform: scaleX()`、`SiriAuroraRibbon` 在 `done` 态停帧且着色器去 `pow()`、仅在设置页/网络异常时轮询 `/api/system/info`、息屏暂停时钟重算、移除冗余 `<KeepAlive>` 释放相框解码位图与隐藏设置页 DOM。全站零 CSS `blur()`、`backdrop-filter` 和 `drop-shadow()`。
 
 ---
@@ -180,6 +180,7 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
   * `POST /api/system/brightness` 接收 `{ "percent": 40, "preview": true }`。`preview` 默认 `false`，开启时只即时预览，拖动结束后提交普通请求保存。关机和重启接口报告系统是否受理请求。语音、Wi-Fi 连接、音频切换及音乐播放请求在前端使用各自的等待上限。
 * **WebSocket 广播事件（`/ws`，局域网非本机启用 `lan_pin` 时支持 `/ws?pin=<PIN>`，未鉴权连接自动对 `config` 中的密钥与 PIN 脱敏）**：
   * `voice` 包含阶段、文本、回复、操作结果及轮次身份。后端进程生成 `turn_epoch`，实际接受的语音轮次含单调 `turn_id`，本地请求可传 `client_turn_id` 用于首帧前关联和撤销。停止与 HTTP 回包沿用身份，前端忽略旧轮、已关闭轮次和同轮倒退事件。
+  * `voice_status` 在常驻唤醒进入切换（`starting`）、监听就绪（`running`）、失败（`error`）或停用（`stopped`）时推送最新 `/api/voice/status` 快照（合并覆盖），驱动设置页与待机提示收敛，避免将配置态误展示为活跃运行态。
   * `voice_sync` 随新连接发送，包含当前语音状态或空闲状态，以及进程 epoch。尚未绑定服务端轮次的本地请求忽略其他轮次的历史完成和空闲快照。结果因保留时间到期转为空闲时，快照包含原轮次及 `result_expired`，同轮次的固定回复继续显示。
   * `music`：`{"is_playing", "track", "position", "duration", "queue", "queue_index", "stream_url", ...}`
   * `screen`：`{"screen_on", "brightness"}`
@@ -197,5 +198,5 @@ backend/voice_capabilities.yaml (唯一事实源，校验成功后整份热加�
 | :--- | :---: | :--- |
 | **M1 — 底座与 Apple 风横屏 UI** | ✅ 已完成 | Vue 3 + FastAPI 同源托管、Apple 风格双主题、9 分栏独立设置页、Open-Meteo 天气与常用城市即时切换、WebSocket 同步。 |
 | **M2 — 网易云与智能家居闭环** | ✅ 已完成 | 网易云主界面 + 全屏黑胶唱盘与同步歌词、矢量二维码登录与会话持久化、蓝牙音箱/音频输出 API 与 UI、HA 桥接。 |
-| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | `sherpa-onnx` 本地唤醒「你好小刘」、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 流式 TTS、`voice_capabilities.yaml` 驱动语音工具与本地快捷规则。 |
+| **M3 — 全语音闭环与元数据 SSOT** | ✅ 已完成 | 专用流式 MDTC ONNX 本地唤醒「小喵小喵」（545 KB，支持回退 `sherpa-onnx` 自定义词）、固定应答「我在哦」+ 沉默「叮」提示音、阿里云百炼业务空间双协议流式 ASR（`fun-asr-realtime` & `qwen3-asr-flash-realtime`）、百炼 `qwen3-tts-flash` SSE 流式 TTS、`voice_capabilities.yaml` 驱动语音工具与本地快捷规则。 |
 | **M4 — ThinkSmart View 真机上机、性能硬化与 24×7 稳定运行** | ✅ 已完成 | 真机已完成 `rickx/ubuntu-thinksmart` 精简部署、1 GB zram + 纯内存 `journald`/tmpfs 零日志写盘、`greetd+sway+WebKitGTK 6.0` GPU 渲染与触控单路径防双击、VCNL4200 接近亮屏/自动调光、WirePlumber 0.4 S16LE + 事件驱动 `pactl subscribe` + 单声道 SpeexDSP AEC 与流式 TTS 真机联调验证。 |

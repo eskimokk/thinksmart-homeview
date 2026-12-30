@@ -45,7 +45,7 @@
   * 矢量二维码扫码登录与本地会话持久化，支持每日推荐、私人 FM、雷达歌单、红心收藏（全端同步）、列表/单曲/随机洗牌队列与自动跳过无音源曲目。
   * 沉浸式**全屏旋转黑胶唱盘与同步滚动歌词**（支持点击歌词跳转进度）；真机基于 `mpv` 常驻 IPC 播放（限额 16 MiB 缓冲），支持语音唤醒自动压低音量（Audio Ducking）及一键/语音切换**本机扬声器 / 蓝牙 A2DP 音箱**。
 * **远场双麦语音助手 & 元数据唯一事实源（SSOT）**：
-  * 常驻轻量 `sherpa-onnx` 中文唤醒模型（默认 **「你好小刘」**），叠加单声道 SpeexDSP 软件回声消除（AEC）、512 点分帧 GCC-PHAT 波束成形、可选 GTCRN 降噪与 Silero VAD；唤醒并行预连百炼 ASR，并经 `pw-cat` SSE 管道流式播报 `qwen3-tts-flash` 回复。
+  * 常驻轻量专用流式因果 **MDTC ONNX 中文唤醒模型**（仅 **545 KB**，默认固定唤醒词 **「小喵小喵」**，内置宽动态因果 AGC 适配 3–5 米远场弱语音；自定义其他词时自动回退 `sherpa-onnx`），叠加单声道 SpeexDSP 软件回声消除（AEC）、512 点分帧 GCC-PHAT 波束成形、可选 GTCRN 降噪与 Silero VAD；唤醒并行预连百炼 ASR，并经 `pw-cat` SSE 管道流式播报 `qwen3-tts-flash` 回复。
   * 全站所有语音能力与快捷规则统一声明在 [`backend/voice_capabilities.yaml`](./backend/voice_capabilities.yaml)（26 项能力）。
 * **面向 8 GB eMMC 的零日志写盘与纯内存缓存设计**：
   * 系统 `journald` 默认 `Storage=volatile`（纯内存 16 MB）、`uvicorn --no-access-log`、`/tmp` 挂载 `192 MB tmpfs`，WebKit HTTP 缓存、相册缩略图、流式 TTS 音频及运行态缓存全部驻留内存或 `tmpfs`，音乐播放状态采用 10 秒防抖合并写盘；需要排查故障时可在「设置 → 系统与电源」临时开启**调试日志写入本地存储**（上限 4 MB 轮转，默认关闭，支持一键清空）。
@@ -191,21 +191,21 @@ flowchart LR
 
 即使手头没有 ThinkSmart View，也可以在电脑上直接运行完整前后端；未安装 `mpv` 时前端会自动切换至浏览器 `<audio>` 回退播放。
 
-#### 1. 准备 Python 后端环境（推荐 Python 3.12 / 3.13）
+#### 1. 准备 Python 后端环境（推荐 Python 3.12 / 3.13，以下步骤均在仓库根目录执行）
 ```bash
-cd backend
-python3.13 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[music,voice]"
+python3.13 -m venv backend/.venv
+backend/.venv/bin/pip install -e "./backend[music,voice]"
 ```
 
-#### 2. 下载本地语音模型（KWS 唤醒 + GTCRN 降噪 + Silero VAD）
+#### 2. 校验默认唤醒权重并下载降噪 / VAD 模型（可选下载自定义词模型）
 ```bash
 mkdir -p backend/models
-# 1) 中文唤醒词模型（~31 MB 压缩包，仅需 int8 ONNX）
-curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2" -o /tmp/kws-model.tar.bz2
-tar -xjf /tmp/kws-model.tar.bz2 -C backend/models
-rm -f /tmp/kws-model.tar.bz2
+# 1) 默认固定唤醒词「小喵小喵」专用 MDTC ONNX 模型（~545 KiB，版本 mdtc-v3-quiet-guard）与校验值已随仓库追踪自带，校验完整性：
+(cd backend/models && (sha256sum -c kws_mdtc_xiaomiao.sha256 2>/dev/null || shasum -a 256 -c kws_mdtc_xiaomiao.sha256))
+
+#    若需在设置页自定义其他中文唤醒词，再按需下载 sherpa-onnx 通用拼音 KWS 模型（~31 MB）：
+# curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2" -o /tmp/kws-model.tar.bz2
+# tar -xjf /tmp/kws-model.tar.bz2 -C backend/models && rm -f /tmp/kws-model.tar.bz2
 
 # 2) 流式神经背景降噪模型 GTCRN（~523 KB，5 米远场 ASR 降噪）
 curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx" -o backend/models/gtcrn_simple.onnx
@@ -214,12 +214,10 @@ curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhanc
 curl -fSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" -o backend/models/silero_vad.onnx
 ```
 
-#### 3. 构建前端并启动同源服务
+#### 3. 构建前端并启动同源服务（仍在仓库根目录执行）
 ```bash
-cd frontend
-npm install
-npm run build
-cd ..
+npm --prefix frontend install
+npm --prefix frontend run build
 
 backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8765
 ```
@@ -243,9 +241,9 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 >    * SSH 凭据（用户/IP/密码或密钥）；
 >    * 若为首次全新部署，是否允许在 Kiosk 验收通过后执行 `purge-kde-safe.sh` 卸载 KDE/SDDM 并执行 `sudo systemctl reboot`；若是增量更新，仅同步变更并重启服务。
 > 2. **按“开发机预备 → 真机零 GitHub 同步 → 分阶段激活”执行**：
->    * **本地开发机准备**：在本地执行 `npm --prefix frontend run build` 构建静态产物，按 `DEPLOY.md` 准备好离线 `pyncm` Wheel 与精简 `backend/models/`（仅保留 int8 ONNX 模型），**不要在设备端安装 Node.js 或拉取 GitHub**。
+>    * **本地开发机准备**：在本地执行 `npm --prefix frontend run build` 构建静态产物，按 `DEPLOY.md` 准备好离线 `pyncm` Wheel，校验随仓库自带的 `backend/models/kws_mdtc_xiaomiao.onnx`（`kws_mdtc_xiaomiao.sha256`）并备齐 `gtcrn_simple.onnx` / `silero_vad.onnx`，**不要在设备端安装 Node.js、不要拉取 GitHub，也严禁同步 `tools/` 训练目录**。
 >    * **真机系统底座（首次部署）**：先检查 `df -h /` 空间，按 `DEPLOY.md` 禁用 KDE Neon `plasmon.sources`、切换国内 `apt` 源、配置 1 GB `zram` 与**纯内存 `journald`**（`Storage=volatile` / `RuntimeMaxUse=16M`，删除 `/var/log/journal`），再安装运行时依赖。
->    * **安全同步至 `/home/ubuntu/thinksmart-desktop/`**：使用 `rsync` 同步 `backend/`、`frontend/dist/`、`deploy/`（增量更新务必保留设备上的 `backend/config.yaml`、`.netease_session`、`.music_state.json`、`photos/`、`models/`、`.venv/`）。
+>    * **安全同步至 `/home/ubuntu/thinksmart-desktop/`**：按 `DEPLOY.md` 使用 `rsync`（必须带 `--exclude 'tools/'`）同步源码、`frontend/dist/`、`deploy/` 与精简 `backend/models/`（增量更新务必保留设备上的 `backend/config.yaml`、`.netease_session`、`.music_state.json`、`photos/`、`.venv/`，并在设备 `.venv` 补装 `onnxruntime>=1.19.0`）。
 >    * **安装依赖与激活 Kiosk**：设备端创建 `.venv` 并安装依赖；依次执行 `bash deploy/scripts/apply-device-config.sh --prepare-only` → `bash deploy/scripts/activate-kiosk.sh`，确认 Sway、Kiosk 窗口、触摸屏与按键全部就绪后再按用户授权执行 `purge-kde-safe.sh` 与冷重启。
 > 3. **硬性安全红线（严禁违反）**：
 >    * **严禁**升级/覆盖 `rickx` 定制内核模块或重新启用 `plasmon.sources`（会导致声卡/Wi-Fi 失效或 PipeWire 与 WirePlumber 冲突变 `auto_null`）。
@@ -256,7 +254,7 @@ backend/.venv/bin/uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8
 > 4. **部署后强制验收（全部实测通过后再向用户汇报）**：
 >    * `GET http://127.0.0.1:8765/api/health` 返回 `{"status":"ok","spa_ready":true}`，首页引用的 `assets/index-*.js` / `.css` 与本地最新构建完全一致；
 >    * 检查 `thinksmart-kiosk.py` 的 `/proc/<pid>/environ`，确认处于 GPU 渲染模式（`THINKSMART_KIOSK_RENDERER=gpu`、`GSK_RENDERER=ngl`）；
->    * `GET http://127.0.0.1:8765/api/voice/status` 确认 `kws_running=true`、`aec_active=true`、`capture_queue_drops=0`；
+>    * `GET http://127.0.0.1:8765/api/voice/status` 确认 `kws_running=true`、`active_kws_engine=mdtc-onnx`、`active_wake_word=小喵小喵`、`aec_active=true`、`capture_queue_drops=0`；
 >    * 确认 `/var/log/journal` 不存在、`GET /api/system/debug-log` 返回 `enabled: false`、`/tmp` 为 `tmpfs`，并运行 `bash deploy/scripts/m0-smoke-test.sh` 汇报磁盘与内存余量。
 
 ---
@@ -335,22 +333,27 @@ thinksmart-homeview/
 │   ├── pyproject.toml                     # 基础依赖含 NumPy/Pillow，music / voice / hardware 可选组
 │   ├── config.example.yaml                # 默认配置模板（首次保存配置时生成 config.yaml）
 │   ├── voice_capabilities.yaml            # 语音交互元数据唯一事实源（热加载，26 项能力）
+│   ├── models/
+│   │   ├── kws_mdtc_xiaomiao.onnx         # 随仓库追踪的默认「小喵小喵」MDTC 唤醒模型（545 KiB，mdtc-v3-quiet-guard）
+│   │   └── kws_mdtc_xiaomiao.sha256       # 默认 MDTC 权重 SHA-256 校验文件
 │   ├── assets/
 │   │   ├── wake_ack.wav                   # 唤醒后零延迟固定应答音频（「我在哦」）
 │   │   ├── asr_ack.wav                    # ASR 识别到有效内容后固定应答音频（「我看看！」）
 │   │   └── dismiss_chime.wav              # 沉默/误唤醒轻柔结束提示音（「叮」）
 │   ├── tests/
-│   │   ├── test_farfield_voice_pipeline.py # 远场双麦前端、打断状态机、Pre-roll 与配置同步单测
+│   │   ├── test_farfield_voice_pipeline.py # 远场双麦前端、MDTC/Sherpa KWS 计划、打断状态机与配置迁移单测
+│   │   ├── test_realtime_contracts.py     # 实时语音交接、流式 TTS 与播放取消契约测试
 │   │   └── test_device_reliability.py     # 硬件、音频路由、状态持久化、Wi-Fi 与部署回归测试
 │   └── app/
 │       ├── main.py                        # FastAPI 入口、lifespan、/ws 与前端 SPA 同源托管
 │       ├── auth.py                        # Loopback 检测与可选局域网 X-ThinkSmart-Pin 鉴权
-│       ├── config.py                      # Pydantic 配置模型、原子 PATCH 合并与订阅广播
+│       ├── config.py                      # Pydantic 配置模型、磁盘旧配置兼容层、原子 PATCH 与订阅广播
 │       ├── http_client.py                 # 全局循环感知的共享 httpx.AsyncClient 连接池
-│       ├── ws_hub.py                      # WebSocket 实时事件广播中心
+│       ├── ws_hub.py                      # WebSocket 实时事件广播中心（含 voice_status / voice_sync 合并）
 │       ├── utils/                         # fs.py（原子写盘）/ process.py（命令与 IP）/ debug_log.py（可选 4 MB 调试日志）
 │       ├── routers/                       # system / weather / photos / ha / music / voice 路由
 │       └── services/
+│           ├── kws_engine.py              # 流式因果 MDTC 唤醒引擎、SHA-256 校验、静默门限与统一 KWS 计划
 │           ├── audio_frontend.py          # 双麦远场声学前端（GCC-PHAT/波束/相干后滤波/AGC/GTCRN/Silero VAD）
 │           ├── voice_capture.py           # 提示声到指令采音的队列与时间边界
 │           ├── echo_cancellation.py       # 独立 parec 扬声器 monitor 订阅与 SpeexDSP 软件 AEC
@@ -370,17 +373,18 @@ thinksmart-homeview/
 │           └── ha_client.py               # 可选 Home Assistant REST 桥接（并发拉取 + TTL 缓存）
 ├── frontend/                              # Vue 3 + TypeScript + Vite + Tailwind CSS v4 + Pinia
 │   ├── package.json / vite.config.ts / tsconfig.json
-│   ├── scripts/                           # 4 个前端 Node 回归测试脚本（touch / voice-turn / aurora / voice-pcm）
+│   ├── scripts/                           # 5 个前端 Node 回归测试脚本（touch / voice-turn / voice-status-sync / aurora / voice-pcm）
 │   └── src/
 │       ├── api/client.ts                  # 同源 REST (GET/POST/PATCH/DELETE/Upload) / WS 客户端
 │       ├── stores/                        # app.ts（系统底座/WS） / music.ts（播放与歌单） / photos.ts（相框相册）
 │       ├── composables/usePlayerControls.ts # 音乐底栏与黑胶页共享进度、模式与时长格式化
-│       ├── utils/                         # ambientPalette / browserAudio / coverThumbnail / touchTapRecovery / voicePcm
+│       ├── utils/                         # ambientPalette / browserAudio / coverThumbnail / touchTapRecovery / voicePcm / voiceStatusSync
 │       ├── components/                    # AmbientCoverBackdrop / AppleSwitch / HalftoneGlow / NavRail / PhotoFrameCanvas / SiriAuroraRibbon / VinylDisc / VinylPlayerModal / VoiceOverlay / VolumeHud / NetEaseQrPanel / SleepShield / TouchKeyboard
 │       │   ├── music/                     # AudioOutputPicker / MusicTrackList / MusicDock 子组件
 │       │   └── settings/                  # 9 个 Apple Grouped List 独立设置分栏子组件
 │       ├── views/                         # StandbyView / MusicView / SettingsView（增量脏分栏 PATCH 壳层）
 │       └── data/musicPreview.ts           # 离线演示曲目与 LRC 歌词解析器
+├── tools/kws_train/                       # 本地离线 MDTC 训练、验证回放与独立盲测脚本（部署时通过 --exclude 'tools/' 排除）
 └── deploy/                                # ThinkSmart View 真机部署模板（已真机验证）
     ├── greetd/config.toml                 # tty1 自动登录拉起 launch-sway.sh
     ├── sway/config                        # DSI-1 270° 横屏、触控坐标映射与物理音量键联动
@@ -426,7 +430,7 @@ thinksmart-homeview/
 | [backend/voice_capabilities.yaml](./backend/voice_capabilities.yaml) | 语音交互能力唯一事实源（25 项能力 Schema 与本地短路规则） |
 | [.agents/rules/project-sync-rules.md](./.agents/rules/project-sync-rules.md) | 文档与语音元数据强制同步工程规范 |
 
-> **敏感文件与离线产物不入库**：`backend/config.yaml`（含 API Key / HA Token）、`backend/.netease_session`（网易云登录态）、`backend/models/`、`backend/photos/`、`backend/.music_state.json` 与 `backend/vendor/` 均已纳入 `.gitignore`。
+> **敏感文件与离线产物不入库**：`backend/config.yaml`（含 API Key / HA Token）、`backend/.netease_session`（网易云登录态）、`backend/models/*`（除随仓库追踪的默认 `kws_mdtc_xiaomiao.onnx` 与 `kws_mdtc_xiaomiao.sha256` 外）、`backend/photos/`、`backend/.music_state.json`、`backend/vendor/` 与 `tools/kws_train/{.venv,data,runs}/` 均已纳入 `.gitignore`；真机部署时严格通过 `--exclude 'tools/'` 防止训练目录上机。
 
 ---
 

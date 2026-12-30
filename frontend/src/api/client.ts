@@ -32,7 +32,8 @@ export interface AppConfig {
     kws_enabled: boolean;
     wake_word: string;
     wake_word_pinyin: string;
-    kws_threshold: number;
+    mdtc_threshold: number;
+    sherpa_threshold: number;
     kws_input_mode: "dual_channel" | "mono" | "broadside";
     aec_enabled: boolean;
     beamforming_enabled: boolean;
@@ -117,6 +118,48 @@ export interface HaEntity {
   entity_id: string;
   state: string;
   name: string;
+}
+
+export interface VoiceStatus {
+  listening?: boolean;
+  speaking?: boolean;
+  mic_available?: boolean;
+  sherpa_available?: boolean;
+  onnxruntime_available?: boolean;
+  kws_enabled?: boolean;
+  kws_running: boolean;
+  kws_starting?: boolean;
+  kws_state?: "running" | "starting" | "error" | "stopped";
+  kws_engine?: string;
+  kws_model_ready?: boolean;
+  kws_error?: string;
+  wake_word: string;
+  configured_wake_word?: string;
+  configured_kws_engine?: string;
+  configured_kws_model?: string;
+  configured_kws_threshold?: number;
+  active_wake_word?: string;
+  active_kws_engine?: string;
+  active_kws_model?: string;
+  active_kws_threshold?: number | null;
+  mdtc_threshold?: number;
+  sherpa_threshold?: number;
+  audio_frontend?: {
+    input_channels: number;
+    beamforming_active: boolean;
+    locked_doa_deg: number;
+    enc_model_ready: boolean;
+    enc_active: boolean;
+    vad_backend: string;
+    kws_input_mode: string;
+    aec_enabled?: boolean;
+    aec_active?: boolean;
+    aec_standby?: boolean;
+    barge_in_enabled: boolean;
+    barge_in_active?: boolean;
+    quiet_barge_in_active?: boolean;
+    barge_in_suppressed_reason?: string;
+  };
 }
 
 export interface VoiceState {
@@ -248,15 +291,32 @@ const POST_TIMEOUTS: Record<string, number> = {
   "/api/voice/asr-ack/regenerate": 65000,
 };
 
-async function fetchJson<T>(path: string, init: RequestInit, timeoutMs: number): Promise<T> {
+async function fetchJson<T>(
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const onExternalAbort = () =>
+    controller.abort(externalSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+  if (externalSignal?.aborted) {
+    onExternalAbort();
+  } else {
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     const resp = await fetch(path, { ...init, signal: controller.signal });
     if (!resp.ok) throw await responseError(resp, init.method || "GET", path);
     return await resp.json() as T;
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
+      if (externalSignal?.aborted && !timedOut) throw err;
       throw new Error(init.method === "GET"
         ? "请求超时，请检查网络连接"
         : "等待设备响应超时，请确认操作结果后再重试");
@@ -264,6 +324,7 @@ async function fetchJson<T>(path: string, init: RequestInit, timeoutMs: number):
     throw err;
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -272,6 +333,7 @@ async function request<T>(
   path: string,
   body?: unknown,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<T> {
   return fetchJson<T>(
     path,
@@ -282,6 +344,7 @@ async function request<T>(
       body: body !== undefined ? JSON.stringify(body) : undefined,
     },
     timeoutMs,
+    signal,
   );
 }
 
@@ -306,7 +369,8 @@ async function responseError(resp: Response, method: string, path: string): Prom
   }
 }
 
-export const apiGet = <T>(path: string) => request<T>("GET", path);
+export const apiGet = <T>(path: string, options?: { signal?: AbortSignal }) =>
+  request<T>("GET", path, undefined, DEFAULT_TIMEOUT_MS, options?.signal);
 export const apiPost = <T>(path: string, body?: unknown) => request<T>("POST", path, body, POST_TIMEOUTS[path]);
 export const apiPatch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
 export const apiDelete = <T>(path: string) => request<T>("DELETE", path);

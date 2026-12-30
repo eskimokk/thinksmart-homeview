@@ -14,7 +14,7 @@
 | 系统软件包（`apt`） | `ports.ubuntu.com`（海外慢） | 切换清华 `ubuntu-ports` 国内源（适配 Ubuntu 24.04 `ubuntu.sources`） |
 | 网易云音乐库 `pyncm` | `git+https://github.com/zixing131/pyncm.git` | **Mac 本地打包纯 Python `.whl`（34 KB，`py3-none-any` 跨架构）同步上机**，本地安装，依赖走清华 PyPI |
 | 其余 Python 依赖（FastAPI、`sherpa-onnx`、`numpy` 等） | `pypi.org` | `pip` 全局切清华 PyPI 镜像（含全部 ARM64 `aarch64` 预编译 wheel） |
-| 语音 ONNX 模型（KWS / GTCRN / Silero VAD） | `github.com/k2-fsa/sherpa-onnx/releases` | **直接从 Mac 的 `backend/models/` 精简同步**（排除 25 MB 未用的 fp32 模型，仅同步 ~6 MB） |
+| 语音 ONNX 模型（MDTC KWS / GTCRN / Silero VAD） | `github.com/k2-fsa/sherpa-onnx/releases` | **默认固定词模型 `kws_mdtc_xiaomiao.onnx`（545 KiB，`mdtc-v3-quiet-guard`）与 `.sha256` 随仓库追踪自带**；其余大权重从 Mac 的 `backend/models/` 精简同步（排除 `tools/` 训练树与 25 MB 未用 fp32 权重） |
 | 前端 Vue 3 SPA | `npmjs.org` + 设备端编译慢 | **Mac 端 `npm run build` 构建后直接同步 `frontend/dist/`**（当前约 110 kB JS + 15 kB CSS，gzip） |
 
 ---
@@ -56,15 +56,18 @@ print('已生成离线包:', out, out.stat().st_size, 'bytes')
 > pip wheel --no-deps "git+https://github.com/zixing131/pyncm.git" -w backend/vendor
 > ```
 
-### 3. 检查本地语音模型齐全
+### 3. 检查本地语音模型齐全与校验值
 ```bash
-ls -lh backend/models/gtcrn_simple.onnx \
-       backend/models/silero_vad.onnx \
-       backend/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt
+ls -lh backend/models/kws_mdtc_xiaomiao.onnx \
+       backend/models/kws_mdtc_xiaomiao.sha256 \
+       backend/models/gtcrn_simple.onnx \
+       backend/models/silero_vad.onnx
+(cd backend/models && shasum -a 256 -c kws_mdtc_xiaomiao.sha256)
 ```
-> 若某台全新 Mac 上尚未下载模型且无法直连 GitHub，可从国内镜像下载后放入 `backend/models/`：
-> * **HuggingFace 国内镜像**：将 `https://huggingface.co/...` 替换为 `https://hf-mirror.com/...` 搜索 `csukuangfj/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`、`gtcrn_simple.onnx`、`silero_vad.onnx`；
-> * **ModelScope 魔搭**：搜索 `k2-fsa` 官方仓库下载对应 ONNX 模型。
+> * 默认固定唤醒词「小喵小喵」权重 `backend/models/kws_mdtc_xiaomiao.onnx`（545 KiB，`mdtc-v3-quiet-guard`）与校验文件 `kws_mdtc_xiaomiao.sha256` 已随仓库追踪，**干净 `git clone` 无需额外下载**。
+> * 若某台全新 Mac 上尚未下载降噪/VAD（或自定义词所需的 `sherpa-onnx` 通用唤醒模型）且无法直连 GitHub，可从国内镜像下载后放入 `backend/models/`：
+>   * **HuggingFace 国内镜像**：将 `https://huggingface.co/...` 替换为 `https://hf-mirror.com/...` 搜索 `gtcrn_simple.onnx`、`silero_vad.onnx`（自定义唤醒词再按需下载 `csukuangfj/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01`）；
+>   * **ModelScope 魔搭**：搜索 `k2-fsa` 官方仓库下载对应 ONNX 模型。
 
 ---
 
@@ -156,10 +159,12 @@ balooctl6 disable 2>/dev/null || balooctl disable 2>/dev/null || true
 export THINKSMART_IP=172.16.42.1
 
 # 1. 同步项目源码、预构建前端 frontend/dist、离线包 backend/vendor 与 deploy 模板
+#    注意：必须排除 tools/（本地训练虚拟环境、数据集与真机实录不带入 8 GB eMMC）
 chmod +x deploy/kiosk/launch-sway.sh deploy/kiosk/launch-kiosk.py deploy/kiosk/thinksmart-kiosk.py
 rsync -avz --delay-updates --delete-delay \
   --exclude '.git/' \
   --exclude 'docs/' \
+  --exclude 'tools/' \
   --exclude 'backend/.venv/' \
   --exclude 'backend/models/' \
   --exclude 'backend/logs/' \
@@ -177,10 +182,11 @@ rsync -avz --delay-updates --delete-delay \
 # 首次部署补齐默认应答音频；更新时保留设备端已生成音频
 rsync -av --ignore-existing backend/assets/wake_ack.wav backend/assets/asr_ack.wav ubuntu@${THINKSMART_IP}:/home/ubuntu/thinksmart-desktop/backend/assets/
 
-# 2. 精简同步语音模型（跳过 25 MB 未使用的 fp32 权重与 test_wavs，仅同步 ~6 MB 核心模型）
+# 2. 精简同步运行时语音模型（包含 545 KiB 默认 MDTC 权重与 .sha256，跳过未用 fp32 权重与 test_wavs）
 rsync -avz \
   --exclude 'test_wavs/' \
   --exclude '*-64.onnx' \
+  --exclude 'thinksmart_keywords.txt' \
   --exclude '.DS_Store' \
   ./backend/models/ ubuntu@${THINKSMART_IP}:/home/ubuntu/thinksmart-desktop/backend/models/
 ```
@@ -216,24 +222,26 @@ pip install --upgrade pip setuptools wheel
 pip install ./vendor/pyncm-*.whl
 
 # 5. 安装项目本体 + 语音/硬件依赖 + segno（注意：不写 music 组，避开 pyproject.toml 里的 github URL）
+#    若是从旧版本增量升级到 MDTC 唤醒引擎，在已有 .venv 中同样执行此行以补装 onnxruntime>=1.19.0
 pip install -e ".[voice,hardware]" "segno>=1.6.1"
 
 # 6. 清理 pip 缓存节省 eMMC 空间
 pip cache purge
 ```
 
-### 依赖导入一键自检
+### 依赖导入与默认唤醒权重校验自检
 ```bash
+(cd /home/ubuntu/thinksmart-desktop/backend/models && sha256sum -c kws_mdtc_xiaomiao.sha256)
 /home/ubuntu/thinksmart-desktop/backend/.venv/bin/python -c "
 import fastapi, uvicorn, httpx, pydantic, yaml, websockets, PIL
-import pyncm, segno, sounddevice, numpy, sherpa_onnx, smbus2
+import pyncm, segno, sounddevice, numpy, sherpa_onnx, onnxruntime, smbus2
 assert hasattr(sherpa_onnx, 'OnlineSpeechDenoiser'), 'sherpa-onnx 版本过旧，需 >=1.12.0'
 assert hasattr(sherpa_onnx, 'VoiceActivityDetector')
 assert hasattr(sherpa_onnx, 'KeywordSpotter')
-print('ALL PYTHON DEPENDENCIES OK! sherpa-onnx =', sherpa_onnx.__version__)
+print('ALL PYTHON DEPENDENCIES OK! sherpa-onnx =', sherpa_onnx.__version__, 'onnxruntime =', onnxruntime.__version__)
 "
 ```
-看到 `ALL PYTHON DEPENDENCIES OK!` 即说明后端依赖已全部就位。
+看到 `kws_mdtc_xiaomiao.onnx: OK` 与 `ALL PYTHON DEPENDENCIES OK!` 即说明后端依赖与默认权重均已就位。
 
 > **极端无公网兜底方案（若目标机连清华 PyPI 也无法访问）**：
 > 在 Mac 上一次性下载所有 Linux ARM64 离线 wheel 到 `backend/vendor/wheels/` 后再 `rsync` 上机：
@@ -246,7 +254,7 @@ print('ALL PYTHON DEPENDENCIES OK! sherpa-onnx =', sherpa_onnx.__version__)
 >   --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \
 >   --python-version 3.12 --only-binary=:all: \
 >   fastapi "uvicorn[standard]" httpx pydantic pyyaml python-multipart websockets \
->   pillow segno sounddevice numpy "sherpa-onnx>=1.12.0" smbus2 \
+>   pillow segno sounddevice numpy "sherpa-onnx>=1.12.0" "onnxruntime>=1.19.0" smbus2 \
 >   requests pycryptodome mutagen colorama coloredlogs setuptools wheel
 > ```
 > 同步到真机后离线安装：
@@ -305,7 +313,7 @@ curl -s http://127.0.0.1:8765/api/voice/status | python3 -m json.tool
 ```
 确认以下关键字段均为预期值：
 * `"spa_ready": true`
-* `"kws_running": true`（唤醒词 `"你好小刘"`）
+* `"kws_running": true`、`"active_kws_engine": "mdtc-onnx"`、`"active_wake_word": "小喵小喵"`、`"active_kws_model": "kws_mdtc_xiaomiao.onnx"`（若切换自定义词，需核对 `active_wake_word` 与 `configured_wake_word` 一致）
 * `"audio_frontend.input_channels": 2`
 * `"audio_frontend.beamforming_active": true`
 * `audio_frontend.enc_enabled` 应与设备配置一致。未启用 ENC 时 `enc_active: false` 是正常状态；GTCRN 启用且模型加载成功才会报告 active。样例配置默认启用，A53 低负载配置可关闭。

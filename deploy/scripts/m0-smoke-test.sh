@@ -126,6 +126,32 @@ if [ -f "$HOME/.config/systemd/user/tas5782m-preinit.service" ]; then
     echo "OK: tas5782m-preinit.service uses silent S16LE warmup"
   fi
 fi
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+MDTC_MODEL="$REPO_ROOT/backend/models/kws_mdtc_xiaomiao.onnx"
+MDTC_SHA="$REPO_ROOT/backend/models/kws_mdtc_xiaomiao.sha256"
+if [ -f "$MDTC_MODEL" ] && [ -f "$MDTC_SHA" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    SHA_OK=$( (cd "$REPO_ROOT/backend/models" && sha256sum -c "$(basename "$MDTC_SHA")" >/dev/null 2>&1) && echo 1 || echo 0 )
+  elif command -v shasum >/dev/null 2>&1; then
+    SHA_OK=$( (cd "$REPO_ROOT/backend/models" && shasum -a 256 -c "$(basename "$MDTC_SHA")" >/dev/null 2>&1) && echo 1 || echo 0 )
+  else
+    SHA_OK=0
+  fi
+  if [ "$SHA_OK" = "1" ]; then
+    echo "OK: default MDTC wake-word model verified (kws_mdtc_xiaomiao.onnx)"
+  else
+    echo "WARN: default MDTC wake-word model SHA-256 mismatch ($MDTC_MODEL)"
+  fi
+else
+  echo "WARN: default MDTC wake-word model missing ($MDTC_MODEL)"
+fi
+if [ -x "$REPO_ROOT/backend/.venv/bin/python" ]; then
+  if "$REPO_ROOT/backend/.venv/bin/python" -c "import onnxruntime" >/dev/null 2>&1; then
+    echo "OK: onnxruntime available in backend/.venv"
+  else
+    echo "WARN: onnxruntime missing in backend/.venv (install with: pip install 'onnxruntime>=1.19.0')"
+  fi
+fi
 
 echo ""
 echo "=== 5. Bluetooth & Wi-Fi 5GHz Coexistence Check ==="

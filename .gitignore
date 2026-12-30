@@ -1,5 +1,7 @@
 backend/.venv/
-backend/models/
+backend/models/*
+!backend/models/kws_mdtc_xiaomiao.onnx
+!backend/models/kws_mdtc_xiaomiao.sha256
 backend/vendor/
 backend/config.yaml
 backend/photos/
@@ -11,3 +13,7 @@ backend/**/__pycache__/
 frontend/node_modules/
 frontend/dist/
 .DS_Store
+tools/kws_train/.venv/
+tools/kws_train/data/
+tools/kws_train/runs/
+tools/kws_train/**/__pycache__/

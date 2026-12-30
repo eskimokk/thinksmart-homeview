@@ -14,6 +14,7 @@ import {
   type SystemInfo,
   type VoiceCommandResult,
   type VoiceState,
+  type VoiceStatus,
   type WeatherState,
 } from "../api/client";
 import { useMusicStore } from "./music";
@@ -62,9 +63,10 @@ const DEFAULT_CONFIG: AppConfig = {
   voice: {
     enabled: true,
     kws_enabled: true,
-    wake_word: "你好小刘",
-    wake_word_pinyin: "n ǐ h ǎo x iǎo l iú",
-    kws_threshold: 0.25,
+    wake_word: "小喵小喵",
+    wake_word_pinyin: "x iǎo m iāo x iǎo m iāo",
+    mdtc_threshold: 0.55,
+    sherpa_threshold: 0.25,
     kws_input_mode: "mono",
     aec_enabled: true,
     beamforming_enabled: true,
@@ -111,6 +113,9 @@ export const useAppStore = defineStore("app", () => {
   const voicePinned = ref<boolean>(false);
   const voiceManualListenSeq = ref<number>(0);
   const voice = ref<VoiceState>({ visible: false, state: "idle", text: "", reply: "", actions: [] });
+  const voiceStatus = ref<VoiceStatus | null>(null);
+  const voiceConfigVersion = ref<number>(0);
+  const voiceStatusExternalSeq = ref<number>(0);
   const volumeHud = ref<{ visible: boolean; volume: number; muted: boolean }>({
     visible: false,
     volume: 65,
@@ -251,8 +256,62 @@ export const useAppStore = defineStore("app", () => {
   let configRevision = -1;
   const retiredConfigEpochs = new Set<string>();
   let haRequestGeneration = 0;
+  let voiceStatusGeneration = 0;
+  let voiceStatusAbort: AbortController | null = null;
 
-  function applyConfig(snapshot: ConfigSnapshot, refreshDependencies = true) {
+  function applyVoiceStatus(status: VoiceStatus, source: "controller" | "ws" = "ws") {
+    if (source === "ws") {
+      voiceStatusGeneration += 1;
+      if (voiceStatusAbort) {
+        voiceStatusAbort.abort();
+        voiceStatusAbort = null;
+      }
+      voiceStatus.value = status;
+      voiceStatusExternalSeq.value += 1;
+      return;
+    }
+    voiceStatus.value = status;
+  }
+
+  async function refreshVoiceStatus(externalSignal?: AbortSignal): Promise<VoiceStatus | null> {
+    const reqGen = ++voiceStatusGeneration;
+    if (voiceStatusAbort) {
+      voiceStatusAbort.abort();
+      voiceStatusAbort = null;
+    }
+    const controller = new AbortController();
+    voiceStatusAbort = controller;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal?.aborted) {
+      controller.abort();
+    } else {
+      externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    try {
+      const status = await apiGet<VoiceStatus>("/api/voice/status", { signal: controller.signal });
+      if (reqGen !== voiceStatusGeneration || controller.signal.aborted) {
+        return null;
+      }
+      if (voiceStatusAbort === controller) voiceStatusAbort = null;
+      voiceStatus.value = status;
+      voiceStatusExternalSeq.value += 1;
+      return status;
+    } catch (err) {
+      if (voiceStatusAbort === controller) voiceStatusAbort = null;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return null;
+      }
+      return null;
+    } finally {
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  function applyConfig(
+    snapshot: ConfigSnapshot,
+    refreshDependencies = true,
+    options?: { skipVoiceStatusAutoRefresh?: boolean },
+  ) {
     const { _config_epoch: epoch, _config_revision: revision, ...next } = snapshot;
     if (epoch && typeof revision === "number") {
       if (retiredConfigEpochs.has(epoch)) return;
@@ -269,9 +328,18 @@ export const useAppStore = defineStore("app", () => {
 
     const weatherChanged = JSON.stringify(config.value.weather) !== JSON.stringify(next.weather);
     const haChanged = JSON.stringify(config.value.home_assistant) !== JSON.stringify(next.home_assistant);
+    const voiceChanged =
+      JSON.stringify(config.value.voice) !== JSON.stringify(next.voice) ||
+      config.value.music.audio_device !== next.music.audio_device;
     config.value = next;
+    if (voiceChanged) {
+      voiceConfigVersion.value += 1;
+    }
     if (refreshDependencies && weatherChanged) void refreshWeather();
     if (refreshDependencies && haChanged) void refreshHa();
+    if (refreshDependencies && voiceChanged && !options?.skipVoiceStatusAutoRefresh) {
+      void refreshVoiceStatus();
+    }
   }
 
   async function refreshConfig(refreshDependencies = true) {
@@ -296,7 +364,12 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function patchConfig(partial: DeepPartial<AppConfig>) {
-    applyConfig(await apiPatch<ConfigSnapshot>("/api/system/config", partial));
+    const touchesVoice = partial.voice !== undefined || partial.music?.audio_device !== undefined;
+    const saved = await apiPatch<ConfigSnapshot>("/api/system/config", partial);
+    applyConfig(saved, true, { skipVoiceStatusAutoRefresh: touchesVoice });
+    if (touchesVoice) {
+      await refreshVoiceStatus();
+    }
   }
 
   async function setThemeMode(mode: "ambient" | "auto_day_night") {
@@ -794,7 +867,7 @@ export const useAppStore = defineStore("app", () => {
     if (ts - lastHydrationStarted < 1000) return;
     lastHydrationStarted = ts;
     void Promise.all([
-      refreshConfig(false).then(() => Promise.all([refreshWeather(), refreshHa()])),
+      refreshConfig(false).then(() => Promise.all([refreshWeather(), refreshHa(), refreshVoiceStatus()])),
       refreshSystemInfo(),
       musicStore.refreshMusic(),
       photoStore.refreshPhotos(),
@@ -860,6 +933,8 @@ export const useAppStore = defineStore("app", () => {
             setVoiceState({ ...p, state: p.state || "done" }, { source: "ws" });
           } else if (msg.type === "voice_sync") {
             syncVoiceSnapshot(msg.payload as Partial<VoiceState>);
+          } else if (msg.type === "voice_status") {
+            applyVoiceStatus(msg.payload as unknown as VoiceStatus, "ws");
           } else if (msg.type === "config") {
             applyConfig(msg.payload as unknown as ConfigSnapshot);
           } else if (msg.type === "volume") {
@@ -947,6 +1022,11 @@ export const useAppStore = defineStore("app", () => {
   function stopLifecycle() {
     lifecycleRunning = false;
     weatherRequestGeneration += 1;
+    voiceStatusGeneration += 1;
+    if (voiceStatusAbort) {
+      voiceStatusAbort.abort();
+      voiceStatusAbort = null;
+    }
     if (clockTimer !== null) window.clearInterval(clockTimer);
     if (weatherTimer !== null) window.clearInterval(weatherTimer);
     clearWeatherRetryTimer();
@@ -979,6 +1059,9 @@ export const useAppStore = defineStore("app", () => {
     voiceManualListenSeq,
     pauseVoiceAutoHide,
     voice,
+    voiceStatus,
+    voiceConfigVersion,
+    voiceStatusExternalSeq,
     volumeHud,
     isDaytime,
     resolvedTheme,
@@ -1006,6 +1089,8 @@ export const useAppStore = defineStore("app", () => {
     reconnectWebSocket,
     refreshConfig,
     refreshAudioSinks,
+    refreshVoiceStatus,
+    applyVoiceStatus,
     patchConfig,
     setThemeMode,
     toggleThemeMode,

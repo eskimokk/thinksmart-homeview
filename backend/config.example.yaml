@@ -45,9 +45,10 @@ music:
 voice:
   enabled: true
   kws_enabled: true
-  wake_word: "你好小刘"
-  wake_word_pinyin: "n ǐ h ǎo x iǎo l iú"
-  kws_threshold: 0.25
+  wake_word: "小喵小喵"
+  wake_word_pinyin: "x iǎo m iāo x iǎo m iāo"
+  mdtc_threshold: 0.55 # MDTC 专用模型阈值（「小喵小喵」或显式 .onnx，默认 0.55，推荐 0.45-0.75）
+  sherpa_threshold: 0.25 # sherpa-onnx 通用拼音唤醒阈值（自定义唤醒词或目录覆盖，默认 0.25，推荐 0.15-0.40）
   kws_input_mode: "mono" # 左麦单路（默认，低 CPU）| "dual_channel" 双路并行 | "broadside" 双麦混合单路
   aec_enabled: true # 内置扬声器 monitor + SpeexDSP 软件 AEC；不可用时自动回落到原始麦克风
   beamforming_enabled: true # 唤醒词 GCC-PHAT 锁方向 + 定向 Delay-and-Sum + 相干后滤波
